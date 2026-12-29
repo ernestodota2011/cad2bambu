@@ -1,0 +1,22 @@
+[package]
+name = "cad2bambu-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+cad2bambu-core = { path = "../cad2bambu-core" }
+cad2bambu-setup = { path = "../cad2bambu-setup" }
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

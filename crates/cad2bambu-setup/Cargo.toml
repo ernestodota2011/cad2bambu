@@ -1,0 +1,16 @@
+[package]
+name = "cad2bambu-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cad2bambu-core = { path = "../cad2bambu-core" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml_edit.workspace = true
+
+[lints]
+workspace = true

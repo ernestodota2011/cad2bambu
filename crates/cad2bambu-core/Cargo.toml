@@ -1,0 +1,19 @@
+[package]
+name = "cad2bambu-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sys-locale.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[lints]
+workspace = true

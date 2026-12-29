@@ -1,0 +1,240 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::PathBuf;
+
+pub mod cad;
+mod cad_cli;
+mod cad_server;
+mod cad_watch;
+pub mod config;
+pub mod converter;
+pub mod engine;
+mod expected;
+pub mod extruders;
+pub mod filaments;
+pub mod job;
+pub mod lang;
+pub mod manifest;
+mod mesh;
+pub mod notifier;
+mod placement;
+mod prepare;
+pub mod profiles;
+mod slicer;
+mod threemf;
+pub mod toolchain;
+
+pub use cad::{GeometryInspection, build_and_validate_script, inspect_3mf_geometry};
+pub use cad_server::{CadServerStop, stop_owned_cad_server};
+pub use converter::{
+    convert_for_printer, parse_slice_summary, prepare_orca_input_3mf, validate_layer_height,
+};
+pub use engine::{ConversionEngine, LocalConversionEngine};
+pub use expected::validate_expected_geometry;
+pub use extruders::{ItemExtruders, plan_item_extruders};
+pub use job::validate_job_name;
+pub use lang::Language;
+pub use manifest::{JobManifest, MANIFEST_SCHEMA_VERSION, ManifestFiles, ManifestPrinter};
+pub use notifier::{
+    NoopNotifier, Notice, NoticeKind, Notifier, WindowsToastNotifier, deliver_notice,
+    select_notifier,
+};
+pub use prepare::{CAD_FIRST_USE_MB, is_cad_prepared, prepare_cad};
+pub use profiles::{
+    FlattenedBambuProfiles, OrcaProfiles, build_orca_profiles, build_orca_profiles_from_template,
+    flatten_bambu_profiles, validate_filament_colors,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorCode {
+    InvalidInput,
+    ToolNotFound,
+    ProcessFailed,
+    ProcessTimeout,
+    ValidationFailed,
+    ArchiveError,
+    ConfigError,
+    IoError,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub remedy: String,
+}
+
+impl CoreError {
+    pub fn new(code: ErrorCode, message: impl Into<String>, remedy: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            remedy: remedy.into(),
+        }
+    }
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&tr!(
+            es: "[{:?}] {} (Acción sugerida: {})",
+            en: "[{:?}] {} (Suggested action: {})",
+            self.code,
+            self.message,
+            self.remedy,
+        ))
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrinterSpec {
+    pub model_name: String,
+    pub nozzle_mm: f64,
+    pub bed_width_mm: f64,
+    pub bed_depth_mm: f64,
+    pub bed_height_mm: f64,
+    pub machine_profile_name: String,
+    pub process_profile_name: String,
+    pub filament_profile_name: String,
+    pub plate_name: String,
+}
+
+impl PrinterSpec {
+    pub fn bambu_p2s_default() -> Self {
+        Self {
+            model_name: "Bambu Lab P2S".into(),
+            nozzle_mm: 0.4,
+            bed_width_mm: 256.0,
+            bed_depth_mm: 256.0,
+            bed_height_mm: 256.0,
+            machine_profile_name: "Bambu Lab P2S 0.4 nozzle".into(),
+            process_profile_name: "0.20mm Standard @BBL P2S".into(),
+            filament_profile_name: "Bambu PLA Basic @BBL P2S".into(),
+            plate_name: "Textured PEI Plate".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolchainPaths {
+    pub cad_exe: PathBuf,
+    /// Carpeta del `uv` empaquetado: `cad` la mira antes que cualquier otro uv de la PC.
+    #[serde(default)]
+    pub uv_install_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub uv_python_dir: Option<PathBuf>,
+    pub uv_tool_dir: Option<PathBuf>,
+    pub uv_cache_dir: Option<PathBuf>,
+    pub uv_tool_bin_dir: Option<PathBuf>,
+    pub bambu_studio_exe: PathBuf,
+    pub bambu_profiles_dir: PathBuf,
+    pub orca_slicer_exe: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelBuildRequest {
+    pub script_path: PathBuf,
+    pub output_dir: PathBuf,
+    pub job_name: String,
+    pub printer: PrinterSpec,
+    /// Medidas y cuerpos separados que pidió la persona; `None` no se comprueba.
+    #[serde(default)]
+    pub expected_size_mm: Option<[f64; 3]>,
+    #[serde(default)]
+    pub expected_bodies: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelValidationReport {
+    pub passed: bool,
+    pub object_count: usize,
+    pub object_names: Vec<String>,
+    /// Cuerpos separados de la malla, sin contar cavidades internas.
+    #[serde(default)]
+    pub body_count: usize,
+    pub bounds_mm: Option<[f64; 3]>,
+    pub fits_bed: bool,
+    pub snapshot_paths: Vec<PathBuf>,
+    pub findings: Vec<String>,
+    pub source_3mf: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConvertRequest {
+    #[serde(default)]
+    pub job_id: Option<String>,
+    pub source_3mf: PathBuf,
+    pub output_dir: PathBuf,
+    pub job_name: String,
+    pub filament_colors: Vec<String>,
+    pub layer_height_mm: Option<f64>,
+    pub printer: PrinterSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilamentUsage {
+    pub filament_id: u32,
+    pub filament_type: String,
+    pub hex_color: String,
+    pub used_grams: f64,
+    pub used_meters: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SliceSummary {
+    pub estimated_seconds: u64,
+    pub total_weight_grams: f64,
+    pub filament_changes: u32,
+    pub filaments: Vec<FilamentUsage>,
+    pub warnings: Vec<String>,
+    pub printer_model_id: String,
+    pub filament_maps: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversionDeliverable {
+    pub job_id: String,
+    pub manifest_json: PathBuf,
+    pub project_3mf: PathBuf,
+    pub sliced_gcode_3mf: PathBuf,
+    pub preview_png: Option<PathBuf>,
+    pub is_multicolor: bool,
+    pub summary: SliceSummary,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::use_in_this_thread;
+
+    #[test]
+    fn errors_read_as_one_sentence_in_each_language() {
+        for (language, expected) in [
+            (
+                Language::Es,
+                "[InvalidInput] job_name inválido (\"CON\"): es un nombre reservado de Windows. \
+                 (Acción sugerida: Usa un nombre simple, por ejemplo 'caja_tornillos': letras, \
+                 números, espacios, guiones o puntos.)",
+            ),
+            (
+                Language::En,
+                "[InvalidInput] Invalid job_name (\"CON\"): it is a name reserved by Windows. \
+                 (Suggested action: Use a simple name, for example 'screw_box': letters, numbers, \
+                 spaces, hyphens or periods.)",
+            ),
+        ] {
+            let _language = use_in_this_thread(language);
+            assert_eq!(validate_job_name("CON").unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn default_p2s_spec_matches_bed_and_nozzle() {
+        let spec = PrinterSpec::bambu_p2s_default();
+        assert_eq!(spec.bed_width_mm, 256.0);
+        assert_eq!(spec.bed_depth_mm, 256.0);
+        assert!((spec.nozzle_mm - 0.4).abs() < f64::EPSILON);
+    }
+}
