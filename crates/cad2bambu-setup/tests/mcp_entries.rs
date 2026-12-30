@@ -1,9 +1,10 @@
 use cad2bambu_core::lang::{Language, use_in_this_thread};
 use cad2bambu_setup::AgentClientKind;
 use cad2bambu_setup::mcp_config::{
-    McpTargetPaths, merge_codex_toml, merge_mcp_servers_json, register_mcp_for_clients,
-    unregister_mcp,
+    McpTargetPaths, check_registered_apps, merge_codex_toml, merge_mcp_servers_json,
+    register_mcp_for_clients, unregister_mcp,
 };
+use cad2bambu_setup::preflight::MockSystemProbe;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -353,7 +354,7 @@ fn removing_undoes_the_registration_in_every_file() {
         AgentClientKind::CodexCli,
         AgentClientKind::AgyCli,
     ];
-    let registered = register_mcp_for_clients(&home.targets, &clients, &home.exe).unwrap();
+    let registered = register_mcp_for_clients(&home.targets, &clients, &home.exe);
     assert_eq!(registered.updated_files.len(), home.files().len());
 
     let report = unregister_mcp(&home.targets, &home.exe);
@@ -439,4 +440,143 @@ fn an_invalid_file_is_reported_untouched_and_the_rest_are_cleaned() {
             broken_toml
         );
     }
+}
+
+/// Lo que se registró y los avisos, con una app por archivo.
+fn register(home: &Home, clients: &[AgentClientKind]) -> (Vec<PathBuf>, Vec<String>) {
+    let report = register_mcp_for_clients(&home.targets, clients, &home.exe);
+    let problems = report.problems.into_iter().map(|problem| problem.message);
+    (report.updated_files, problems.collect())
+}
+
+#[test]
+fn a_broken_file_is_named_and_does_not_stop_the_other_apps() {
+    let clients = [AgentClientKind::CodexCli, AgentClientKind::ClaudeCli];
+    let home = Home::new();
+    let (codex, claude) = (&home.targets.codex_config_toml, &home.targets.claude_json);
+    let skill = |app: &str| home.dir.path().join(app).join("skills/cad2bambu/SKILL.md");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    let broken = "token = s3cr3t\n";
+    fs::write(codex, broken).unwrap();
+    fs::write(claude, "{\"tema\": 1}").unwrap();
+
+    let (updated, problems) = register(&home, &clients);
+    assert_eq!(updated, std::slice::from_ref(claude));
+    let [problem] = &problems[..] else {
+        panic!("{problems:?}");
+    };
+    assert!(problem.contains(&codex.display().to_string()), "{problem}");
+    assert!(!problem.contains("s3cr3t"), "{problem}");
+    assert_eq!(fs::read_to_string(codex).unwrap(), broken);
+    assert!(fs::read_to_string(claude).unwrap().contains("cad2bambu"));
+    // Sin el servidor, la skill mandaría a la IA a usar herramientas que no tiene.
+    assert!(skill(".claude").is_file());
+    assert!(!skill(".agents").exists());
+
+    fs::write(codex, "a = 1\n").unwrap();
+    let (updated, problems) = register(&home, &clients);
+    assert_eq!(updated, [codex.clone(), claude.clone()]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(skill(".agents").is_file());
+}
+
+/// Antigravity cuenta en segundos y Claude Code en milisegundos. La app de escritorio de Claude no
+/// documenta ningún límite para su archivo, así que ahí no se escribe nada.
+#[test]
+fn each_app_gets_its_own_time_limit_and_keeps_the_one_the_person_set() {
+    let home = Home::new();
+    let targets = &home.targets;
+    let clients = [AgentClientKind::ClaudeDesktop, AgentClientKind::AgyCli];
+    let entry = |path: &Path| {
+        let text = fs::read_to_string(path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        parsed["mcpServers"]["cad2bambu"].clone()
+    };
+    let keys = |path: &Path| {
+        let entry = entry(path);
+        let keys = entry.as_object().unwrap().keys().cloned();
+        keys.collect::<std::collections::BTreeSet<_>>()
+    };
+
+    register(&home, &clients);
+    assert_eq!(entry(&targets.antigravity_mcp_json)["timeoutSeconds"], 3600);
+    assert_eq!(entry(&targets.claude_json)["timeout"], 3_600_000);
+    let desktop = &targets.claude_desktop_roaming_config;
+    assert!(keys(desktop).into_iter().eq(["args", "command"]));
+    assert_eq!(keys(&targets.antigravity_mcp_json).len(), 3);
+
+    for (path, theirs) in [
+        (&targets.antigravity_mcp_json, "\"timeoutSeconds\": -1"),
+        (&targets.claude_json, "\"timeout\": 60000"),
+    ] {
+        let before = format!("{{\"mcpServers\": {{\"cad2bambu\": {{{theirs}}}}}}}");
+        fs::write(path, before).unwrap();
+        register(&home, &clients);
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains(theirs), "{text}");
+        assert_eq!(text.matches("timeout").count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn without_a_user_folder_nothing_is_written_somewhere_else() {
+    let mut probe = MockSystemProbe::healthy_windows_default(Path::new(r"C:\cad2bambu"));
+    assert!(!format!("{:?}", McpTargetPaths::from_probe(&probe)).contains("Public"));
+    probe.env_vars.remove("USERPROFILE");
+    assert!(!format!("{:?}", McpTargetPaths::from_probe(&probe)).contains("Public"));
+}
+
+#[test]
+fn an_app_counts_as_connected_only_if_its_entry_points_to_a_program_that_exists() {
+    let _language = use_in_this_thread(Language::Es);
+    let home = Home::new();
+    let targets = &home.targets;
+    let mut probe = MockSystemProbe::healthy_windows_default(Path::new(r"C:\cad2bambu"));
+    for (variable, folder) in [
+        ("USERPROFILE", &targets.user_home),
+        (
+            "APPDATA",
+            &targets.user_home.join("AppData").join("Roaming"),
+        ),
+    ] {
+        probe.set_env(variable, &folder.to_string_lossy());
+    }
+    let paths = McpTargetPaths::from_probe(&probe).unwrap();
+    let all = [
+        AgentClientKind::ClaudeDesktop,
+        AgentClientKind::ClaudeCli,
+        AgentClientKind::CodexCli,
+        AgentClientKind::AgyCli,
+    ];
+    let check = || check_registered_apps(&probe, &all);
+
+    assert!(!check().passed);
+    assert!(!paths.claude_json.exists());
+
+    // Claude Code y la app de escritorio no comparten la conversación, solo un archivo.
+    register_mcp_for_clients(&paths, &[AgentClientKind::ClaudeCli], &home.exe);
+    let one = check();
+    assert!(one.passed);
+    let expected = "Conectadas: Claude Code CLI. Sin conectar: Claude Desktop, Codex CLI, AGY CLI.";
+    assert_eq!(one.detail, expected);
+
+    register_mcp_for_clients(&paths, &all, &home.exe);
+    assert!(!check().detail.contains("Sin conectar"));
+
+    let gone = home.dir.path().join("borrado.exe");
+    register_mcp_for_clients(&paths, &[AgentClientKind::CodexCli], &gone);
+    let broken = check();
+    assert!(!broken.passed);
+    assert!(
+        broken
+            .detail
+            .contains("Conectadas: Claude Desktop, Claude Code CLI, AGY CLI.")
+    );
+    assert!(broken.detail.contains("Codex CLI") && broken.detail.contains("borrado.exe"));
+
+    fs::write(&paths.codex_config_toml, "token = s3cr3t\n").unwrap();
+    let unreadable = check();
+    assert!(!unreadable.passed);
+    assert!(unreadable.detail.contains("config.toml: TOML inválido"));
+    assert!(!unreadable.detail.contains("s3cr3t"));
 }

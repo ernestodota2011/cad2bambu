@@ -14,9 +14,9 @@ use toml_edit::{
     Array, Document, InlineTable, Item, Table, TableLike, TomlError, Value as TomlValue,
 };
 
-use crate::AgentClientKind;
-use crate::preflight::SystemProbe;
+use crate::preflight::{SystemProbe, client_install_spec, run_setup_again};
 use crate::skill;
+use crate::{AgentClientKind, CheckItem};
 
 const SERVER_NAME: &str = "cad2bambu";
 
@@ -32,11 +32,21 @@ pub struct McpTargetPaths {
 }
 
 impl McpTargetPaths {
-    pub fn from_probe(probe: &dyn SystemProbe) -> Self {
-        let userprofile = probe
-            .env_var("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
+    pub fn from_probe(probe: &dyn SystemProbe) -> Result<Self, CoreError> {
+        let userprofile = probe.env_var("USERPROFILE").filter(|home| !home.is_empty());
+        let userprofile = userprofile.map(PathBuf::from).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::ConfigError,
+                tr!(
+                    es: "Windows no dice cuál es tu carpeta de usuario (falta USERPROFILE), y sin ella no se sabe dónde guardan su configuración tus apps de IA.",
+                    en: "Windows does not say which your user folder is (USERPROFILE is missing), and without it there is no way to know where your AI apps keep their settings.",
+                ),
+                tr!(
+                    es: "Cierra la sesión de Windows, vuelve a entrar y ejecuta cad2bambu setup.",
+                    en: "Sign out of Windows, sign in again and run cad2bambu setup.",
+                ),
+            )
+        })?;
         let appdata = probe
             .env_var("APPDATA")
             .map(PathBuf::from)
@@ -58,7 +68,7 @@ impl McpTargetPaths {
             })
             .collect();
 
-        Self {
+        Ok(Self {
             claude_json: userprofile.join(".claude.json"),
             claude_desktop_roaming_config: appdata
                 .join("Claude")
@@ -70,6 +80,26 @@ impl McpTargetPaths {
                 .join("config")
                 .join("mcp_config.json"),
             user_home: userprofile,
+        })
+    }
+
+    /// Los archivos donde `client` lee sus servidores MCP y cómo se escribe la entrada en cada uno.
+    fn files_of(&self, client: &AgentClientKind) -> Vec<(&Path, EntryWriter)> {
+        let claude_code = (&*self.claude_json, with_claude_code_entry as EntryWriter);
+        match client {
+            AgentClientKind::ClaudeDesktop => {
+                let desktop = std::iter::once(&self.claude_desktop_roaming_config)
+                    .chain(&self.claude_msix_configs)
+                    .map(|path| (&**path, with_json_entry as EntryWriter));
+                std::iter::once(claude_code).chain(desktop).collect()
+            }
+            AgentClientKind::ClaudeCli => vec![claude_code],
+            AgentClientKind::OpenAiDesktop | AgentClientKind::CodexCli => {
+                vec![(&self.codex_config_toml, with_toml_entry)]
+            }
+            AgentClientKind::AntigravityDesktop | AgentClientKind::AgyCli => {
+                vec![(&self.antigravity_mcp_json, with_antigravity_entry)]
+            }
         }
     }
 }
@@ -77,6 +107,8 @@ impl McpTargetPaths {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpRegistrationReport {
     pub updated_files: Vec<PathBuf>,
+    /// Los archivos que no se pudieron cambiar. Las apps que los usan siguen sin el servidor.
+    pub problems: Vec<CoreError>,
     pub skill_folders: Vec<PathBuf>,
     /// Carpetas de skills que se dejaron como estaban. El servidor MCP funciona sin la skill.
     pub skill_problems: Vec<CoreError>,
@@ -96,108 +128,80 @@ pub fn antigravity_cli_add_args(cad2bambu_exe: &Path) -> Vec<String> {
 }
 
 pub fn atomic_write_text(path: &Path, contents: &str) -> Result<(), CoreError> {
-    let parent = path.parent().ok_or_else(|| {
-        CoreError::new(
-            ErrorCode::ConfigError,
-            tr!(
-                es: "Ruta sin directorio padre: {}",
-                en: "The path has no parent folder: {}",
-                path.display(),
-            ),
-            tr!(es: "Proporciona una ruta de archivo válida.", en: "Give a valid file path."),
-        )
-    })?;
+    let saved = prepare_text(path, contents).and_then(|temp| Ok(temp.persist(path)?));
+    saved.map(drop).map_err(|e| not_saved(path, &e))
+}
 
-    fs::create_dir_all(parent).map_err(|e| {
-        CoreError::new(
-            ErrorCode::IoError,
-            tr!(
-                es: "No se pudo crear el directorio {}: {e}",
-                en: "Could not create the folder {}: {e}",
-                parent.display(),
-            ),
-            tr!(
-                es: "Verifica los permisos de escritura del usuario.",
-                en: "Check that your user can write there.",
-            ),
-        )
-    })?;
+/// Deja el texto en un archivo temporal junto a `path`, listo para ocupar su lugar.
+fn prepare_text(path: &Path, contents: &str) -> std::io::Result<NamedTempFile> {
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(parent)?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(contents.as_bytes())?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
 
-    let mut temp = NamedTempFile::new_in(parent).map_err(|e| {
-        CoreError::new(
-            ErrorCode::IoError,
-            tr!(
-                es: "No se pudo crear archivo temporal en {}: {e}",
-                en: "Could not create a temporary file in {}: {e}",
-                parent.display(),
-            ),
-            tr!(
-                es: "Verifica espacio en disco y permisos en la carpeta destino.",
-                en: "Check the free disk space and the permissions of the destination folder.",
-            ),
-        )
-    })?;
+fn not_saved(path: &Path, error: &std::io::Error) -> CoreError {
+    CoreError::new(
+        ErrorCode::IoError,
+        tr!(es: "No se pudo guardar {}: {error}", en: "Could not save {}: {error}", path.display()),
+        tr!(
+            es: "Cierra la app que lo usa, comprueba que puedes escribir en esa carpeta y que queda espacio en el disco, y vuelve a intentarlo.",
+            en: "Close the app that uses it, check that you can write to that folder and that the disk has free space, and try again.",
+        ),
+    )
+}
 
-    temp.write_all(contents.as_bytes()).map_err(|e| {
-        CoreError::new(
-            ErrorCode::IoError,
-            tr!(
-                es: "Error escribiendo archivo temporal para {}: {e}",
-                en: "Could not write the temporary file for {}: {e}",
-                path.display(),
-            ),
-            tr!(
-                es: "Reintenta la operación de registro MCP.",
-                en: "Try registering the MCP server again.",
-            ),
-        )
-    })?;
-    temp.flush().map_err(|e| {
-        CoreError::new(
-            ErrorCode::IoError,
-            tr!(
-                es: "Error haciendo flush para {}: {e}",
-                en: "Could not flush the data of {}: {e}",
-                path.display(),
-            ),
-            tr!(
-                es: "Reintenta la operación de registro MCP.",
-                en: "Try registering the MCP server again.",
-            ),
-        )
-    })?;
-    temp.as_file().sync_all().map_err(|e| {
-        CoreError::new(
-            ErrorCode::IoError,
-            tr!(
-                es: "Error en sync_all para {}: {e}",
-                en: "Could not sync {} to disk: {e}",
-                path.display(),
-            ),
-            tr!(
-                es: "Reintenta la operación de registro MCP.",
-                en: "Try registering the MCP server again.",
-            ),
-        )
-    })?;
+/// Cuántas veces se vuelve a empezar si la app guarda su archivo mientras se prepara el cambio.
+const EDIT_ATTEMPTS: usize = 5;
 
-    temp.persist(path).map_err(|e| {
-        CoreError::new(
-            ErrorCode::IoError,
-            tr!(
-                es: "Error reemplazando atómicamente {}: {}",
-                en: "Could not replace {} atomically: {}",
-                path.display(),
-                e.error,
-            ),
-            tr!(
-                es: "Cierra temporalmente el cliente si bloquea el archivo y reintenta.",
-                en: "If the client is using the file, close it for a moment and try again.",
-            ),
-        )
-    })?;
+/// Cambia la configuración de una app con lo que devuelva `edit`, o la deja igual si es `None`.
+/// Los motivos de `edit` y los de lectura llegan a la persona a través de `problem`.
+fn edit_file(
+    path: &Path,
+    edit: &dyn Fn(&str) -> Result<Option<String>, String>,
+    problem: fn(&Path, &str) -> CoreError,
+) -> Result<bool, CoreError> {
+    let file = &real_file(path).map_err(|why| problem(path, &why))?;
+    let read = || match fs::read_to_string(file) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(problem(path, &e.to_string())),
+    };
+    for _ in 0..EDIT_ATTEMPTS {
+        let raw = read()?;
+        let (bom, body) = split_bom(raw.as_deref().unwrap_or_default());
+        let Some(text) = edit(body).map_err(|why| problem(path, &why))? else {
+            return Ok(false);
+        };
+        let temp = prepare_text(file, &format!("{bom}{text}")).map_err(|e| not_saved(path, &e))?;
+        if read()? == raw {
+            let saved = temp.persist(file).map_err(|e| not_saved(path, &e.error));
+            return saved.map(|_| true);
+        }
+    }
+    Err(problem(
+        path,
+        &tr!(
+            es: "una app lo está guardando una y otra vez; ciérrala por completo antes de repetirlo",
+            en: "an app keeps saving it; close that app completely before trying again",
+        ),
+    ))
+}
 
-    Ok(())
+/// Reemplazar un enlace simbólico lo convertiría en un archivo suelto, separado del que la persona
+/// mantiene en otra carpeta: se cambia el archivo al que apunta.
+fn real_file(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    fs::canonicalize(path).map_err(|e| {
+        tr!(
+            es: "es un enlace a un archivo que no se puede abrir ({e})",
+            en: "it is a link to a file that cannot be opened ({e})",
+        )
+    })
 }
 
 pub fn merge_mcp_servers_json(path: &Path, cad2bambu_exe: &Path) -> Result<(), CoreError> {
@@ -213,41 +217,27 @@ pub fn merge_codex_toml(path: &Path, cad2bambu_exe: &Path) -> Result<(), CoreErr
 type EntryWriter = fn(&str, &Path) -> Result<String, String>;
 
 fn write_entry(path: &Path, exe: &Path, writer: EntryWriter) -> Result<(), CoreError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(CoreError::new(
-                ErrorCode::IoError,
-                tr!(es: "No se pudo leer {}: {e}", en: "Could not read {}: {e}", path.display()),
-                tr!(
-                    es: "Verifica los permisos del archivo de configuración.",
-                    en: "Check the permissions of the configuration file.",
-                ),
-            ));
-        }
+    let edit = |body: &str| {
+        // Repetirlo no cambia nada, pero vuelve a leer el resultado antes de tocar el archivo.
+        let text = writer(body, exe).and_then(|text| writer(&text, exe))?;
+        Ok((text != body).then_some(text))
     };
-    let (bom, body) = split_bom(&raw);
-    // Repetirlo no cambia nada, pero vuelve a leer el resultado antes de tocar el archivo.
-    let text = writer(body, exe).and_then(|text| writer(&text, exe));
-    let text = text.map_err(|why| {
-        CoreError::new(
-            ErrorCode::ConfigError,
-            tr!(
-                es: "No se pudo registrar cad2bambu en {}, que quedó sin cambios: {why}",
-                en: "Could not register cad2bambu in {}, which was left unchanged: {why}",
-                path.display(),
-            ),
-            tr!(
-                es: "Corrige ese archivo sin perder tus servidores MCP y vuelve a registrar cad2bambu.",
-                en: "Fix that file, keeping your MCP servers, and register cad2bambu again.",
-            ),
-        )
-    })?;
-    if text == body {
-        return Ok(());
-    }
-    atomic_write_text(path, &format!("{bom}{text}"))
+    edit_file(path, &edit, not_registered).map(drop)
+}
+
+fn not_registered(path: &Path, why: &str) -> CoreError {
+    CoreError::new(
+        ErrorCode::ConfigError,
+        tr!(
+            es: "No se pudo registrar cad2bambu en {}, que quedó sin cambios: {why}",
+            en: "Could not register cad2bambu in {}, which was left unchanged: {why}",
+            path.display(),
+        ),
+        tr!(
+            es: "Abre ese archivo, corrige lo que dice el motivo sin borrar lo demás y ejecuta cad2bambu setup.",
+            en: "Open that file, fix what the reason says without deleting the rest, and run cad2bambu setup.",
+        ),
+    )
 }
 
 /// El Bloc de notas y PowerShell 5 guardan "UTF-8 con BOM", que los lectores de JSON y TOML rechazan.
@@ -260,7 +250,28 @@ fn line_break_of(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
+/// La primera pieza (con descarga) o un disco lento tardan más que el límite de fábrica de las apps.
+const TOOL_TIMEOUT_SECS: i64 = 3600;
+
+/// Claude Code lo cuenta en milisegundos: https://code.claude.com/docs/en/mcp
+fn with_claude_code_entry(text: &str, exe: &Path) -> Result<String, String> {
+    with_limited_json_entry(text, exe, Some(("timeout", TOOL_TIMEOUT_SECS * 1000)))
+}
+
+/// En segundos: https://antigravity.google/docs/mcp
+fn with_antigravity_entry(text: &str, exe: &Path) -> Result<String, String> {
+    with_limited_json_entry(text, exe, Some(("timeoutSeconds", TOOL_TIMEOUT_SECS)))
+}
+
 fn with_json_entry(text: &str, exe: &Path) -> Result<String, String> {
+    with_limited_json_entry(text, exe, None)
+}
+
+fn with_limited_json_entry(
+    text: &str,
+    exe: &Path,
+    limit: Option<(&str, i64)>,
+) -> Result<String, String> {
     let line_break = line_break_of(text);
     let outside = JsonLayout {
         member: line_break.into(),
@@ -268,10 +279,15 @@ fn with_json_entry(text: &str, exe: &Path) -> Result<String, String> {
     };
     let entry = |current: Option<&str>, layout: &JsonLayout| {
         let current = current.filter(|raw| raw.starts_with('{')).unwrap_or("{}");
-        let wanted = [
+        let mut wanted = vec![
             ("command", json!(exe.to_string_lossy())),
             ("args", json!(["mcp"])),
         ];
+        // El límite que haya puesto la persona se respeta.
+        let limit = limit.filter(|(key, _)| {
+            json_members(current).is_ok_and(|fields| !fields.contains_key(*key))
+        });
+        wanted.extend(limit.map(|(key, value)| (key, json!(value))));
         wanted
             .iter()
             .try_fold(current.to_string(), |entry, (key, wanted)| {
@@ -372,9 +388,7 @@ fn around<'a>(text: &'a str, part: &str) -> (&'a str, &'a str) {
     (&text[..start], &text[start + part.len()..])
 }
 
-const TOOL_TIMEOUT: &str = "tool_timeout_sec";
-/// Codex abandona una herramienta a los 300 s, y la primera pieza (con descarga) o un disco lento tardan más.
-const CODEX_TOOL_TIMEOUT_SECS: i64 = 3600;
+const CODEX_TOOL_TIMEOUT: &str = "tool_timeout_sec";
 
 fn with_toml_entry(text: &str, exe: &Path) -> Result<String, String> {
     let doc = Document::parse(text).map_err(|e| toml_problem(text, &e))?;
@@ -394,10 +408,10 @@ fn with_toml_entry(text: &str, exe: &Path) -> Result<String, String> {
     }
 
     let is_dotted = entry.and_then(Item::as_table).is_some_and(Table::is_dotted);
-    let has_timeout = entry.is_some_and(|entry| entry.get(TOOL_TIMEOUT).is_some());
+    let has_timeout = entry.is_some_and(|entry| entry.get(CODEX_TOOL_TIMEOUT).is_some());
     // A una entrada escrita con claves punteadas no se le pueden añadir campos.
     if !has_timeout && !is_dotted {
-        fields.push((TOOL_TIMEOUT, CODEX_TOOL_TIMEOUT_SECS.into()));
+        fields.push((CODEX_TOOL_TIMEOUT, TOOL_TIMEOUT_SECS.into()));
     }
 
     let written = entry.filter(|entry| {
@@ -488,51 +502,145 @@ fn toml_shape_problem() -> String {
 }
 
 /// Registra el servidor en la configuración de cada app e instala la skill donde esa app la busca.
+/// Un archivo con problemas no impide seguir con los demás.
 pub fn register_mcp_for_clients(
     targets: &McpTargetPaths,
     clients: &[AgentClientKind],
     cad2bambu_exe: &Path,
-) -> Result<McpRegistrationReport, CoreError> {
-    let mut updated = Vec::new();
-    let mut write_unique =
-        |path: &Path, writer: fn(&Path, &Path) -> Result<(), CoreError>| -> Result<(), CoreError> {
-            if !updated.iter().any(|existing: &PathBuf| existing == path) {
-                writer(path, cad2bambu_exe)?;
-                updated.push(path.to_path_buf());
-            }
-            Ok(())
-        };
-
+) -> McpRegistrationReport {
+    let mut updated: Vec<PathBuf> = Vec::new();
+    let mut failed: Vec<(PathBuf, CoreError)> = Vec::new();
+    let mut registered = Vec::new();
     for client in clients {
-        match client {
-            AgentClientKind::ClaudeDesktop => {
-                write_unique(&targets.claude_json, merge_mcp_servers_json)?;
-                write_unique(
-                    &targets.claude_desktop_roaming_config,
-                    merge_mcp_servers_json,
-                )?;
-                for msix in &targets.claude_msix_configs {
-                    write_unique(msix, merge_mcp_servers_json)?;
-                }
+        let files = targets.files_of(client);
+        for (path, writer) in &files {
+            if updated
+                .iter()
+                .chain(failed.iter().map(|(path, _)| path))
+                .any(|seen| seen == path)
+            {
+                continue;
             }
-            AgentClientKind::ClaudeCli => {
-                write_unique(&targets.claude_json, merge_mcp_servers_json)?;
+            match write_entry(path, cad2bambu_exe, *writer) {
+                Ok(()) => updated.push(path.to_path_buf()),
+                Err(problem) => failed.push((path.to_path_buf(), problem)),
             }
-            AgentClientKind::OpenAiDesktop | AgentClientKind::CodexCli => {
-                write_unique(&targets.codex_config_toml, merge_codex_toml)?;
-            }
-            AgentClientKind::AntigravityDesktop | AgentClientKind::AgyCli => {
-                write_unique(&targets.antigravity_mcp_json, merge_mcp_servers_json)?;
-            }
+        }
+        // Sin el servidor, la skill mandaría a la IA a usar herramientas que no tiene.
+        if files
+            .iter()
+            .any(|(path, _)| updated.iter().any(|done| done == path))
+        {
+            registered.push(client.clone());
         }
     }
 
-    let skills = skill::install(&targets.user_home, clients);
-    Ok(McpRegistrationReport {
+    let skills = skill::install(&targets.user_home, &registered);
+    McpRegistrationReport {
         updated_files: updated,
+        problems: failed.into_iter().map(|(_, problem)| problem).collect(),
         skill_folders: skills.folders,
         skill_problems: skills.problems,
-    })
+    }
+}
+
+/// Qué apps tienen cad2bambu conectado con un ejecutable que existe. Solo lee.
+pub fn check_registered_apps(probe: &dyn SystemProbe, clients: &[AgentClientKind]) -> CheckItem {
+    let (mut connected, mut not_connected, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+    match McpTargetPaths::from_probe(probe) {
+        Ok(targets) => {
+            for client in clients {
+                let name = client_install_spec(client).display_name.to_string();
+                match is_registered(&targets, client) {
+                    Ok(true) => connected.push(name),
+                    Ok(false) => not_connected.push(name),
+                    Err(why) => problems.push(format!("{name}: {why}")),
+                }
+            }
+        }
+        Err(err) => problems.push(err.message),
+    }
+    let mut detail = Vec::new();
+    if !connected.is_empty() {
+        detail.push(tr!(es: "Conectadas: {}.", en: "Connected: {}.", connected.join(", ")));
+    }
+    if !not_connected.is_empty() {
+        let names = not_connected.join(", ");
+        detail.push(tr!(es: "Sin conectar: {names}.", en: "Not connected: {names}."));
+    }
+    if !problems.is_empty() {
+        let problems = problems.join("; ");
+        detail.push(tr!(es: "Con problemas: {problems}.", en: "With problems: {problems}."));
+    }
+    if detail.is_empty() {
+        detail.push(tr!(es: "No hay ninguna app de IA.", en: "There is no AI app."));
+    }
+    CheckItem {
+        id: "registered_apps".into(),
+        title: tr!(
+            es: "cad2bambu conectado a tus apps de IA",
+            en: "cad2bambu connected to your AI apps",
+        ),
+        passed: !connected.is_empty() && problems.is_empty(),
+        detail: detail.join(" "),
+        official_url: None,
+        manual_steps: vec![run_setup_again()],
+        auto_install_cmd: None,
+    }
+}
+
+fn is_registered(targets: &McpTargetPaths, client: &AgentClientKind) -> Result<bool, String> {
+    let mut registered = false;
+    for (path, _) in targets.files_of(client) {
+        // La app de escritorio lee además el archivo de Claude Code, pero solo en su pestaña Code.
+        if *client == AgentClientKind::ClaudeDesktop && path == targets.claude_json {
+            continue;
+        }
+        let shown = path.display();
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{shown}: {e}")),
+        };
+        let (_, body) = split_bom(&raw);
+        let command = if path == targets.codex_config_toml {
+            command_in_toml(body)
+        } else {
+            command_in_json(body)
+        };
+        let Some(command) = command.map_err(|why| format!("{shown}: {why}"))? else {
+            continue;
+        };
+        if !Path::new(&command).is_file() {
+            return Err(tr!(
+                es: "{shown} apunta a un programa que no existe ({command})",
+                en: "{shown} points to a program that does not exist ({command})",
+            ));
+        }
+        registered = true;
+    }
+    Ok(registered)
+}
+
+fn command_in_json(text: &str) -> Result<Option<String>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let root = json_members(text)?;
+    let servers = root.get("mcpServers").map(|servers| servers.get());
+    let servers: Value = serde_json::from_str(servers.unwrap_or("null")).unwrap_or_default();
+    let entry = servers.get(SERVER_NAME);
+    Ok(entry.map(|entry| entry["command"].as_str().unwrap_or_default().into()))
+}
+
+fn command_in_toml(text: &str) -> Result<Option<String>, String> {
+    let doc = Document::parse(text).map_err(|e| toml_problem(text, &e))?;
+    let servers = doc.get("mcp_servers");
+    let entry = servers.and_then(|servers| servers.get(SERVER_NAME));
+    Ok(entry.map(|entry| {
+        let command = entry.get("command").and_then(Item::as_str);
+        command.unwrap_or_default().into()
+    }))
 }
 
 #[derive(Debug, Default)]
@@ -581,26 +689,18 @@ pub fn unregister_mcp(targets: &McpTargetPaths, cad2bambu_exe: &Path) -> McpRemo
 type EntryRemover = fn(&str, &Path) -> Result<Option<String>, String>;
 
 fn remove_entry(path: &Path, exe: &Path, remover: EntryRemover) -> Result<bool, CoreError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(not_checked(path, &e.to_string())),
+    let edit = |body: &str| {
+        if body.trim().is_empty() {
+            return Ok(None);
+        }
+        let mut text = body.to_string();
+        // Se repite hasta que no quede ninguna: así lo que se guarda siempre se volvió a leer antes.
+        while let Some(next) = remover(&text, exe)? {
+            text = next;
+        }
+        Ok((text != body).then_some(text))
     };
-    let (bom, body) = split_bom(&raw);
-    if body.trim().is_empty() {
-        return Ok(false);
-    }
-
-    let mut text = body.to_string();
-    // Se repite hasta que no quede ninguna: así lo que se guarda siempre se volvió a leer antes.
-    while let Some(next) = remover(&text, exe).map_err(|why| not_checked(path, &why))? {
-        text = next;
-    }
-    if text == body {
-        return Ok(false);
-    }
-    atomic_write_text(path, &format!("{bom}{text}"))?;
-    Ok(true)
+    edit_file(path, &edit, not_checked)
 }
 
 fn not_checked(path: &Path, why: &str) -> CoreError {
@@ -770,5 +870,109 @@ fn collect_toml_blocks(item: &Item, blocks: &mut Vec<Range<usize>>) {
             blocks.push(header.start..end.unwrap_or(header.end));
         }
         None => blocks.append(&mut own),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad2bambu_core::lang::{Language, use_in_this_thread};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// La app guarda su configuración mientras se prepara la entrada: `config` hace de ejecutable
+    /// para que el escritor sepa qué archivo cambiar.
+    fn app_saves_once(text: &str, config: &Path) -> Result<String, String> {
+        if !text.contains("reciente") {
+            fs::write(config, "{\"reciente\": 1}").unwrap();
+        }
+        with_json_entry(text, config)
+    }
+
+    fn app_never_stops_saving(text: &str, config: &Path) -> Result<String, String> {
+        static SAVES: AtomicU32 = AtomicU32::new(0);
+        let save = SAVES.fetch_add(1, Ordering::SeqCst);
+        fs::write(config, format!("{{\"reciente\": {save}}}")).unwrap();
+        with_json_entry(text, config)
+    }
+
+    #[test]
+    fn what_the_app_saves_while_we_edit_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        for before in [Some("{\"viejo\": 1}"), None] {
+            let start = || {
+                let _ = fs::remove_file(&config);
+                if let Some(before) = before {
+                    fs::write(&config, before).unwrap();
+                }
+            };
+            start();
+            write_entry(&config, &config, app_saves_once).unwrap();
+            let text = fs::read_to_string(&config).unwrap();
+            assert!(
+                text.contains("reciente") && text.contains(SERVER_NAME),
+                "{text}"
+            );
+
+            start();
+            let err = write_entry(&config, &config, app_never_stops_saving).unwrap_err();
+            assert!(err.message.contains(&config.display().to_string()), "{err}");
+            let text = fs::read_to_string(&config).unwrap();
+            assert!(
+                text.contains("reciente") && !text.contains(SERVER_NAME),
+                "{text}"
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    /// Unión de NTFS: Windows la trata como enlace y no pide permisos de administrador.
+    fn link_folder(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[test]
+    fn a_link_is_followed_and_a_broken_one_is_refused() {
+        let _language = use_in_this_thread(Language::Es);
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) = (dir.path().join("real"), dir.path().join("config.json"));
+        fs::create_dir(&target).unwrap();
+        link_folder(&link, &target);
+        assert_eq!(
+            real_file(&link).unwrap(),
+            fs::canonicalize(&target).unwrap()
+        );
+        assert_eq!(real_file(&target).unwrap(), target);
+
+        fs::remove_dir(&target).unwrap();
+        let written = write_entry(&link, &link, with_json_entry);
+        let removed = remove_entry(&link, &link, without_json_entry);
+        for err in [written.unwrap_err(), removed.unwrap_err()] {
+            assert!(err.message.contains(&link.display().to_string()), "{err}");
+            assert!(err.message.contains("es un enlace"), "{err}");
+        }
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[ignore = "crear un enlace simbólico pide el modo de desarrollador o permisos de administrador"]
+    fn a_linked_config_keeps_its_link_and_changes_the_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real.json"), dir.path().join("config.json"));
+        fs::write(&real, "{\"a\": 1}").unwrap();
+        std::os::windows::fs::symlink_file(&real, &link).unwrap();
+
+        write_entry(&link, &real, with_json_entry).unwrap();
+        assert!(link.is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains(SERVER_NAME));
+        assert!(remove_entry(&link, &real, without_json_entry).unwrap());
+        assert!(link.is_symlink());
+        assert!(!fs::read_to_string(&real).unwrap().contains(SERVER_NAME));
     }
 }

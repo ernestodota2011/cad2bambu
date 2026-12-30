@@ -3,9 +3,14 @@ use crate::{CoreError, ErrorCode, tr};
 
 /// Medio milímetro es lo que se aparta una medida redondeada al milímetro. A eso se suma lo que recortan
 /// las caras planas de la malla en una forma curva: `cad` lo limita al 0,25 % del lado medio de la pieza en
-/// cada extremo, también en su eje más fino.
+/// cada extremo.
 const TOLERANCE_MM: f64 = 0.5;
 const TOLERANCE_RATIO: f64 = 0.005;
+/// En una placa grande esa suma pasa de 1 mm y daría por buena una de 1,5 mm pedida de 2,6. Lo más que `cad`
+/// recortó en ejes finos fue 0,22 mm de 2 mm, un 11 %.
+const MAX_TOLERANCE_SHARE: f64 = 0.2;
+/// Nadie pide un lado así para una impresora de 256 mm: es un error de unidades o de cálculo.
+const MAX_SIDE_MM: f64 = 1000.0;
 
 /// Valida lo que la persona pidió antes de escribir archivos o abrir programas.
 pub fn validate_expected_geometry(
@@ -13,13 +18,13 @@ pub fn validate_expected_geometry(
     bodies: Option<usize>,
 ) -> Result<(), CoreError> {
     if let Some(size) = size_mm
-        && !size.iter().all(|side| side.is_finite() && *side > 0.0)
+        && !size.iter().all(|side| *side > 0.0 && *side <= MAX_SIDE_MM)
     {
         return Err(CoreError::new(
             ErrorCode::InvalidInput,
             tr!(
-                es: "expected_size_mm debe tener tres medidas en milímetros mayores que cero: {size:?}.",
-                en: "expected_size_mm must have three sizes in millimeters greater than zero: {size:?}.",
+                es: "expected_size_mm debe tener tres medidas en milímetros mayores que cero y de {MAX_SIDE_MM} como máximo: {size:?}.",
+                en: "expected_size_mm must have three sizes in millimeters greater than zero and at most {MAX_SIDE_MM}: {size:?}.",
             ),
             tr!(
                 es: "Indica el ancho (X), el fondo (Y) y el alto (Z) que pidió la persona.",
@@ -43,6 +48,12 @@ pub fn validate_expected_geometry(
     Ok(())
 }
 
+fn tolerance_mm(expected: [f64; 3]) -> [f64; 3] {
+    let average = expected.iter().sum::<f64>() / 3.0;
+    let whole_part = TOLERANCE_MM + average * TOLERANCE_RATIO;
+    expected.map(|side| whole_part.min(side * MAX_TOLERANCE_SHARE))
+}
+
 /// Un hallazgo por cada diferencia entre lo pedido y la malla exportada.
 pub(crate) fn expected_geometry_findings(
     size_mm: Option<[f64; 3]>,
@@ -53,14 +64,15 @@ pub(crate) fn expected_geometry_findings(
     let mut findings = Vec::new();
     if let Some(expected) = size_mm {
         let found = found_size_mm.unwrap_or_default();
-        let tolerance = TOLERANCE_MM + expected.iter().sum::<f64>() / 3.0 * TOLERANCE_RATIO;
-        let matches = (0..3).all(|axis| (found[axis] - expected[axis]).abs() <= tolerance);
+        let tolerance = tolerance_mm(expected);
+        let matches = (0..3).all(|axis| (found[axis] - expected[axis]).abs() <= tolerance[axis]);
         if !matches {
             let expected = expected.map(format_dim).join(" x ");
-            let found = found.map(|side| format!("{side:.2}")).join(" x ");
+            let two_decimals = |sides: [f64; 3]| sides.map(|side| format!("{side:.2}")).join(" x ");
+            let (found, tolerance) = (two_decimals(found), two_decimals(tolerance));
             findings.push(tr!(
-                es: "Tamaño distinto del pedido: se esperaban {expected} mm y la malla mide {found} mm (se admiten {tolerance:.2} mm de diferencia por eje). Puede faltar o sobrar geometría: corrige el script, no la medida esperada.",
-                en: "Size other than requested: expected {expected} mm and the mesh measures {found} mm (a difference of {tolerance:.2} mm per axis is allowed). Geometry may be missing or left over: fix the script, not the expected size.",
+                es: "Tamaño distinto del pedido: se esperaban {expected} mm y la malla mide {found} mm (se admiten {tolerance} mm de diferencia). Puede faltar o sobrar geometría: corrige el script, no la medida esperada.",
+                en: "Size other than requested: expected {expected} mm and the mesh measures {found} mm (a difference of {tolerance} mm is allowed). Geometry may be missing or left over: fix the script, not the expected size.",
             ));
         }
     }
@@ -94,6 +106,8 @@ mod tests {
             [10.0, -1.0, 10.0],
             [10.0, 10.0, f64::NAN],
             [f64::INFINITY, 10.0, 10.0],
+            [1e308; 3],
+            [40.0, 31.0, 1000.1],
         ] {
             let err = validate_expected_geometry(Some(size), Some(1)).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidInput);
@@ -128,17 +142,45 @@ mod tests {
     }
 
     #[test]
+    fn a_thin_side_has_its_own_tolerance() {
+        let plate = |expected, found| {
+            expected_geometry_findings(
+                Some([200.0, 200.0, expected]),
+                None,
+                Some([200.0, 200.0, found]),
+                1,
+            )
+        };
+        for wrong in [0.4, 1.0, 2.0, 2.6] {
+            assert_eq!(plate(wrong, 1.5).len(), 1, "placa de 1,5 pedida de {wrong}");
+        }
+        assert!(plate(1.5, 1.5).is_empty());
+        assert!(
+            plate(2.0, 1.779).is_empty(),
+            "casquete de 200 x 200 x 2 medido con cad"
+        );
+    }
+
+    #[test]
+    fn a_size_that_overflows_never_approves_a_part() {
+        assert_eq!(
+            expected_geometry_findings(Some([1e308; 3]), None, Some([10.0; 3]), 1).len(),
+            1
+        );
+    }
+
+    #[test]
     fn says_what_was_expected_and_what_was_found() {
         // Medidas reales del gato que perdió la cabeza.
         for (language, size, bodies) in [
             (
                 Language::Es,
-                "Tamaño distinto del pedido: se esperaban 40 x 31 x 48 mm y la malla mide 35.70 x 22.20 x 21.50 mm (se admiten 0.70 mm de diferencia por eje).",
+                "Tamaño distinto del pedido: se esperaban 40 x 31 x 48 mm y la malla mide 35.70 x 22.20 x 21.50 mm (se admiten 0.70 x 0.70 x 0.70 mm de diferencia).",
                 "Cuerpos separados: se esperaba 1 y la malla tiene 3",
             ),
             (
                 Language::En,
-                "Size other than requested: expected 40 x 31 x 48 mm and the mesh measures 35.70 x 22.20 x 21.50 mm (a difference of 0.70 mm per axis is allowed).",
+                "Size other than requested: expected 40 x 31 x 48 mm and the mesh measures 35.70 x 22.20 x 21.50 mm (a difference of 0.70 x 0.70 x 0.70 mm is allowed).",
                 "Separate bodies: expected 1 and the mesh has 3",
             ),
         ] {

@@ -8,7 +8,7 @@ use cad2bambu_core::lang::{Language, use_in_this_thread};
 use cad2bambu_setup::AgentClientKind;
 use cad2bambu_setup::cad_tool::cad_exe;
 use cad2bambu_setup::installer::{
-    CommandRunner, InstallPlan, InstallStep, run_auto_install_with_runner,
+    CommandRunner, InstallPlan, InstallStep, StepFailures, run_steps,
 };
 use cad2bambu_setup::mcp_config::{
     McpTargetPaths, antigravity_cli_add_args, merge_codex_toml, merge_mcp_servers_json,
@@ -16,7 +16,7 @@ use cad2bambu_setup::mcp_config::{
 };
 use cad2bambu_setup::preflight::{
     CommandOutput, MIN_FREE_DISK_BYTES, MockSystemProbe, PreflightConfig,
-    apply_cad_privacy_hardening, is_bambu_firstguide_finished, run_preflight,
+    apply_cad_privacy_hardening, check_system_disk, is_bambu_firstguide_finished, run_preflight,
 };
 use cad2bambu_setup::versions::{ComponentVersion, StableManifest, validate_stable_manifest};
 use tempfile::tempdir;
@@ -143,7 +143,7 @@ fn sabotage_each_of_six_requirements_turns_red_with_url_and_steps() {
     let r5 = run_preflight(&p5, &base_cfg);
     assert!(!r5.checks[4].passed);
     assert_eq!(r5.checks[4].id, "bambu_firstguide");
-    assert_eq!(r5.checks[4].manual_steps.len(), 3);
+    assert_eq!(r5.checks[4].manual_steps.len(), 4);
     assert!(r5.checks[4].manual_steps[1].contains("North America"));
     assert!(r5.checks[4].manual_steps[2].contains("Bambu Lab P2S"));
 
@@ -152,11 +152,27 @@ fn sabotage_each_of_six_requirements_turns_red_with_url_and_steps() {
     let r6 = run_preflight(&p6, &base_cfg);
     assert!(!r6.checks[5].passed);
     assert_eq!(r6.checks[5].id, "bundled_tools");
-    assert!(r6.checks[5].official_url.is_some());
+    let page = r6.checks[5].official_url.as_ref().unwrap();
+    assert!(page.contains("OrcaSlicer"), "{page}");
     assert!(!r6.checks[5].manual_steps.is_empty());
+
+    let mut p7 = MockSystemProbe::healthy_windows_default(install_dir);
+    p7.remove_file(&cad_exe(install_dir));
+    let r7 = run_preflight(&p7, &base_cfg);
+    let page = r7.checks[5].official_url.as_ref().unwrap();
+    assert!(page.contains("text-to-cad"), "{page}");
 }
 
-/// Todo lo que lee la persona cuando falta algo: revisión, guías, plan e informe de instalación.
+fn fails(code: i32) -> Result<CommandOutput, String> {
+    Ok(CommandOutput {
+        success: false,
+        status_code: Some(code),
+        stdout: String::new(),
+        stderr: "detalle del instalador".into(),
+    })
+}
+
+/// Todo lo que lee la persona cuando falta algo: revisión, plan, motivos y guías.
 fn everything_shown_when_all_checks_fail() -> Vec<String> {
     let install_dir = Path::new(r"C:\cad2bambu");
     let mut probe = MockSystemProbe::healthy_windows_default(install_dir);
@@ -171,29 +187,33 @@ fn everything_shown_when_all_checks_fail() -> Vec<String> {
         },
     );
     assert!(report.checks.iter().all(|check| !check.passed));
+    for check in report.checks.iter().chain(&report.bundled_repairs) {
+        let says_how_to_go_on = |step: &String| step.contains("cad2bambu setup");
+        assert!(
+            check.manual_steps.iter().any(says_how_to_go_on),
+            "{check:?}"
+        );
+    }
     let plan = InstallPlan::from_preflight(&report, &[AgentClientKind::ClaudeCli]);
 
     let mut failing = MockCommandRunner::default();
-    failing
-        .responses
-        .insert(plan.steps[0].command.clone(), Err("0x80070005".into()));
-    let runs = [
-        run_auto_install_with_runner(&plan, false, &MockCommandRunner::default()),
-        run_auto_install_with_runner(&plan, true, &failing),
-    ];
+    for (step, code) in plan.steps.iter().zip([-1978335189, -1978334974]) {
+        failing.responses.insert(step.command.clone(), fails(code));
+    }
+    let failures = run_steps(&plan.steps, &failing);
+    assert_eq!(failures.len(), 2);
+    let attempted = plan.steps.clone();
+    let missing = plan.into_missing(&attempted, &failures);
 
     let mut shown = Vec::new();
     for check in report.checks.into_iter().chain(report.bundled_repairs) {
         shown.extend([check.title, check.detail]);
         shown.extend(check.manual_steps);
     }
-    for run in runs {
-        shown.extend(run.error_message);
-        for guide in run.guides {
-            shown.push(guide.title);
-            shown.extend(guide.failure_reason);
-            shown.extend(guide.manual_steps);
-        }
+    for guide in missing {
+        shown.push(guide.title);
+        shown.extend(guide.failure_reason);
+        shown.extend(guide.manual_steps);
     }
     let catalog = StableManifest::verified_baseline().components;
     shown.extend(catalog.into_iter().filter_map(|component| component.note));
@@ -224,6 +244,14 @@ fn a_failed_setup_reads_entirely_in_the_chosen_language() {
             !text.contains(['á', 'é', 'í', 'ó', 'ú', 'ñ', '¿', '¡']),
             "{text}"
         );
+    }
+    let healthy = MockSystemProbe::healthy_windows_default(Path::new(r"C:\cad2bambu"));
+    let system = check_system_disk(&healthy, Path::new(r"C:\cad2bambu")).detail;
+    for text in spanish.iter().chain(&english).chain([&system]) {
+        let text = text.replace("uv-x86_64-pc-windows-msvc.zip", "");
+        for jargon in ["x86_64", "GiB", "bytes", "cleanmgr", "arch "] {
+            assert!(!text.contains(jargon), "{jargon}: {text}");
+        }
     }
     let accents: String = spanish.concat();
     for letter in ['á', 'é', 'í', 'ó', 'ú'] {
@@ -338,8 +366,7 @@ fn non_destructive_json_merge_for_claude_msix_and_antigravity_preserves_existing
             AgentClientKind::AntigravityDesktop,
         ],
         exe,
-    )
-    .unwrap();
+    );
     assert_eq!(report.updated_files.len(), 4);
 
     for path in [&claude_json, &msix_cfg, &antigravity_json] {
@@ -443,61 +470,87 @@ fn anti_beta_guard_rejects_beta_and_bambu_connect_and_chatgpt_beta() {
 }
 
 #[test]
-fn auto_install_respects_user_confirmation_and_stops_with_guide_on_failure() {
-    let plan = InstallPlan {
-        steps: vec![
-            InstallStep {
-                id: "vcredist_x64".into(),
-                title: "VC++ x64".into(),
-                command: "winget install vcredist".into(),
-                official_url: "https://aka.ms/vs/17/release/vc_redist.x64.exe".into(),
-                manual_steps: vec!["Instalar manualmente VC++".into()],
-            },
-            InstallStep {
-                id: "bambu_studio_p2s".into(),
-                title: "Bambu Studio".into(),
-                command: "winget install bambu".into(),
-                official_url: "https://bambulab.com/en/download/studio".into(),
-                manual_steps: vec!["Instalar manualmente Bambu Studio".into()],
-            },
-        ],
+fn every_step_is_tried_and_the_new_check_decides_what_is_missing() {
+    let _language = use_in_this_thread(Language::Es);
+    let step = |id: &str| InstallStep {
+        id: id.into(),
+        title: format!("Programa {id}"),
+        command: format!("instalar {id}"),
+        official_url: "https://ejemplo.test".into(),
+        manual_steps: vec!["a mano".into()],
+    };
+    let attempted = ["roto", "ya-estaba", "sin-rastro", "bien", "sin-winget"].map(step);
+    let mut runner = MockCommandRunner::default();
+    for (id, answer) in [
+        ("roto", fails(1603)),
+        ("ya-estaba", fails(-1978335189)),
+        ("sin-winget", Err("no se pudo ejecutar".into())),
+    ] {
+        runner.responses.insert(format!("instalar {id}"), answer);
+    }
+
+    let failures = run_steps(&attempted, &runner);
+    assert_eq!(runner.executed_commands().len(), attempted.len());
+    let after = InstallPlan {
+        steps: vec![step("roto"), step("sin-rastro"), step("sin-winget")],
         manual_only_guides: vec![],
     };
-
-    let runner_unconfirmed = MockCommandRunner::default();
-    let unconfirmed_report = run_auto_install_with_runner(&plan, false, &runner_unconfirmed);
-    assert!(!unconfirmed_report.executed);
-    assert!(runner_unconfirmed.executed_commands().is_empty());
-    assert_eq!(unconfirmed_report.guides.len(), 2);
-
-    let mut failing_runner = MockCommandRunner::default();
-    failing_runner.responses.insert(
-        "winget install vcredist".into(),
-        Ok(CommandOutput {
-            success: false,
-            status_code: Some(1),
-            stdout: String::new(),
-            stderr: "error simulado de red".into(),
-        }),
-    );
-
-    let failed_report = run_auto_install_with_runner(&plan, true, &failing_runner);
-    assert!(failed_report.executed);
-    assert!(!failed_report.succeeded);
+    let reasons: Vec<_> = after
+        .into_missing(&attempted, &failures)
+        .into_iter()
+        .map(|guide| (guide.id, guide.failure_reason.unwrap()))
+        .collect();
     assert_eq!(
-        failed_report.failed_step_id.as_deref(),
-        Some("vcredist_x64")
+        reasons,
+        [
+            ("roto", "código 1603. detalle del instalador"),
+            (
+                "sin-rastro",
+                "su instalador terminó sin error, pero todavía no aparece en tu PC"
+            ),
+            ("sin-winget", "no se pudo ejecutar"),
+        ]
+        .map(|(id, why)| (id.to_string(), why.to_string()))
     );
-    assert_eq!(failing_runner.executed_commands().len(), 1);
-    assert!(
-        failed_report
-            .error_message
-            .as_deref()
-            .unwrap()
-            .contains("error simulado de red")
-    );
-    assert_eq!(failed_report.guides.len(), 2);
-    assert!(failed_report.guides[0].failure_reason.is_some());
+
+    let untouched = InstallPlan {
+        steps: vec![step("roto")],
+        manual_only_guides: vec![],
+    };
+    let declined = untouched.into_missing(&[], &StepFailures::new());
+    assert_eq!(declined[0].failure_reason, None);
+    assert_eq!(declined[0].manual_steps, ["a mano"]);
+}
+
+#[test]
+fn winget_codes_say_what_to_do() {
+    let _language = use_in_this_thread(Language::Es);
+    let step = InstallStep {
+        id: "x".into(),
+        title: "X".into(),
+        command: "x".into(),
+        official_url: String::new(),
+        manual_steps: vec![],
+    };
+    for (code, clue) in [
+        (-1978335189, "actualízala"),
+        (-1978335135, "actualízala"),
+        (-1978334963, "actualízala"),
+        (-1978334967, "reinícialo"),
+        (-1978334966, "reinícialo"),
+        (-1978334965, "reinícialo"),
+        (-1978334974, "espera"),
+        (-1978334969, "internet"),
+        (-1978334964, "canceló"),
+        (-1978334961, "organización"),
+        (-1978335174, "organización"),
+    ] {
+        let mut runner = MockCommandRunner::default();
+        runner.responses.insert("x".into(), fails(code));
+        let failures = run_steps(std::slice::from_ref(&step), &runner);
+        assert!(failures["x"].contains(clue), "{code}: {}", failures["x"]);
+        assert!(failures["x"].contains(&code.to_string()));
+    }
 }
 
 #[test]
@@ -534,8 +587,34 @@ fn applies_persistent_cad_telemetry_and_update_opt_out() {
         "SetEnvironmentVariable('DO_NOT_TRACK', '1', 'User')",
     ]) {
         assert_eq!(command[0], "powershell");
-        assert!(command.last().unwrap().ends_with(expected), "{command:?}");
+        assert!(command.last().unwrap().contains(expected), "{command:?}");
     }
+}
+
+/// Las mismas órdenes, pero sobre las variables de un proceso propio y no las de la persona.
+#[test]
+fn a_variable_the_person_already_had_is_not_changed() {
+    let install_dir = Path::new(r"C:\Program Files\cad2bambu");
+    let probe = MockSystemProbe::healthy_windows_default(install_dir);
+    apply_cad_privacy_hardening(&probe, &cad_exe(install_dir)).unwrap();
+    let recorded = probe.recorded_commands();
+    let set: Vec<String> = recorded[2..]
+        .iter()
+        .map(|command| command.last().unwrap().replace("'User'", "'Process'"))
+        .collect();
+    let script = format!(
+        "{}; \"$env:CAD_TELEMETRY $env:CAD_UPDATE_CHECK $env:DO_NOT_TRACK\"",
+        set.join("; ")
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("CAD_TELEMETRY", "suya")
+        .env_remove("CAD_UPDATE_CHECK")
+        .env_remove("DO_NOT_TRACK")
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(shown.trim(), "suya 0 1");
 }
 
 #[test]
@@ -568,10 +647,7 @@ fn install_plan_from_preflight_executes_selected_installers_when_confirmed() {
     assert_eq!(plan.steps.len(), 2);
 
     let runner = MockCommandRunner::default();
-    let install_report = run_auto_install_with_runner(&plan, true, &runner);
-    assert!(install_report.executed);
-    assert!(install_report.succeeded);
-    assert_eq!(install_report.executed_step_ids.len(), 2);
+    assert!(run_steps(&plan.steps, &runner).is_empty());
     assert_eq!(runner.executed_commands().len(), 2);
 }
 

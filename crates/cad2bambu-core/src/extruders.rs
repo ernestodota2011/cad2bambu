@@ -9,9 +9,11 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemExtruders {
     extruders: Vec<usize>,
-    filament_count: usize,
+    filament_colors: Vec<String>,
     /// Piezas sin color, o con uno que no está en `filament_colors`, asignadas por orden.
-    pub assigned_by_order: usize,
+    assigned_by_order: usize,
+    /// Las asignadas por orden que sí tienen color propio.
+    recolored: usize,
 }
 
 impl ItemExtruders {
@@ -19,7 +21,46 @@ impl ItemExtruders {
         self.extruders
             .get(index)
             .copied()
-            .unwrap_or_else(|| by_order(index, self.filament_count))
+            .unwrap_or_else(|| by_order(index, self.filament_colors.len()))
+    }
+
+    /// Lo que no coincide entre los colores pedidos y los del diseño.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let [only] = self.filament_colors.as_slice() else {
+            return self.multicolor_warnings();
+        };
+        if self.recolored == 0 || self.extruders.len() < 2 {
+            return Vec::new();
+        }
+        vec![tr!(
+            es: "Pediste un solo color: {} pieza(s) que tienen otro en el diseño se imprimirán en {only}.",
+            en: "You asked for a single color: {} part(s) that have another one in the design will be printed in {only}.",
+            self.recolored,
+        )]
+    }
+
+    fn multicolor_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.assigned_by_order > 0 {
+            warnings.push(tr!(
+                es: "{} pieza(s) no tienen ninguno de los colores que pediste y recibieron uno por orden: revisa los colores en Bambu Studio antes de imprimir.",
+                en: "{} part(s) have none of the colors you asked for and were given one by order: check the colors in Bambu Studio before printing.",
+                self.assigned_by_order,
+            ));
+        }
+        let unused: Vec<&str> = (1..)
+            .zip(&self.filament_colors)
+            .filter(|(extruder, _)| !self.extruders.contains(extruder))
+            .map(|(_, color)| color.as_str())
+            .collect();
+        if !unused.is_empty() {
+            warnings.push(tr!(
+                es: "Ninguna pieza usa {}: si esperabas verlo, da ese color a una pieza del diseño.",
+                en: "No part uses {}: if you expected to see it, give that color to a part of the design.",
+                unused.join(", "),
+            ));
+        }
+        warnings
     }
 }
 
@@ -49,6 +90,7 @@ pub fn plan_item_extruders(
     }
 
     let mut assigned_by_order = 0;
+    let mut recolored = 0;
     let extruders = item_colors
         .iter()
         .enumerate()
@@ -61,6 +103,7 @@ pub fn plan_item_extruders(
             matching.map_or_else(
                 || {
                     assigned_by_order += 1;
+                    recolored += usize::from(color.is_some());
                     by_order(index, filament_colors.len())
                 },
                 |filament| filament + 1,
@@ -69,8 +112,9 @@ pub fn plan_item_extruders(
         .collect();
     Ok(ItemExtruders {
         extruders,
-        filament_count: filament_colors.len(),
+        filament_colors: filament_colors.to_vec(),
         assigned_by_order,
+        recolored,
     })
 }
 
@@ -124,6 +168,7 @@ fn read_item_colors(model_xml: &str) -> Result<Vec<Option<String>>, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::{Language, use_in_this_thread};
     use crate::threemf::write_zip;
     use tempfile::TempDir;
 
@@ -162,5 +207,62 @@ mod tests {
         assert_eq!(plan.extruders, [2, 2, 1, 2]);
         assert_eq!(plan.assigned_by_order, 2);
         assert_eq!(plan.for_item(4), 1);
+    }
+
+    #[test]
+    fn colors_that_do_not_match_the_design_are_told() {
+        let resources = format!(
+            r#"{MATERIALS}<object id="3" pid="1" pindex="0"/><object id="4" pid="1" pindex="1"/><object id="5"/>"#
+        );
+        let [orange, blue, bare] = ["3", "4", "5"].map(|id| format!(r#"<item objectid="{id}"/>"#));
+        let both = format!("{orange}{blue}");
+        let two = ["#4A6FA5", "#D9822B"];
+        for (case, items, colors, es, en) in [
+            ("cada una con el suyo", &both, &two[..], vec![], vec![]),
+            (
+                "uno de más",
+                &both,
+                &["#4A6FA5", "#FF0000", "#D9822B", "#00FF00"][..],
+                vec!["Ninguna pieza usa #FF0000, #00FF00"],
+                vec!["No part uses #FF0000, #00FF00"],
+            ),
+            (
+                "ninguno de la pieza",
+                &format!("{blue}{orange}{bare}"),
+                &["#4A6FA5", "#FF0000"][..],
+                vec!["2 pieza(s) no tienen ninguno de los colores que pediste"],
+                vec!["2 part(s) have none of the colors you asked for"],
+            ),
+            (
+                "uno para varias",
+                &format!("{both}{orange}{bare}"),
+                &["#4a6fa5"][..],
+                vec!["Pediste un solo color: 2 pieza(s)"],
+                vec!["You asked for a single color: 2 part(s)"],
+            ),
+            (
+                "otro color para la única pieza",
+                &orange,
+                &["#FF0000"][..],
+                vec![],
+                vec![],
+            ),
+            (
+                "piezas sin color",
+                &bare.repeat(2),
+                &["#FF0000"][..],
+                vec![],
+                vec![],
+            ),
+        ] {
+            for (language, expected) in [(Language::Es, es), (Language::En, en)] {
+                let _language = use_in_this_thread(language);
+                let found = plan(&resources, items, colors).warnings();
+                assert_eq!(found.len(), expected.len(), "{case}: {found:?}");
+                for (text, start) in found.iter().zip(expected) {
+                    assert!(text.starts_with(start), "{case}: {text}");
+                }
+            }
+        }
     }
 }

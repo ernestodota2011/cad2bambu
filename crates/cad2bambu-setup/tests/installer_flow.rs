@@ -6,9 +6,7 @@ use std::time::{Duration, Instant};
 use cad2bambu_core::ErrorCode;
 use cad2bambu_setup::AgentClientKind;
 use cad2bambu_setup::cad_tool::{cad_exe, install_command};
-use cad2bambu_setup::installer::{
-    CommandRunner, InstallPlan, WindowsCommandRunner, run_auto_install,
-};
+use cad2bambu_setup::installer::{CommandRunner, InstallPlan, WindowsCommandRunner, run_steps};
 use cad2bambu_setup::mcp_config::{
     McpTargetPaths, merge_codex_toml, merge_mcp_servers_json, register_mcp_for_clients,
 };
@@ -87,6 +85,113 @@ fn preflight_only_accepts_cad_from_the_installed_layout_or_its_override() {
     let report = preflight(&probe, base);
     assert!(report.checks[5].passed, "{}", report.checks[5].detail);
     assert_eq!(report.cad_exe_path, Some(custom));
+}
+
+fn answers(probe: &mut MockSystemProbe, exe: &Path, stdout: &str) {
+    probe.set_command_response(
+        &format!("{} --version", exe.display()),
+        Ok(CommandOutput {
+            success: true,
+            status_code: Some(0),
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }),
+    );
+}
+
+#[test]
+fn included_tools_must_answer_with_their_exact_version() {
+    let base = Path::new(BASE);
+    let (uv, cad) = (base.join("bin").join("uv.exe"), cad_exe(base));
+    for other in ["cad 0.11.30rc1", "cad 0.11.300", "cad 10.11.30", ""] {
+        let mut probe = MockSystemProbe::healthy_windows_default(base);
+        answers(&mut probe, &cad, other);
+        let report = preflight(&probe, base);
+        assert!(!report.checks[5].passed, "{other}");
+        assert_eq!(report.cad_exe_path, None, "{other}");
+        let plan = InstallPlan::from_preflight(&report, &[]);
+        assert_eq!(ids(&plan), (vec!["cad_tool"], vec![]), "{other}");
+    }
+
+    let mut probe = MockSystemProbe::healthy_windows_default(base);
+    answers(&mut probe, &uv, "uv 0.14.0 (1a2b3c4d5 2026-11-20)\n");
+    assert!(preflight(&probe, base).checks[5].passed);
+    answers(&mut probe, &uv, "uv 0.13.9 (1a2b3c4d5 2026-11-20)\n");
+    let report = preflight(&probe, base);
+    assert!(report.checks[5].detail.contains("0.13.9"));
+    assert!(!report.checks[5].passed);
+
+    let mut probe = MockSystemProbe::healthy_windows_default(base);
+    probe.add_file_path(&base.join("orca-slicer").join("orca-slicer.exe"), "2.4.1");
+    let report = preflight(&probe, base);
+    assert!(!report.checks[5].passed);
+    assert!(report.checks[5].detail.contains("2.4.1"));
+    assert_eq!(report.orca_exe_path, None);
+}
+
+#[test]
+fn a_uv_from_the_path_is_not_used() {
+    let base = Path::new(BASE);
+    let mut probe = MockSystemProbe::healthy_windows_default(base);
+    probe.remove_file(&base.join("bin").join("uv.exe"));
+    let stray = PathBuf::from(r"C:\Users\Usuario\.local\bin\uv.exe");
+    answers(&mut probe, &stray, "uv 0.14.0\n");
+    probe.add_path_bin("uv", stray);
+    let report = preflight(&probe, base);
+    assert!(!report.checks[5].passed);
+    assert_eq!(report.uv_exe_path, None);
+}
+
+#[test]
+fn every_library_bambu_studio_needs_is_checked() {
+    let base = Path::new(BASE);
+    for dll in [
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_atomic_wait.dll",
+        "msvcp140_codecvt_ids.dll",
+        "concrt140.dll",
+    ] {
+        let mut probe = MockSystemProbe::healthy_windows_default(base);
+        probe.remove_file(&Path::new(r"C:\Windows\System32").join(dll));
+        let report = preflight(&probe, base);
+        assert!(!report.checks[1].passed, "{dll}");
+        assert!(report.checks[1].detail.contains(dll), "{dll}");
+    }
+}
+
+#[test]
+fn another_bambu_studio_version_that_works_is_a_notice_and_unusable_profiles_a_failure() {
+    let base = Path::new(BASE);
+    let studio = Path::new(r"C:\Program Files\Bambu Studio");
+    let mut probe = MockSystemProbe::healthy_windows_default(base);
+    probe.add_file_path(&studio.join("bambu-studio.exe"), "02.09.02.65");
+    let tested = preflight(&probe, base).checks[3].detail.clone();
+    probe.add_file_path(&studio.join("bambu-studio.exe"), "02.10.00.12");
+    let report = preflight(&probe, base);
+    assert!(report.all_passed, "{report:?}");
+    let detail = &report.checks[3].detail;
+    assert!(detail.contains("02.10.00.12"), "{detail}");
+    assert!(detail.contains("02.09.02.65"), "{detail}");
+    assert_eq!(tested.matches("02.09.02.65").count(), 1, "{tested}");
+
+    let machine = r"resources\profiles\BBL\machine\Bambu Lab P2S 0.4 nozzle.json";
+    probe.add_file_path(&studio.join(machine), "falta fdm_bbl_3dp_001_common");
+    let report = preflight(&probe, base);
+    assert!(!report.checks[3].passed);
+    let detail = &report.checks[3].detail;
+    assert!(detail.contains("fdm_bbl_3dp_001_common"), "{detail}");
+
+    let own = PathBuf::from(r"E:\perfiles\BBL");
+    probe.set_env("CAD2BAMBU_BAMBU_PROFILES_DIR", &own.to_string_lossy());
+    probe.add_file_path(&own.join(r"machine\Bambu Lab P2S 0.4 nozzle.json"), "{}");
+    assert!(preflight(&probe, base).checks[3].passed);
+
+    probe.set_env("CAD2BAMBU_BAMBU_EXE", r"E:\no-existe\bambu-studio.exe");
+    let report = preflight(&probe, base);
+    assert!(!report.checks[3].passed);
+    assert!(report.checks[3].detail.contains("CAD2BAMBU_BAMBU_EXE"));
 }
 
 #[test]
@@ -233,6 +338,22 @@ fn captured_output_keeps_accents() {
 }
 
 #[test]
+fn a_failed_step_keeps_its_own_exit_code() {
+    for (command, expected) in [
+        ("cmd /D /C exit 0", 0),
+        ("cmd /D /C exit 5", 5),
+        ("cmd /D /C exit -1978334974", -1978334974),
+        ("cmd /D /C exit 5; cmd /D /C exit 0", 0),
+        ("Get-Item 'C:\\no existe'", 1),
+        ("no-existe-winget install", 1),
+    ] {
+        let out = WindowsCommandRunner.run_shell_command(command).unwrap();
+        assert_eq!(out.status_code, Some(expected), "{command}");
+        assert_eq!(out.success, expected == 0, "{command}");
+    }
+}
+
+#[test]
 fn tools_are_queried_without_telemetry_and_in_utf8() {
     let out = WindowsSystemProbe::new()
         .run_command(
@@ -310,7 +431,7 @@ fn registration_works_with_spaces_accents_and_enie_in_every_path() {
         antigravity_mcp_json: user.join(".gemini").join("mcp_config.json"),
     };
     for _ in 0..2 {
-        register_mcp_for_clients(&targets, &ALL_CLIENTS, &exe).unwrap();
+        register_mcp_for_clients(&targets, &ALL_CLIENTS, &exe);
     }
     let expected = exe.to_string_lossy();
     for path in [
@@ -351,9 +472,9 @@ fn provisions_cad_for_real_in_a_clean_folder() {
     assert_eq!(plan.steps.len(), 1, "{:?}", report.checks[5]);
 
     let started = Instant::now();
-    let result = run_auto_install(&plan, true);
+    let failures = run_steps(&plan.steps, &WindowsCommandRunner);
     println!("cad instalado en {:?}", started.elapsed());
-    assert_eq!(result.error_message, None);
+    assert!(failures.is_empty(), "{failures:?}");
 
     let after = check_bundled_tools(&probe, &base);
     assert_eq!(after.cad_exe, Some(cad_exe(&base)));

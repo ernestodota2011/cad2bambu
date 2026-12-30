@@ -1,22 +1,23 @@
 use crate::extruders::plan_item_extruders;
 use crate::filaments::conversion_warnings;
-use crate::job::{JobLayout, remove_if_present};
+use crate::job::{JobLease, is_same_file};
 use crate::manifest::{
     JobManifest, MANIFEST_SCHEMA_VERSION, ManifestFiles, relative_name, write_manifest,
 };
 use crate::placement::{
-    DesignBody, above_empty_layers, airborne_bodies, outside_bed, read_design, require_design_kept,
-    require_every_body_printed, write_assembly,
+    DesignBody, outside_bed, read_design, require_design_kept, require_every_body_printed,
+    require_no_airborne_body, write_assembly,
 };
 use crate::profiles::{
-    build_orca_profiles, flatten_bambu_profiles, format_dim, read_json_map,
-    validate_filament_colors, write_json_map,
+    BambuIds, build_orca_profiles, flatten_bambu_profiles, format_dim, read_bambu_ids,
+    read_json_map, validate_filament_colors, write_json_map,
 };
 use crate::slicer::{self, SlicerError};
 use crate::threemf::{
     MODEL_SETTINGS_ENTRY, PROJECT_SETTINGS_ENTRY, ROOT_MODEL_ENTRY, atomic_copy, invalid_xml,
     io_err, open_3mf, read_zip_string, read_zip_string_opt, rewrite_3mf, write_atomic, xml_attr,
 };
+use crate::validation::verdict_beside;
 use crate::{
     ConversionDeliverable, ConvertRequest, CoreError, ErrorCode, FilamentUsage, PrinterSpec,
     SliceSummary, ToolchainPaths, inspect_3mf_geometry, tr,
@@ -61,8 +62,9 @@ pub fn validate_layer_height(
             ),
         ));
     }
+    // min_layer_height y max_layer_height de los perfiles de la P2S con sus cuatro boquillas.
     let min_lh = nozzle_mm * 0.20;
-    let max_lh = nozzle_mm * 0.75;
+    let max_lh = nozzle_mm * 0.70;
     if lh < min_lh - 1e-6 || lh > max_lh + 1e-6 {
         return Err(CoreError::new(
             ErrorCode::InvalidInput,
@@ -71,8 +73,8 @@ pub fn validate_layer_height(
                 en: "A layer height of {lh:.2} mm is out of range for a {nozzle_mm:.2} mm nozzle (allowed: {min_lh:.2} to {max_lh:.2} mm).",
             ),
             tr!(
-                es: "Ajusta layer_height_mm entre {min_lh:.2} y {max_lh:.2} mm (del 20 al 75 % de la boquilla).",
-                en: "Set layer_height_mm between {min_lh:.2} and {max_lh:.2} mm (20% to 75% of the nozzle).",
+                es: "Pide una altura de capa entre {min_lh:.2} y {max_lh:.2} mm, lo que admite la impresora con esa boquilla.",
+                en: "Ask for a layer height between {min_lh:.2} and {max_lh:.2} mm, which is what the printer takes with that nozzle.",
             ),
         ));
     }
@@ -92,10 +94,31 @@ async fn convert_with_config(
     req: &ConvertRequest,
     config: Option<&Path>,
 ) -> Result<ConversionDeliverable, CoreError> {
-    crate::job::validate_job_name(&req.job_name)?;
+    let mut job = JobLease::open(&req.output_dir, &req.job_name)?;
+    let deliverable = convert_in_job(toolchain, &mut job, req, config).await?;
+    job.publish().await?;
+    Ok(deliverable)
+}
+
+/// Deja la conversión preparada en `job`, sin entregarla. La entrada puede ser la pieza que ese mismo
+/// trabajo tiene preparada.
+pub(crate) async fn convert_in_job(
+    toolchain: &ToolchainPaths,
+    job: &mut JobLease,
+    req: &ConvertRequest,
+    config: Option<&Path>,
+) -> Result<ConversionDeliverable, CoreError> {
     validate_filament_colors(&req.filament_colors)?;
     validate_layer_height(req.layer_height_mm, req.printer.nozzle_mm)?;
-    if !req.source_3mf.is_file() {
+    let layout = job.layout().clone();
+    let source_is_job_model =
+        req.source_3mf == layout.cad_3mf || is_same_file(&req.source_3mf, &layout.cad_3mf);
+    let input = if source_is_job_model {
+        job.current(&layout.cad_3mf)
+    } else {
+        req.source_3mf.clone()
+    };
+    if !input.is_file() {
         return Err(CoreError::new(
             ErrorCode::InvalidInput,
             tr!(
@@ -109,15 +132,15 @@ async fn convert_with_config(
             ),
         ));
     }
-    reject_slicer_project(&req.source_3mf)?;
+    reject_slicer_project(&input)?;
 
-    let layout = JobLayout::create(&req.output_dir, &req.job_name)?;
+    let stage = job.start()?;
     let tmp_dir = slicer::work_dir()?;
 
     // Todo se lee de esta copia: la entrada puede ser uno de los archivos que se publican al final.
     let source = tmp_dir.path().join(relative_name(&layout.cad_3mf));
-    fs::copy(&req.source_3mf, &source).map_err(io_err)?;
-    let source_is_job_model = is_same_file(&req.source_3mf, &layout.cad_3mf);
+    fs::copy(&input, &source).map_err(io_err)?;
+    let known = verdict_beside(&input, &source)?;
 
     let geometry = inspect_3mf_geometry(&source, &req.printer)?;
     let extruders = plan_item_extruders(&source, &req.filament_colors)?;
@@ -140,6 +163,7 @@ async fn convert_with_config(
     }
     let layer_height = process.get("layer_height").and_then(Value::as_str);
     let layer_height = layer_height.and_then(|height| height.parse().ok());
+    require_no_airborne_body(&design, layer_height.unwrap_or(req.printer.nozzle_mm / 2.0))?;
 
     let raw_project = run_slicer(
         &toolchain.bambu_studio_exe,
@@ -197,7 +221,7 @@ async fn convert_with_config(
             &tmp_dir.path().join("orca_profiles"),
         )
         .await?;
-        keep_prime_tower_place(&project, &orca_profiles.process_json)?;
+        keep_prime_tower(&project, &orca_profiles.process_json)?;
         let orca_input = tmp_dir.path().join("orca_input.3mf");
         prepare_orca_input_3mf(&project, &orca_input)?;
         let sliced = run_slicer(
@@ -239,50 +263,50 @@ async fn convert_with_config(
         (colored, sliced)
     };
 
+    let sliced = identify_printer_and_filaments(
+        &sliced,
+        &tmp_dir.path().join(&gcode_name),
+        &read_bambu_ids(
+            &toolchain.bambu_profiles_dir,
+            &req.printer,
+            &flattened_bambu,
+        )?,
+        req.filament_colors.len(),
+    )?;
+
     require_every_piece_sliced(&project, &sliced)?;
     let to_bed = require_design_on_bed(&design, &sliced, &gcode_name, &req.printer)?;
     require_every_body_printed(&design, &to_bed, &sliced)?;
-    let mut summary = parse_slice_summary(&sliced)?;
+    let slice = read_slice(&sliced)?;
+    if is_multicolor {
+        require_several_filaments(&slice.used_colors)?;
+    }
+    let mut summary = slice.summary;
+    summary.warnings.extend(known.warnings);
     summary
         .warnings
         .extend(conversion_warnings(req.filament_colors.len(), config));
-    let airborne = airborne_bodies(&design, layer_height.unwrap_or(req.printer.nozzle_mm / 2.0));
-    if !airborne.is_empty() {
-        summary.warnings.push(tr!(
-            es: "Piezas en el aire, que se imprimirían sin apoyo: {}. No llegan a la cama ni tocan otra pieza que llegue: pon cada pieza suelta en z = 0 en el diseño.",
-            en: "Parts in the air, which would be printed without support: {}. They do not reach the bed or touch another part that does: put each loose part at z = 0 in the design.",
-            airborne.join(", "),
-        ));
-    }
-    if is_multicolor {
-        require_several_filaments(&summary)?;
-    }
-    if is_multicolor && extruders.assigned_by_order > 0 {
-        summary.warnings.push(tr!(
-            es: "{} pieza(s) sin color, o con un color que no está en filament_colors, recibieron filamento por orden: revisa los colores en Bambu Studio antes de imprimir.",
-            en: "{} part(s) with no color, or with a color that is not in filament_colors, were given a filament by order: check the colors in Bambu Studio before printing.",
-            extruders.assigned_by_order,
-        ));
-    }
+    summary.warnings.extend(extruders.warnings());
+    summary.warnings.push(profile_warning(&req.printer));
 
-    // El manifiesto sale primero y vuelve al final: mientras falta, la carpeta está incompleta.
-    remove_if_present(&layout.manifest_json)?;
     if !source_is_job_model {
-        atomic_copy(&source, &layout.cad_3mf)?;
-        remove_if_present(&layout.preview_png)?;
-        for view in layout.extra_views() {
-            remove_if_present(&view)?;
+        stage.retire_previous_model(&layout, &req.source_3mf);
+        let model = stage.staged(&layout.cad_3mf);
+        atomic_copy(&source, &model)?;
+        if let Some(verdict) = known.verdict {
+            verdict
+                .for_copy(&model)
+                .save(&stage.staged(&layout.validation_json))?;
         }
     }
-    atomic_copy(&project, &layout.project_3mf)?;
-    atomic_copy(&sliced, &layout.gcode_3mf)?;
-    if !layout.preview_png.is_file() {
-        extract_plate_preview(&project, &layout.preview_png)?;
+    atomic_copy(&project, &stage.staged(&layout.project_3mf))?;
+    atomic_copy(&sliced, &stage.staged(&layout.gcode_3mf))?;
+    if stage.current(&layout.preview_png).is_none() {
+        extract_plate_preview(&project, &stage.staged(&layout.preview_png))?;
     }
-    let preview_png = layout
-        .preview_png
-        .is_file()
-        .then(|| layout.preview_png.clone());
+    let preview_png = stage
+        .current(&layout.preview_png)
+        .map(|_| layout.preview_png.clone());
 
     let job_id = req
         .job_id
@@ -290,7 +314,7 @@ async fn convert_with_config(
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     write_manifest(
-        &layout.manifest_json,
+        &stage.staged(&layout.manifest_json),
         &JobManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             job_id: job_id.clone(),
@@ -309,7 +333,7 @@ async fn convert_with_config(
                 extra_views: layout
                     .extra_views()
                     .iter()
-                    .filter(|view| view.is_file())
+                    .filter(|view| stage.current(view).is_some())
                     .map(|view| relative_name(view))
                     .collect(),
             },
@@ -327,12 +351,13 @@ async fn convert_with_config(
     })
 }
 
-/// Pasa a OrcaSlicer el sitio de la torre de purga del proyecto. Bambu Studio coloca el conjunto lejos de
-/// él; con el suyo por defecto, OrcaSlicer puede poner la torre encima de las piezas.
-fn keep_prime_tower_place(project_3mf: &Path, orca_process: &Path) -> Result<(), CoreError> {
+/// Pasa a OrcaSlicer el sitio de la torre de purga del proyecto y cuánto se purga. Bambu Studio coloca el
+/// conjunto lejos de ella; con los valores de OrcaSlicer la torre puede quedar encima de las piezas, y cada
+/// cambio purga el 30 % de lo que calcula Bambu Studio y mezcla los colores.
+fn keep_prime_tower(project_3mf: &Path, orca_process: &Path) -> Result<(), CoreError> {
     let settings = read_project_settings(&mut open_3mf(project_3mf)?)?;
     let mut process = read_json_map(orca_process)?;
-    for key in ["wipe_tower_x", "wipe_tower_y"] {
+    for key in ["wipe_tower_x", "wipe_tower_y", "flush_multiplier"] {
         if let Some(value) = settings.get(key) {
             process.insert(key.into(), value.clone());
         }
@@ -340,11 +365,57 @@ fn keep_prime_tower_place(project_3mf: &Path, orca_process: &Path) -> Result<(),
     write_json_map(orca_process, &process)
 }
 
-/// Dice el motivo de los fallos que dependen del sitio de las piezas; el laminador solo da un código.
+/// Texto para personas del fallo de un laminador, que solo da un código. Bambu Studio deja además su
+/// explicación en el `result.json` de `out_dir`.
+pub(crate) fn explain_exit_code(failure: SlicerError, label: &str, out_dir: &Path) -> SlicerError {
+    const SLICING_FAILED: i32 = -100;
+    let Some(code) = failure.exit_code else {
+        return failure;
+    };
+    let error = if code == SLICING_FAILED {
+        CoreError::new(
+            ErrorCode::ProcessFailed,
+            tr!(
+                es: "{label} no pudo laminar el diseño (código {code}).",
+                en: "{label} could not slice the design (code {code}).",
+            ),
+            tr!(
+                es: "Revisa que no haya paredes ni relieves más finos que la línea de la boquilla (0.4 mm) ni partes sueltas en el aire, y convierte otra vez.",
+                en: "Check that there are no walls or raised details thinner than the line of the nozzle (0.4 mm) and no loose parts in the air, and convert again.",
+            ),
+        )
+    } else {
+        let reason = read_json_map(&out_dir.join("result.json"))
+            .ok()
+            .and_then(|result| Some(result.get("error_string")?.as_str()?.trim().to_string()))
+            .filter(|reason| !reason.is_empty());
+        CoreError::new(
+            ErrorCode::ProcessFailed,
+            match reason {
+                Some(reason) => tr!(
+                    es: "{label} falló (código {code}): {reason}",
+                    en: "{label} failed (code {code}): {reason}",
+                ),
+                None => tr!(
+                    es: "{label} falló (código {code}).",
+                    en: "{label} failed (code {code}).",
+                ),
+            },
+            tr!(
+                es: "Convierte otra vez. Si se repite, ejecuta 'cad2bambu doctor' para comprobar los laminadores.",
+                en: "Convert again. If it happens again, run 'cad2bambu doctor' to check the slicers.",
+            ),
+        )
+    };
+    SlicerError {
+        exit_code: Some(code),
+        error,
+    }
+}
+
+/// Dice el motivo de los fallos que dependen del sitio de las piezas.
 fn explain_slicing_failure(failure: SlicerError, design: &[DesignBody]) -> CoreError {
-    const EMPTY_LAYERS: i32 = -100;
     const TOWER_OVER_THE_SET: i32 = -101;
-    let above = above_empty_layers(design);
     match failure.exit_code {
         Some(TOWER_OVER_THE_SET) => {
             let names = design.iter().map(|body| body.name.clone()).collect();
@@ -352,18 +423,6 @@ fn explain_slicing_failure(failure: SlicerError, design: &[DesignBody]) -> CoreE
                 .err()
                 .unwrap_or(failure.error)
         }
-        Some(EMPTY_LAYERS) if !above.is_empty() => CoreError::new(
-            ErrorCode::ValidationFailed,
-            tr!(
-                es: "El diseño deja capas vacías debajo de estas piezas y el laminador no lo acepta (código {EMPTY_LAYERS}): {}.",
-                en: "The design leaves empty layers below these parts and the slicer does not accept it (code {EMPTY_LAYERS}): {}.",
-                above.join(", "),
-            ),
-            tr!(
-                es: "Pon cada pieza suelta en z = 0 en el diseño, o únela a otra que llegue a la cama.",
-                en: "Put each loose part at z = 0 in the design, or join it to another one that reaches the bed.",
-            ),
-        ),
         _ => failure.error,
     }
 }
@@ -412,14 +471,8 @@ fn require_every_piece_sliced(project_3mf: &Path, sliced_3mf: &Path) -> Result<(
     )
 }
 
-fn require_several_filaments(summary: &SliceSummary) -> Result<(), CoreError> {
-    let used: Vec<&str> = summary
-        .filaments
-        .iter()
-        .filter(|filament| filament.used_grams > 0.0)
-        .map(|filament| filament.hex_color.as_str())
-        .collect();
-    if used.len() >= 2 {
+fn require_several_filaments(used_colors: &[String]) -> Result<(), CoreError> {
+    if used_colors.len() >= 2 {
         return Ok(());
     }
     Err(CoreError::new(
@@ -427,7 +480,7 @@ fn require_several_filaments(summary: &SliceSummary) -> Result<(), CoreError> {
         tr!(
             es: "Pediste varios colores, pero el laminado usa un solo filamento ({}).",
             en: "You asked for several colors, but the sliced file uses a single filament ({}).",
-            used.join(", "),
+            used_colors.join(", "),
         ),
         tr!(
             es: "Da a cada pieza del script el color de su filamento (por ejemplo pieza.color = \"#D9822B\") o pide un solo color.",
@@ -511,10 +564,6 @@ fn reject_slicer_project(source: &Path) -> Result<(), CoreError> {
             en: "Use the original 3MF of the model as input: the file '<job_name>.cad.3mf' in the job folder.",
         ),
     ))
-}
-
-fn is_same_file(a: &Path, b: &Path) -> bool {
-    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn read_project_settings(zin: &mut ZipArchive<fs::File>) -> Result<Map<String, Value>, CoreError> {
@@ -958,43 +1007,174 @@ fn strip_model_metadata(model: &[u8]) -> Result<Vec<u8>, CoreError> {
     }
 }
 
+/// Escribe en el laminado para qué impresora y qué filamentos es. Por línea de comandos los laminadores
+/// lo dejan vacío o a medias, y Bambu Studio lo exige para enviar el archivo a la impresora.
+fn identify_printer_and_filaments(
+    sliced: &Path,
+    dst: &Path,
+    ids: &BambuIds,
+    filament_count: usize,
+) -> Result<PathBuf, CoreError> {
+    let slice_info = read_zip_string(&mut open_3mf(sliced)?, SLICE_INFO_ENTRY)?;
+    let slice_info = fill_slice_info(&slice_info, ids, filament_count)?;
+    rewrite_3mf(sliced, dst, &[], |name, bytes| {
+        Ok(Some(if name == SLICE_INFO_ENTRY {
+            slice_info.clone().into_bytes()
+        } else {
+            bytes
+        }))
+    })?;
+    Ok(dst.to_path_buf())
+}
+
+fn fill_slice_info(xml: &str, ids: &BambuIds, filament_count: usize) -> Result<String, CoreError> {
+    // La P2S tiene una sola boquilla: todos los filamentos pedidos van a la 1.
+    let nozzle_of_each = vec!["1"; filament_count].join(" ");
+    let mut reader = Reader::from_str(xml);
+    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut buf = Vec::new();
+    loop {
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| invalid_xml(SLICE_INFO_ENTRY, &e))?;
+        let filled = match &event {
+            Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
+                "metadata" => match xml_attr(e, "key")?.as_deref() {
+                    Some("printer_model_id") => Some(("value", ids.printer_model.as_deref())),
+                    Some("filament_maps") => Some(("value", Some(nozzle_of_each.as_str()))),
+                    _ => None,
+                },
+                "filament" => Some(("tray_info_idx", ids.filament.as_deref())),
+                _ => None,
+            },
+            Event::Eof => return into_utf8(writer, SLICE_INFO_ENTRY),
+            _ => None,
+        };
+        let event = match (event, filled) {
+            (Event::Start(e), Some((key, Some(value)))) => Event::Start(with_attr(&e, key, value)?),
+            (Event::Empty(e), Some((key, Some(value)))) => Event::Empty(with_attr(&e, key, value)?),
+            (event, _) => event,
+        };
+        writer.write_event(event).map_err(xml_err)?;
+        buf.clear();
+    }
+}
+
+fn with_attr(e: &BytesStart<'_>, key: &str, value: &str) -> Result<BytesStart<'static>, CoreError> {
+    let mut attributes = Vec::new();
+    for attribute in e.attributes() {
+        attributes.push(attribute.map_err(|err| invalid_xml(SLICE_INFO_ENTRY, &err.into()))?);
+    }
+    let mut filled = e.to_owned();
+    filled.clear_attributes();
+    let mut is_missing = true;
+    for attribute in attributes {
+        if attribute.key.as_ref() == key {
+            filled.push_attribute((key, value));
+            is_missing = false;
+        } else {
+            filled.push_attribute(attribute);
+        }
+    }
+    if is_missing {
+        filled.push_attribute((key, value));
+    }
+    Ok(filled)
+}
+
 pub fn parse_slice_summary(gcode_3mf_path: &Path) -> Result<SliceSummary, CoreError> {
+    Ok(read_slice(gcode_3mf_path)?.summary)
+}
+
+/// Los laminadores avisan con una clave interna, no con un texto.
+fn explain_slicer_warning(key: &str) -> String {
+    match key {
+        "bed_temperature_too_high_than_filament" => tr!(
+            es: "La cama caliente puede ablandar el filamento y atascar la boquilla: mantén la impresora ventilada, por ejemplo con la puerta abierta.",
+            en: "The hot bed can soften the filament and clog the nozzle: keep the printer ventilated, for example with the front door open.",
+        ),
+        _ => tr!(
+            es: "El laminador avisa: «{key}». Abre el proyecto .3mf en Bambu Studio para revisarlo antes de imprimir.",
+            en: "The slicer warns: \"{key}\". Open the .3mf project in Bambu Studio to check it before printing.",
+        ),
+    }
+}
+
+/// Lo que todo laminado da por supuesto y la persona no ve en el archivo.
+fn profile_warning(printer: &PrinterSpec) -> String {
+    let profile = printer.filament_profile_name.as_str();
+    let material = profile
+        .split_once(" @")
+        .map_or(profile, |(material, _)| material);
+    tr!(
+        es: "Laminado para {material} y sin soportes. Si usas otro material o hay partes que sobresalen sin nada debajo, abre el proyecto .3mf en Bambu Studio, cámbialo y lamina otra vez.",
+        en: "Sliced for {material} and without supports. If you use another material, or some parts stick out with nothing under them, open the .3mf project in Bambu Studio, change it and slice again.",
+    )
+}
+
+fn read_slice(gcode_3mf_path: &Path) -> Result<SliceReading, CoreError> {
     let mut zin = open_3mf(gcode_3mf_path)?;
     let slice_info_xml = read_zip_string(&mut zin, SLICE_INFO_ENTRY)?;
-    let mut summary = parse_slice_info_xml(&slice_info_xml)?;
+    let mut slice = parse_slice_info_xml(&slice_info_xml)?;
+    let summary = &mut slice.summary;
 
+    if !slice.unreadable.is_empty() {
+        summary.warnings.push(tr!(
+            es: "No se pudo leer del laminado: {}. Si aparece un 0, no es el valor real: compruébalo en Bambu Studio antes de imprimir.",
+            en: "Could not read from the sliced file: {}. If it shows as 0, that is not the real value: check it in Bambu Studio before printing.",
+            slice.unreadable.join(", "),
+        ));
+    }
     if let Some(gcode_text) = read_zip_string_opt(&mut zin, PLATE_GCODE_ENTRY)? {
         summary.filament_changes = count_filament_changes(&gcode_text);
     }
 
-    if summary.printer_model_id.trim().is_empty() {
-        summary.warnings.push(
-            tr!(
-                es: "printer_model_id está vacío en slice_info.config: Bambu Studio y OrcaSlicer no lo rellenan por línea de comandos. Verifica que la impresora elegida sea la Bambu Lab P2S.",
-                en: "printer_model_id is empty in slice_info.config: Bambu Studio and OrcaSlicer do not fill it in from the command line. Check that the selected printer is the Bambu Lab P2S.",
-            ),
-        );
+    if slice.unidentified {
+        summary.warnings.push(tr!(
+            es: "El archivo laminado no dice para qué impresora o filamento es. Si Bambu Studio no deja enviarlo, abre el proyecto .3mf, elige la Bambu Lab P2S y lamina otra vez.",
+            en: "The sliced file does not say which printer or filament it is for. If Bambu Studio does not let you send it, open the .3mf project, choose the Bambu Lab P2S and slice again.",
+        ));
     }
-    if summary.filaments.len() >= 2 || summary.filament_changes > 0 {
-        summary.warnings.push(
-            tr!(
-                es: "Impresión multicolor: recuerda verificar volúmenes de purga en la torre de cebado y calibración AMS antes de imprimir.",
-                en: "Multicolor print: remember to check the purge volumes of the prime tower and the AMS calibration before printing.",
-            ),
-        );
+    if summary.filaments.len() >= 2 {
+        summary.warnings.push(tr!(
+            es: "{} colores y {} cambios de filamento: al enviar la impresión, comprueba que cada color salga de la ranura del AMS donde lo cargaste. El peso ya incluye el plástico que se purga en cada cambio.",
+            en: "{} colors and {} filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it. The weight already includes the plastic purged at each change.",
+            summary.filaments.len(),
+            summary.filament_changes,
+        ));
     }
 
-    Ok(summary)
+    Ok(slice)
 }
 
-fn parse_slice_info_xml(xml: &str) -> Result<SliceSummary, CoreError> {
+/// Lo leído de un laminado. Un dato ilegible queda a 0 en `summary`, como exige el contrato del
+/// manifiesto, y se nombra en `unreadable`.
+struct SliceReading {
+    summary: SliceSummary,
+    unreadable: Vec<String>,
+    /// Color de los filamentos de los que no consta que se gasten 0 g.
+    used_colors: Vec<String>,
+    /// Falta el código de la impresora o el de algún filamento.
+    unidentified: bool,
+}
+
+fn parse_amount(text: Option<String>) -> Option<f64> {
+    let amount: f64 = text?.trim().parse().ok()?;
+    (amount.is_finite() && amount >= 0.0).then_some(amount)
+}
+
+fn parse_slice_info_xml(xml: &str) -> Result<SliceReading, CoreError> {
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
-    let mut estimated_seconds = 0_u64;
-    let mut total_weight_grams = 0.0_f64;
+    let mut estimated_seconds = None;
+    let mut total_weight_grams = None;
+    let mut unreadable = Vec::new();
+    let mut used_colors = Vec::new();
+    let mut unidentified = false;
     let mut printer_model_id = String::new();
     let mut filament_maps = String::new();
     let mut filaments = Vec::new();
+    let mut weighed = Some(0.0);
     let mut warnings = Vec::new();
 
     loop {
@@ -1002,22 +1182,12 @@ fn parse_slice_info_xml(xml: &str) -> Result<SliceSummary, CoreError> {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.name().as_ref() {
                 "metadata" => {
                     let key = xml_attr(e, "key")?;
-                    let value = xml_attr(e, "value")?.unwrap_or_default();
+                    let value = xml_attr(e, "value")?;
                     match key.as_deref() {
-                        Some("prediction") => {
-                            if let Ok(sec) = value.parse::<u64>() {
-                                estimated_seconds = sec;
-                            } else if let Ok(sec_f) = value.parse::<f64>() {
-                                estimated_seconds = sec_f.round().max(0.0) as u64;
-                            }
-                        }
-                        Some("weight") => {
-                            if let Ok(w) = value.parse::<f64>() {
-                                total_weight_grams = w;
-                            }
-                        }
-                        Some("printer_model_id") => printer_model_id = value,
-                        Some("filament_maps") => filament_maps = value,
+                        Some("prediction") => estimated_seconds = parse_amount(value),
+                        Some("weight") => total_weight_grams = parse_amount(value),
+                        Some("printer_model_id") => printer_model_id = value.unwrap_or_default(),
+                        Some("filament_maps") => filament_maps = value.unwrap_or_default(),
                         _ => {}
                     }
                 }
@@ -1026,29 +1196,32 @@ fn parse_slice_info_xml(xml: &str) -> Result<SliceSummary, CoreError> {
                     let filament_id = id_str.parse::<u32>().unwrap_or(0);
                     let filament_type = xml_attr(e, "type")?.unwrap_or_default();
                     let hex_color = xml_attr(e, "color")?.unwrap_or_default();
-                    let used_grams = xml_attr(e, "used_g")?
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0);
-                    let used_meters = xml_attr(e, "used_m")?
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0);
+                    let code = xml_attr(e, "tray_info_idx")?.unwrap_or_default();
+                    unidentified |= code.trim().is_empty();
+                    let used_grams = parse_amount(xml_attr(e, "used_g")?);
+                    let used_meters = parse_amount(xml_attr(e, "used_m")?);
+                    if used_grams.is_none() || used_meters.is_none() {
+                        unreadable.push(tr!(
+                            es: "consumo del filamento {filament_id}",
+                            en: "usage of filament {filament_id}",
+                        ));
+                    }
+                    if used_grams != Some(0.0) {
+                        used_colors.push(hex_color.clone());
+                    }
+                    weighed = used_grams.and_then(|grams| Some(weighed? + grams));
                     filaments.push(FilamentUsage {
                         filament_id,
                         filament_type,
                         hex_color,
-                        used_grams,
-                        used_meters,
+                        used_grams: used_grams.unwrap_or_default(),
+                        used_meters: used_meters.unwrap_or_default(),
                     });
                 }
                 "warning" => {
                     let msg = xml_attr(e, "msg")?.unwrap_or_default();
-                    let error_code = xml_attr(e, "error_code")?.unwrap_or_default();
                     if !msg.is_empty() {
-                        if error_code.is_empty() {
-                            warnings.push(msg);
-                        } else {
-                            warnings.push(format!("[{error_code}] {msg}"));
-                        }
+                        warnings.push(explain_slicer_warning(&msg));
                     }
                 }
                 _ => {}
@@ -1069,18 +1242,34 @@ fn parse_slice_info_xml(xml: &str) -> Result<SliceSummary, CoreError> {
         buf.clear();
     }
 
-    if total_weight_grams <= 0.0 && !filaments.is_empty() {
-        total_weight_grams = filaments.iter().map(|f| f.used_grams).sum();
+    if filaments.is_empty() {
+        weighed = None;
+        unreadable.push(tr!(es: "consumo de cada filamento", en: "usage of each filament"));
+    }
+    // Ninguna impresión dura 0 s; una pieza diminuta sí puede pesar 0.00 g.
+    let estimated_seconds = estimated_seconds.map(|seconds| seconds.round() as u64);
+    let estimated_seconds = estimated_seconds.filter(|&seconds| seconds > 0);
+    if estimated_seconds.is_none() {
+        unreadable.insert(0, tr!(es: "tiempo estimado", en: "estimated time"));
+    }
+    let total_weight_grams = total_weight_grams.filter(|&grams| grams > 0.0).or(weighed);
+    if total_weight_grams.is_none() {
+        unreadable.push(tr!(es: "peso total", en: "total weight"));
     }
 
-    Ok(SliceSummary {
-        estimated_seconds,
-        total_weight_grams,
-        filament_changes: 0,
-        filaments,
-        warnings,
-        printer_model_id,
-        filament_maps,
+    Ok(SliceReading {
+        unidentified: unidentified || printer_model_id.trim().is_empty(),
+        summary: SliceSummary {
+            estimated_seconds: estimated_seconds.unwrap_or_default(),
+            total_weight_grams: total_weight_grams.unwrap_or_default(),
+            filament_changes: 0,
+            filaments,
+            warnings,
+            printer_model_id,
+            filament_maps,
+        },
+        unreadable,
+        used_colors,
     })
 }
 
@@ -1138,7 +1327,9 @@ async fn run_slicer(
     args.push(format!("--outputdir={}", out_dir.display()));
     args.push(format!("--export-3mf={export_name}"));
     args.push(input.display().to_string());
-    slicer::run(exe, &args, out_dir, label).await?;
+    slicer::run(exe, &args, out_dir, label)
+        .await
+        .map_err(|failure| explain_exit_code(failure, label, out_dir))?;
 
     let exported = out_dir.join(export_name);
     if !exported.is_file() {
@@ -1198,6 +1389,7 @@ mod tests {
         box_xml, delivered_model, delivered_settings, named_parts, printed_gcode,
     };
     use crate::threemf::write_zip;
+    use crate::validation::ModelVerdict;
     use serde_json::json;
     use std::collections::BTreeSet;
     use tempfile::TempDir;
@@ -1208,7 +1400,8 @@ mod tests {
         COLORS.map(String::from).to_vec()
     }
 
-    /// 3MF como el de `cad`: tres piezas, naranja, naranja y azul; la del medio, girada y en alto.
+    /// 3MF como el de `cad`: tres piezas, naranja, naranja y azul; la del medio, girada, en alto y
+    /// apoyada de lado en la primera.
     fn write_source(path: &Path) {
         let mesh = r#"<mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="10" z="0"/><vertex x="0" y="0" z="10"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/><triangle v1="1" v2="2" v3="3"/><triangle v1="0" v2="3" v3="2"/></triangles></mesh>"#;
         let model = format!(
@@ -1221,7 +1414,7 @@ mod tests {
   <object id="4" type="model" name="cajón &amp; 日本" pid="1" pindex="0">{mesh}</object>
   <object id="5" type="model" name="base" pid="1" pindex="1">{mesh}</object>
  </resources>
- <build><item objectid="3"/><item objectid="4" transform="0 1 0 -1 0 0 0 0 1 9 12 4"/><item objectid="5" transform="1 0 0 0 1 0 0 0 1 20 0 0"/></build>
+ <build><item objectid="3"/><item objectid="4" transform="0 1 0 -1 0 0 0 0 1 9 10 4"/><item objectid="5" transform="1 0 0 0 1 0 0 0 1 20 0 0"/></build>
 </model>"##
         );
         write_zip(path, &[(ROOT_MODEL_ENTRY, model.as_bytes())]);
@@ -1253,7 +1446,8 @@ mod tests {
             "filament_settings_id": ["Bambu PLA Basic @BBL P2S"],
             "layer_height": "0.20",
             "wipe_tower_x": ["164.864"],
-            "wipe_tower_y": ["217.697"]
+            "wipe_tower_y": ["217.697"],
+            "flush_multiplier": ["1"]
         })
         .to_string();
         let model = model.replace(
@@ -1292,8 +1486,8 @@ mod tests {
     <metadata key="prediction" value="5098"/>
     <metadata key="weight" value="23.24"/>
     <metadata key="filament_maps" value="1"/>
-    <filament id="1" type="PLA" color="#4A6FA5" used_m="4.23" used_g="12.82"/>
-    <filament id="2" type="PLA" color="#D9822B" used_m="3.44" used_g="{second_filament_grams}"/>
+    <filament id="1" tray_info_idx="" type="PLA" color="#4A6FA5" used_m="4.23" used_g="12.82"/>
+    <filament id="2" tray_info_idx="" type="PLA" color="#D9822B" used_m="3.44" used_g="{second_filament_grams}"/>
     <warning msg="bed_temperature_too_high_than_filament" level="3" error_code="1000C001"/>
   </plate>
   <plate><object identify_id="9" name="en otra placa"/></plate>
@@ -1326,17 +1520,30 @@ mod tests {
     }
 
     #[test]
+    fn the_ids_are_written_even_where_the_slicer_left_no_place_for_them() {
+        let ids = BambuIds {
+            printer_model: Some("N7".into()),
+            filament: Some("GFA00".into()),
+        };
+        let xml = r#"<config><metadata key="printer_model_id"/><filament id="1"/><filament id="2" tray_info_idx=""/></config>"#;
+        assert_eq!(
+            fill_slice_info(xml, &ids, 2).unwrap(),
+            r#"<config><metadata key="printer_model_id" value="N7"/><filament id="1" tray_info_idx="GFA00"/><filament id="2" tray_info_idx="GFA00"/></config>"#
+        );
+    }
+
+    #[test]
     fn validates_layer_height_bounds() {
         assert!(validate_layer_height(None, 0.4).is_ok());
-        for good in [0.08, 0.20, 0.30] {
+        for good in [0.08, 0.20, 0.28] {
             assert!(validate_layer_height(Some(good), 0.4).is_ok(), "{good}");
         }
-        for bad in [0.07, 0.31, f64::NAN] {
+        for bad in [0.07, 0.29, 0.30, f64::NAN] {
             assert!(validate_layer_height(Some(bad), 0.4).is_err(), "{bad}");
         }
         for (language, allowed) in [
-            (Language::Es, "(permitido: de 0.08 a 0.30 mm)"),
-            (Language::En, "(allowed: 0.08 to 0.30 mm)"),
+            (Language::Es, "(permitido: de 0.08 a 0.28 mm)"),
+            (Language::En, "(allowed: 0.08 to 0.28 mm)"),
         ] {
             let _language = use_in_this_thread(language);
             let err = validate_layer_height(Some(0.9), 0.4).unwrap_err();
@@ -1433,16 +1640,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let sliced = tmp.path().join("out.gcode.3mf");
         write_sliced(&sliced, &[], "", "tapón ñ", "", "10.42");
-        for (language, warnings) in [
-            (Language::Es, ["está vacío", "Impresión multicolor"]),
-            (Language::En, ["is empty", "Multicolor print"]),
-        ] {
-            let _language = use_in_this_thread(language);
-            let summary = parse_slice_summary(&sliced).unwrap();
-            for text in warnings {
-                assert!(summary.warnings.iter().any(|w| w.contains(text)), "{text}");
-            }
-        }
         let summary = parse_slice_summary(&sliced).unwrap();
         assert_eq!(summary.estimated_seconds, 5098);
         assert!((summary.total_weight_grams - 23.24).abs() < 1e-6);
@@ -1451,9 +1648,182 @@ mod tests {
         assert_eq!(summary.filaments[0].hex_color, "#4A6FA5");
         assert!((summary.filaments[1].used_meters - 3.44).abs() < 1e-6);
         assert_eq!(summary.filament_maps, "1");
-        for text in ["1000C001", "printer_model_id"] {
-            assert!(summary.warnings.iter().any(|w| w.contains(text)), "{text}");
+    }
+
+    #[test]
+    fn what_cannot_be_read_from_the_slice_is_told_instead_of_passing_as_zero() {
+        let tmp = TempDir::new().unwrap();
+        let sliced = tmp.path().join("out.gcode.3mf");
+        write_sliced(&sliced, &[], "", "tapón ñ", "", "10.42");
+        let edited = tmp.path().join("editado.gcode.3mf");
+        let unread = |changes: &[(&str, &str)]| {
+            rewrite_3mf(&sliced, &edited, &[], |name, bytes| {
+                if name != SLICE_INFO_ENTRY {
+                    return Ok(Some(bytes));
+                }
+                let mut xml = String::from_utf8(bytes).unwrap();
+                for (from, to) in changes {
+                    assert!(xml.contains(from), "{from}");
+                    xml = xml.replace(from, to);
+                }
+                Ok(Some(xml.into_bytes()))
+            })
+            .unwrap();
+            let summary = parse_slice_summary(&edited).unwrap();
+            let start = [
+                "No se pudo leer del laminado: ",
+                "Could not read from the sliced file: ",
+            ];
+            let told = summary.warnings.iter().find_map(|warning| {
+                let told = start.iter().find_map(|start| warning.strip_prefix(start))?;
+                Some(told.split_once('.').unwrap().0.to_string())
+            });
+            (told, summary.total_weight_grams)
+        };
+
+        let time = r#""prediction" value="5098""#;
+        let weight = r#""weight" value="23.24""#;
+        let [first, second] = [r#"used_g="12.82""#, r#"used_g="10.42""#];
+        let nothing = r#""weight" value="0.00""#;
+        let _language = use_in_this_thread(Language::Es);
+        assert_eq!(unread(&[]), (None, 23.24));
+        for bad in ["", "abc", "nan", "inf", "-5", "0"] {
+            let changed = format!(r#""prediction" value="{bad}""#);
+            let told = unread(&[(time, &changed)]).0;
+            assert_eq!(told.as_deref(), Some("tiempo estimado"), "{bad:?}");
         }
+        for (changes, told, grams) in [
+            (
+                vec![(time, r#""otra" value="1""#)],
+                Some("tiempo estimado"),
+                23.24,
+            ),
+            (vec![(weight, r#""weight" value="?""#)], None, 23.24),
+            (vec![(second, "")], Some("consumo del filamento 2"), 23.24),
+            (
+                vec![(weight, nothing), (first, r#"used_g="-1""#)],
+                Some("consumo del filamento 1, peso total"),
+                0.0,
+            ),
+            (
+                vec![("<filament ", "<otra ")],
+                Some("consumo de cada filamento"),
+                23.24,
+            ),
+            // Una pieza diminuta sí pesa 0.00 g.
+            (
+                vec![
+                    (weight, nothing),
+                    (first, r#"used_g="0.00""#),
+                    (second, r#"used_g="0.00""#),
+                ],
+                None,
+                0.0,
+            ),
+        ] {
+            let (found, weight) = unread(&changes);
+            assert_eq!(found.as_deref(), told, "{changes:?}");
+            assert!((weight - grams).abs() < 1e-6, "{changes:?}: {weight}");
+        }
+        let _language = use_in_this_thread(Language::En);
+        let all = [
+            (time, r#""otra""#),
+            (weight, nothing),
+            (first, ""),
+            (second, r#"used_g="NaN""#),
+        ];
+        assert_eq!(
+            unread(&all).0.unwrap(),
+            "estimated time, usage of filament 1, usage of filament 2, total weight"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_warnings_are_few_and_say_what_to_do() {
+        let of = |language| -> [&str; 4] {
+            match language {
+                Language::Es => [
+                    "La cama caliente puede ablandar el filamento y atascar la boquilla: mantén la impresora ventilada, por ejemplo con la puerta abierta.",
+                    "2 colores y 2 cambios de filamento: al enviar la impresión, comprueba que cada color salga de la ranura del AMS donde lo cargaste. El peso ya incluye el plástico que se purga en cada cambio.",
+                    "cad2bambu no revisó este modelo al construirlo. El laminador pudo girarlo o bajarlo a la cama: compara la placa con tu diseño en Bambu Studio.",
+                    "Laminado para Bambu PLA Basic y sin soportes. Si usas otro material o hay partes que sobresalen sin nada debajo, abre el proyecto .3mf en Bambu Studio, cámbialo y lamina otra vez.",
+                ],
+                Language::En => [
+                    "The hot bed can soften the filament and clog the nozzle: keep the printer ventilated, for example with the front door open.",
+                    "2 colors and 2 filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it. The weight already includes the plastic purged at each change.",
+                    "cad2bambu did not check this model when it was built. The slicer may have turned it or lowered it to the bed: compare the plate with your design in Bambu Studio.",
+                    "Sliced for Bambu PLA Basic and without supports. If you use another material, or some parts stick out with nothing under them, open the .3mf project in Bambu Studio, change it and slice again.",
+                ],
+            }
+        };
+        for language in [Language::Es, Language::En] {
+            let _language = use_in_this_thread(language);
+            let mut studio = FakeStudio::new();
+            studio.filament_colors = colors();
+            let source = studio.root.path().join("origen.3mf");
+            write_source(&source);
+            let done = studio.convert(&source, "pieza").await.unwrap();
+            assert_eq!(done.summary.warnings, of(language));
+            let manifest = fs::read_to_string(&done.manifest_json).unwrap();
+            let manifest: JobManifest = serde_json::from_str(&manifest).unwrap();
+            assert_eq!(manifest.summary.warnings, of(language));
+        }
+    }
+
+    #[test]
+    fn an_unknown_slicer_warning_is_shown_as_its_own_words() {
+        for (language, expected) in [
+            (
+                Language::Es,
+                "El laminador avisa: «algo_raro». Abre el proyecto .3mf en Bambu Studio para revisarlo antes de imprimir.",
+            ),
+            (
+                Language::En,
+                "The slicer warns: \"algo_raro\". Open the .3mf project in Bambu Studio to check it before printing.",
+            ),
+        ] {
+            let _language = use_in_this_thread(language);
+            assert_eq!(explain_slicer_warning("algo_raro"), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slice_without_printer_or_filament_id_says_what_to_do() {
+        let spec = PrinterSpec::bambu_p2s_default();
+        for (kind, name) in [
+            ("machine", spec.model_name),
+            ("filament", spec.filament_profile_name),
+        ] {
+            let studio = FakeStudio::new();
+            let profile = studio.root.path().join("BBL").join(kind);
+            fs::write(profile.join(format!("{name}.json")), "{}").unwrap();
+            let source = studio.root.path().join("origen.3mf");
+            write_source(&source);
+            for (language, start) in [
+                (Language::Es, "El archivo laminado no dice para qué"),
+                (Language::En, "The sliced file does not say which"),
+            ] {
+                let _language = use_in_this_thread(language);
+                let done = studio.convert(&source, "pieza").await.unwrap();
+                let warnings = done.summary.warnings;
+                let told = warnings.iter().filter(|text| text.starts_with(start));
+                assert_eq!(told.count(), 1, "{kind}: {warnings:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_usage_does_not_count_as_a_filament_without_use() {
+        let mut studio = FakeStudio::new();
+        studio.filament_colors = colors();
+        studio.second_filament_grams = "?";
+        let source = studio.root.path().join("origen.3mf");
+        write_source(&source);
+        let _language = use_in_this_thread(Language::En);
+        let done = studio.convert(&source, "pieza").await.unwrap();
+        let warnings = done.summary.warnings;
+        let told = warnings.iter().filter(|w| w.contains("filament 2"));
+        assert_eq!(told.count(), 1, "{warnings:?}");
     }
 
     /// Lo que puede salir mal en un laminador que termina con éxito.
@@ -1464,6 +1834,8 @@ mod tests {
         MovedInSliced,
         OffTheBed,
         OnAnotherPlate,
+        /// Solo el proyecto: el laminado dice que está en la primera.
+        OnAnotherPlateInProject,
         LastPieceNotPrinted,
     }
 
@@ -1512,18 +1884,19 @@ mod tests {
                 fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
             }
             let spec = PrinterSpec::bambu_p2s_default();
-            for (kind, name) in [
-                ("machine", &spec.machine_profile_name),
-                ("process", &spec.process_profile_name),
-                ("filament", &spec.filament_profile_name),
+            for (kind, name, profile) in [
+                ("machine", &spec.model_name, json!({"model_id": "N7"})),
+                ("machine", &spec.machine_profile_name, json!({})),
+                ("process", &spec.process_profile_name, json!({})),
+                (
+                    "filament",
+                    &spec.filament_profile_name,
+                    json!({"filament_id": "GFA00"}),
+                ),
             ] {
                 let dir = root.path().join("BBL").join(kind);
                 fs::create_dir_all(&dir).unwrap();
-                fs::write(
-                    dir.join(format!("{name}.json")),
-                    json!({"name": name}).to_string(),
-                )
-                .unwrap();
+                fs::write(dir.join(format!("{name}.json")), profile.to_string()).unwrap();
             }
             let toolchain = ToolchainPaths {
                 cad_exe: root.path().join("cad"),
@@ -1573,10 +1946,15 @@ mod tests {
                         _ => model,
                     }
                 };
+                let mut settings = bambu_model_settings(&design, job_name);
+                if self.defect == Some(Defect::OnAnotherPlateInProject) {
+                    settings =
+                        settings.replace("<model_instance>", "</plate><plate><model_instance>");
+                }
                 write_project_with(
                     &out.join(format!("{job_name}.3mf")),
                     &model(Defect::MovedInProject),
-                    &bambu_model_settings(&design, job_name),
+                    &settings,
                 );
                 let printed = match self.defect {
                     Some(Defect::LastPieceNotPrinted) => &design[..design.len() - 1],
@@ -1636,6 +2014,71 @@ mod tests {
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(err.remedy.contains(".cad.3mf"), "{err}");
         assert_eq!(fs::read(&done.manifest_json).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn the_views_of_another_model_do_not_stay_in_the_job() {
+        let studio = FakeStudio::new();
+        let source = studio.root.path().join("origen.3mf");
+        write_source(&source);
+        let dir = studio.root.path().join("Diseños de prueba").join(JOB);
+        fs::create_dir_all(&dir).unwrap();
+        let preview = dir.join(format!("{JOB}.png"));
+        let extra = ["front", "right", "top"].map(|view| dir.join(format!("{JOB}.{view}.png")));
+        let seed_views = || {
+            for view in extra.iter().chain([&preview]) {
+                fs::write(view, "vista de cad").unwrap();
+            }
+        };
+        let listed = |manifest_json: &Path| {
+            let manifest = fs::read_to_string(manifest_json).unwrap();
+            let manifest: JobManifest = serde_json::from_str(&manifest).unwrap();
+            manifest.files.extra_views.len()
+        };
+
+        seed_views();
+        let done = studio.convert(&source, JOB).await.unwrap();
+        assert_eq!(fs::read(&preview).unwrap(), b"png de la placa");
+        assert!(extra.iter().all(|view| !view.exists()));
+        assert_eq!(listed(&done.manifest_json), 0);
+
+        // Las del propio modelo del trabajo siguen siendo suyas.
+        seed_views();
+        let own_model = dir.join(format!("{JOB}.cad.3mf"));
+        let done = studio.convert(&own_model, JOB).await.unwrap();
+        for view in extra.iter().chain([&preview]) {
+            assert_eq!(fs::read(view).unwrap(), b"vista de cad");
+        }
+        assert_eq!(listed(&done.manifest_json), 3);
+    }
+
+    #[tokio::test]
+    async fn a_part_without_a_requested_color_is_told_once() {
+        let mut studio = FakeStudio::new();
+        studio.filament_colors = colors();
+        let source = studio.root.path().join("origen.3mf");
+        write_source(&source);
+        let bare = studio.root.path().join("sin color.3mf");
+        rewrite_3mf(&source, &bare, &[], |_, model| {
+            let model = String::from_utf8(model).unwrap();
+            let base = r#"name="base" pid="1" pindex="1""#;
+            assert!(model.contains(base));
+            Ok(Some(model.replace(base, r#"name="base""#).into_bytes()))
+        })
+        .unwrap();
+        for (source, expected) in [(&source, 0), (&bare, 1)] {
+            for (language, start) in [
+                (Language::Es, "1 pieza(s) no tienen ninguno de los colores"),
+                (Language::En, "1 part(s) have none of the colors"),
+            ] {
+                let _language = use_in_this_thread(language);
+                let warnings = studio.convert(source, "pieza").await.unwrap().summary;
+                let warnings = warnings.warnings;
+                let told = warnings.iter().filter(|text| text.starts_with(start));
+                assert_eq!(told.count(), expected, "{warnings:?}");
+                assert_eq!(warnings.len(), 4 + expected, "{warnings:?}");
+            }
+        }
     }
 
     #[test]
@@ -1707,6 +2150,11 @@ mod tests {
                     ": base, cajón & 日本, tapón ñ.",
                 ),
                 (
+                    Defect::OnAnotherPlateInProject,
+                    "The parts do not fit",
+                    ": base, cajón & 日本, tapón ñ.",
+                ),
+                (
                     Defect::LastPieceNotPrinted,
                     "The sliced file does not print",
                     ": base.",
@@ -1723,7 +2171,7 @@ mod tests {
                 assert!(err.message.starts_with(start), "{defect:?}: {err}");
                 assert!(err.message.ends_with(end), "{defect:?}: {err}");
                 let dir = studio.root.path().join("Diseños de prueba/pieza");
-                assert_eq!(fs::read_dir(dir).unwrap().count(), 0, "{defect:?}");
+                assert!(!dir.exists(), "{defect:?}");
             }
         }
     }
@@ -1739,7 +2187,55 @@ mod tests {
         assert_eq!(err.code, ErrorCode::ValidationFailed);
         assert!(err.message.contains("(#4A6FA5)"), "{err}");
         let job_dir = studio.root.path().join("Diseños de prueba").join(JOB);
-        assert_eq!(fs::read_dir(job_dir).unwrap().count(), 0, "nada publicado");
+        assert!(!job_dir.exists(), "nada publicado");
+    }
+
+    fn entries(archive: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut zip = open_3mf(archive).unwrap();
+        (0..zip.len())
+            .map(|index| {
+                let mut entry = zip.by_index(index).unwrap();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                (entry.name().unwrap().into_owned(), bytes)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_sliced_file_says_its_printer_and_filaments_and_changes_nothing_else() {
+        for (filament_colors, maps) in [(vec![COLORS[0].to_string()], "1"), (colors(), "1 1")] {
+            let mut studio = FakeStudio::new();
+            studio.filament_colors = filament_colors;
+            let source = studio.root.path().join("origen.3mf");
+            write_source(&source);
+            let done = studio.convert(&source, "pieza").await.unwrap();
+
+            let from_slicer = studio.root.path().join("out").join("pieza.gcode.3mf");
+            let (before, after) = (entries(&from_slicer), entries(&done.sliced_gcode_3mf));
+            assert_eq!(before.len(), after.len());
+            for ((name, before), (same, after)) in before.iter().zip(after) {
+                assert_eq!(*name, same);
+                if name != SLICE_INFO_ENTRY {
+                    assert_eq!(*before, after, "{name}");
+                    continue;
+                }
+                let expected = String::from_utf8(before.clone())
+                    .unwrap()
+                    .replace(
+                        r#"printer_model_id" value="""#,
+                        r#"printer_model_id" value="N7""#,
+                    )
+                    .replace(
+                        r#"filament_maps" value="1""#,
+                        &format!(r#"filament_maps" value="{maps}""#),
+                    )
+                    .replace(r#"tray_info_idx="""#, r#"tray_info_idx="GFA00""#);
+                assert_eq!(String::from_utf8(after).unwrap(), expected);
+            }
+            assert_eq!(done.summary.printer_model_id, "N7");
+            assert_eq!(done.summary.filament_maps, maps);
+        }
     }
 
     #[tokio::test]
@@ -1760,7 +2256,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orca_puts_the_prime_tower_where_the_project_has_it() {
+    async fn orca_purges_as_much_as_the_project_and_in_the_same_place() {
         let mut studio = FakeStudio::new();
         studio.filament_colors = colors();
         let source = studio.root.path().join("origen.3mf");
@@ -1770,82 +2266,136 @@ mod tests {
         let process = read_json_map(&studio.root.path().join("process.json")).unwrap();
         assert_eq!(process["wipe_tower_x"], json!(["164.864"]));
         assert_eq!(process["wipe_tower_y"], json!(["217.697"]));
+        assert_eq!(process["flush_multiplier"], json!(["1"]));
     }
 
     #[tokio::test]
-    async fn a_part_in_the_air_is_delivered_with_a_warning_that_names_it() {
-        let studio = FakeStudio::new();
-        let source = studio.root.path().join("origen.3mf");
-        write_source(&source);
-        for (language, start) in [
-            (
-                Language::Es,
-                "Piezas en el aire, que se imprimirían sin apoyo: cajón & 日本.",
-            ),
-            (
-                Language::En,
-                "Parts in the air, which would be printed without support: cajón & 日本.",
-            ),
-        ] {
-            let _language = use_in_this_thread(language);
-            let done = studio.convert(&source, "pieza").await.unwrap();
-            let warnings = &done.summary.warnings;
-            let named = warnings
-                .iter()
-                .filter(|text| text.starts_with(start))
-                .count();
-            assert_eq!(named, 1, "{warnings:?}");
-            assert!(
-                warnings.iter().any(|text| text.contains("z = 0")),
-                "{warnings:?}"
-            );
+    async fn a_part_in_the_air_is_an_error_that_names_it_before_slicing() {
+        for filament_colors in [vec![COLORS[0].to_string()], colors()] {
+            let mut studio = FakeStudio::new();
+            studio.filament_colors = filament_colors;
+            let source = studio.root.path().join("origen.3mf");
+            let low = studio.root.path().join("bajo.3mf");
+            write_source(&low);
+            rewrite_3mf(&low, &source, &[], |_, model| {
+                let model = String::from_utf8(model).unwrap();
+                assert!(model.contains("9 10 4"));
+                Ok(Some(model.replace("9 10 4", "9 10 40").into_bytes()))
+            })
+            .unwrap();
+            for (language, start, remedy) in [
+                (
+                    Language::Es,
+                    "Estas piezas quedan en el aire",
+                    "Pon cada pieza suelta en z = 0",
+                ),
+                (
+                    Language::En,
+                    "These parts are in the air",
+                    "Put each loose part at z = 0",
+                ),
+            ] {
+                let _language = use_in_this_thread(language);
+                let err = studio.convert(&source, "pieza").await.unwrap_err();
+                assert_eq!(err.code, ErrorCode::ValidationFailed);
+                assert!(err.message.starts_with(start), "{err}");
+                assert!(err.message.ends_with(": cajón & 日本."), "{err}");
+                assert!(err.remedy.starts_with(remedy), "{err}");
+            }
+            assert!(!studio.root.path().join("log").exists(), "no se laminó");
+            let dir = studio.root.path().join("Diseños de prueba/pieza");
+            let delivered = fs::read_dir(dir).map_or(0, |files| files.count());
+            assert_eq!(delivered, 0);
         }
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn a_slicing_failure_caused_by_the_design_says_why() {
-        for filament_colors in [vec![COLORS[0].to_string()], colors()] {
-            for (exit_code, height, code, start) in [
+    async fn a_slicing_failure_says_what_happened_and_what_to_do() {
+        let why = r#"echo {"error_string": "Bad preset."}>result.json"#;
+        for (filament_colors, es, en) in [
+            (
+                vec![COLORS[0].to_string()],
+                "Bambu Studio (laminado 1 color)",
+                "Bambu Studio (single-color slicing)",
+            ),
+            (
+                colors(),
+                "OrcaSlicer (laminado multicolor)",
+                "OrcaSlicer (multicolor slicing)",
+            ),
+        ] {
+            let mut studio = FakeStudio::new();
+            studio.filament_colors = filament_colors;
+            let source = studio.root.path().join("origen.3mf");
+            write_source(&source);
+            for (exit_code, before, language, message, remedy) in [
                 (
                     -100,
-                    40,
-                    ErrorCode::ValidationFailed,
-                    "The design leaves empty layers below",
+                    "",
+                    Language::Es,
+                    format!("{es} no pudo laminar el diseño (código -100)."),
+                    "Revisa que no haya paredes",
                 ),
-                (-100, 4, ErrorCode::ProcessFailed, ""),
+                (
+                    -100,
+                    "",
+                    Language::En,
+                    format!("{en} could not slice the design (code -100)."),
+                    "Check that there are no walls",
+                ),
+                (
+                    -5,
+                    "",
+                    Language::Es,
+                    format!("{es} falló (código -5)."),
+                    "Convierte otra vez",
+                ),
+                (
+                    -5,
+                    why,
+                    Language::En,
+                    format!("{en} failed (code -5): Bad preset."),
+                    "Convert again",
+                ),
                 (
                     -101,
-                    4,
-                    ErrorCode::ValidationFailed,
-                    "The parts do not fit together",
+                    "",
+                    Language::En,
+                    "The parts do not fit together on one plate and these would not be sliced: base, cajón & 日本, tapón ñ.".into(),
+                    "They are printed where the design puts them",
                 ),
-                (-5, 40, ErrorCode::ProcessFailed, ""),
             ] {
-                let mut studio = FakeStudio::new();
-                studio.filament_colors = filament_colors.clone();
-                let script = format!("@exit /b {exit_code}\r\n");
+                let script = format!("@echo off\r\n{before}\r\nexit /b {exit_code}\r\n");
                 fs::write(studio.root.path().join("slice_fails.cmd"), script).unwrap();
-                let [low, source] =
-                    ["bajo.3mf", "origen.3mf"].map(|name| studio.root.path().join(name));
-                write_source(&low);
-                rewrite_3mf(&low, &source, &[], |_, model| {
-                    let model = String::from_utf8(model).unwrap();
-                    assert!(model.contains("9 12 4"));
-                    let raised = model.replace("9 12 4", &format!("9 12 {height}"));
-                    Ok(Some(raised.into_bytes()))
-                })
-                .unwrap();
-
+                let _language = use_in_this_thread(language);
                 let err = studio.convert(&source, "pieza").await.unwrap_err();
-                assert_eq!(err.code, code, "{exit_code} a {height} mm: {err}");
-                assert!(err.message.starts_with(start), "{err}");
-                assert!(err.message.contains(&exit_code.to_string()) || exit_code == -101);
-                if exit_code == -100 && height == 40 {
-                    assert!(err.message.ends_with(": cajón & 日本."), "{err}");
-                }
+                assert_eq!(err.message, message);
+                assert!(err.remedy.starts_with(remedy), "{err}");
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_slicer_that_fails_before_slicing_is_explained_too() {
+        let mut studio = FakeStudio::new();
+        studio.filament_colors = colors();
+        let source = studio.root.path().join("origen.3mf");
+        write_source(&source);
+        let broken = studio.root.path().join("roto.cmd");
+        fs::write(&broken, "@exit /b -5\r\n").unwrap();
+        let _language = use_in_this_thread(Language::En);
+
+        let works = std::mem::replace(&mut studio.toolchain.orca_slicer_exe, broken.clone());
+        let err = studio.convert(&source, "pieza").await.unwrap_err();
+        let failed = "failed (code -5).";
+        assert_eq!(err.message, format!("OrcaSlicer (key template) {failed}"));
+
+        studio.toolchain.orca_slicer_exe = works;
+        studio.toolchain.bambu_studio_exe = broken;
+        let err = studio.convert(&source, "pieza").await.unwrap_err();
+        assert_eq!(err.message, format!("Bambu Studio (3MF project) {failed}"));
     }
 
     #[tokio::test]
@@ -1996,6 +2546,123 @@ mod tests {
         assert_eq!(present, listed);
     }
 
+    #[tokio::test]
+    async fn the_verdict_beside_the_model_decides_and_its_findings_reach_the_manifest() {
+        let _language = use_in_this_thread(Language::Es);
+        let studio = FakeStudio::new();
+        let source = studio.root.path().join("origen.3mf");
+        write_source(&source);
+        let beside = studio.root.path().join("validation.json");
+        let job_dir = studio.root.path().join("Diseños de prueba/pieza");
+        let overhang = "Voladizo de 0°: activa los soportes en Bambu Studio.".to_string();
+        let findings = std::slice::from_ref(&overhang);
+
+        ModelVerdict::new(&source, false, findings, None)
+            .unwrap()
+            .save(&beside)
+            .unwrap();
+        let err = studio.convert(&source, "pieza").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains(&overhang), "{err}");
+        assert!(!studio.root.path().join("log").exists(), "no se laminó");
+        assert!(!job_dir.exists());
+
+        ModelVerdict::new(&source, true, findings, None)
+            .unwrap()
+            .save(&beside)
+            .unwrap();
+        // Desde otra carpeta y, después, desde la copia que quedó en la del trabajo.
+        for from in [source.clone(), job_dir.join("pieza.cad.3mf")] {
+            let done = studio.convert(&from, "pieza").await.unwrap();
+            let manifest = fs::read_to_string(&done.manifest_json).unwrap();
+            let manifest: JobManifest = serde_json::from_str(&manifest).unwrap();
+            for warnings in [&done.summary.warnings, &manifest.summary.warnings] {
+                let count = warnings.iter().filter(|w| **w == overhang).count();
+                assert_eq!(count, 1, "{}: {warnings:?}", from.display());
+            }
+        }
+
+        fs::write(&beside, "{").unwrap();
+        let done = studio.convert(&source, "pieza").await.unwrap();
+        let warnings = &done.summary.warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("está dañado")),
+            "{warnings:?}"
+        );
+        assert!(!job_dir.join("validation.json").exists());
+
+        ModelVerdict::new(&done.project_3mf, false, findings, None)
+            .unwrap()
+            .save(&beside)
+            .unwrap();
+        let done = studio.convert(&source, "pieza").await.unwrap();
+        let warnings = &done.summary.warnings;
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| *w == overhang || w.contains("dañado")),
+            "el veredicto es de otro archivo: {warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_model_leaves_no_views_of_the_previous_one() {
+        let studio = FakeStudio::new();
+        let source = studio.root.path().join("origen.3mf");
+        write_source(&source);
+        let dir = studio.root.path().join("Diseños de prueba/pieza");
+        fs::create_dir_all(&dir).unwrap();
+        let views = ["pieza.png", "pieza.front.png", "pieza.top.png"].map(|name| dir.join(name));
+        for view in &views {
+            fs::write(view, "anterior").unwrap();
+        }
+
+        let done = studio.convert(&source, "pieza").await.unwrap();
+        let [iso, front, top] = &views;
+        assert_ne!(fs::read(iso).unwrap(), b"anterior", "sale del laminado");
+        assert!(!front.exists() && !top.exists());
+        let manifest = fs::read_to_string(&done.manifest_json).unwrap();
+        let manifest: JobManifest = serde_json::from_str(&manifest).unwrap();
+        assert!(manifest.files.extra_views.is_empty());
+
+        // La pieza del propio trabajo conserva las suyas.
+        for view in &views {
+            fs::write(view, "propia").unwrap();
+        }
+        let model = dir.join("pieza.cad.3mf");
+        let done = studio.convert(&model, "pieza").await.unwrap();
+        for view in &views {
+            assert_eq!(fs::read(view).unwrap(), b"propia");
+        }
+        let manifest = fs::read_to_string(&done.manifest_json).unwrap();
+        let manifest: JobManifest = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(
+            manifest.files.extra_views,
+            ["pieza.front.png", "pieza.top.png"]
+        );
+    }
+
+    #[tokio::test]
+    async fn of_two_conversions_to_the_same_folder_only_one_runs() {
+        let studio = FakeStudio::new();
+        let source = studio.root.path().join("origen.3mf");
+        write_source(&source);
+        let (first, second) = tokio::join!(
+            studio.convert(&source, "pieza"),
+            studio.convert(&source, "pieza")
+        );
+        let done = first.unwrap();
+        assert!(done.sliced_gcode_3mf.is_file());
+        assert_eq!(second.unwrap_err().code, ErrorCode::Busy);
+
+        let (first, second) = tokio::join!(
+            studio.convert(&source, "pieza"),
+            studio.convert(&source, "otra")
+        );
+        first.unwrap();
+        second.unwrap();
+    }
+
     /// Vértices de las paredes exteriores con su herramienta (desde 0), leídos del G-code.
     fn outer_walls(sliced: &Path) -> Vec<(usize, [f64; 3])> {
         let gcode = read_zip_string(&mut open_3mf(sliced).unwrap(), PLATE_GCODE_ENTRY).unwrap();
@@ -2114,12 +2781,81 @@ mod tests {
     /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
     #[tokio::test]
     #[ignore = "lamina con Bambu Studio y OrcaSlicer reales"]
-    async fn the_real_slicers_take_a_long_design_and_explain_empty_layers() {
+    async fn the_real_slices_purge_and_identify_themselves_as_bambu_studio_does() {
+        let toolchain = ToolchainPaths::discover().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("tres.cad.3mf");
+        let model = format!(
+            r##"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>
+<basematerials id="1"><base name="a" displaycolor="#4A6FA5FF"/><base name="n" displaycolor="#D9822BFF"/><base name="b" displaycolor="#FFFFFFFF"/></basematerials>
+<object id="2" type="model" name="azul" pid="1" pindex="0">{0}</object>
+<object id="3" type="model" name="naranja" pid="1" pindex="1">{0}</object>
+<object id="4" type="model" name="blanco" pid="1" pindex="2">{0}</object>
+</resources><build><item objectid="2"/><item objectid="3" transform="1 0 0 0 1 0 0 0 1 20 0 0"/><item objectid="4" transform="1 0 0 0 1 0 0 0 1 40 0 0"/></build></model>"##,
+            box_xml([12.0, 12.0, 1.0]),
+        );
+        write_package(&source, &model);
+        let config = tmp.path().join("config.json");
+        let three = ["#4A6FA5", "#D9822B", "#FFFFFF"].map(String::from).to_vec();
+        for (filament_colors, maps) in [
+            (vec![three[0].clone()], "1"),
+            (three[..2].to_vec(), "1 1"),
+            (three, "1 1 1"),
+        ] {
+            let count = filament_colors.len();
+            let req = real_request(&source, filament_colors);
+            let done = convert_with_config(&toolchain, &req, Some(&config))
+                .await
+                .unwrap();
+            let mut sliced = open_3mf(&done.sliced_gcode_3mf).unwrap();
+
+            let slice_info = read_zip_string(&mut sliced, SLICE_INFO_ENTRY).unwrap();
+            assert_eq!(done.summary.printer_model_id, "N7");
+            assert_eq!(done.summary.filament_maps, maps);
+            let identified = slice_info.matches(r#"tray_info_idx="GFA00""#).count();
+            assert_eq!(identified, count, "{slice_info}");
+
+            let gcode = read_zip_string(&mut sliced, PLATE_GCODE_ENTRY).unwrap();
+            let setting = |key: &str| {
+                let start = format!("; {key} = ");
+                let found = gcode.lines().find_map(|line| line.strip_prefix(&start));
+                found.unwrap_or_else(|| panic!("falta {key}")).to_string()
+            };
+            let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
+            let volumes = project["flush_volumes_matrix"].as_array().unwrap();
+            let volumes: Vec<&str> = volumes.iter().map(|v| v.as_str().unwrap()).collect();
+            assert_eq!(volumes.len(), count * count);
+            assert_eq!(setting("flush_multiplier"), "1");
+            assert_eq!(setting("flush_volumes_matrix"), volumes.join(","));
+
+            let highest = project["max_layer_height"][0].as_str().unwrap();
+            let highest: f64 = highest.parse().unwrap();
+            validate_layer_height(Some(highest), req.printer.nozzle_mm).unwrap();
+            validate_layer_height(Some(highest + 0.01), req.printer.nozzle_mm).unwrap_err();
+
+            // Milímetros de filamento de 1,75 que purga la impresora en cada cambio.
+            let purged: BTreeSet<i64> = gcode
+                .lines()
+                .filter(|line| line.starts_with("M620.10 A1 "))
+                .filter_map(|line| line.split(" L").nth(1)?.split(' ').next()?.parse().ok())
+                .map(|length: f64| (length * 1.75_f64.powi(2) * std::f64::consts::PI / 4.0).round())
+                .map(|volume| volume as i64)
+                .collect();
+            let expected: BTreeSet<i64> = volumes.iter().map(|v| v.parse().unwrap()).collect();
+            assert_eq!(purged.is_empty(), count == 1);
+            assert!(purged.is_subset(&expected), "{purged:?} de {expected:?}");
+        }
+    }
+
+    /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
+    #[tokio::test]
+    #[ignore = "lamina con Bambu Studio y OrcaSlicer reales"]
+    async fn the_real_slicers_take_a_long_design_and_a_lid_with_clearance() {
         let toolchain = ToolchainPaths::discover().unwrap();
         let tmp = TempDir::new().unwrap();
         let source = tmp.path().join("largo.cad.3mf");
         let config = tmp.path().join("config.json");
-        let convert = async |place: &str, colors: Vec<String>| {
+        let convert = async |place: &str, layer_height_mm: Option<f64>, colors: Vec<String>| {
             let model = format!(
                 r##"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>
 <basematerials id="1"><base name="a" displaycolor="#4A6FA5FF"/><base name="n" displaycolor="#D9822BFF"/></basematerials>
@@ -2130,17 +2866,25 @@ mod tests {
                 box_xml([20.0, 20.0, 2.0]),
             );
             write_package(&source, &model);
-            let req = real_request(&source, colors);
+            let mut req = real_request(&source, colors);
+            req.layer_height_mm = layer_height_mm;
             convert_with_config(&toolchain, &req, Some(&config)).await
         };
 
         // Solo cabe en diagonal, y la torre de purga por defecto de OrcaSlicer queda en su camino.
-        let done = convert("300 0 0", colors()).await.unwrap();
+        let done = convert("300 0 0", None, colors()).await.unwrap();
         assert!(done.sliced_gcode_3mf.is_file());
         for filament_colors in [colors(), vec![COLORS[0].to_string()]] {
-            let err = convert("10 10 20", filament_colors).await.unwrap_err();
+            // Hasta 0,2 mm los dos laminadores la imprimen apoyada, también con capas finas.
+            for layer in [None, Some(0.08)] {
+                convert("10 10 2.2", layer, filament_colors.clone())
+                    .await
+                    .unwrap();
+            }
+            let err = convert("10 10 2.5", Some(0.08), filament_colors)
+                .await
+                .unwrap_err();
             assert_eq!(err.code, ErrorCode::ValidationFailed);
-            assert!(err.message.contains("-100"), "{err}");
             assert!(err.message.ends_with(": punta."), "{err}");
         }
     }

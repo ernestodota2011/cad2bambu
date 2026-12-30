@@ -1,17 +1,21 @@
 use crate::{
-    ConversionDeliverable, ConvertRequest, CoreError, ModelBuildRequest, ModelValidationReport,
-    ToolchainPaths, build_and_validate_script, convert_for_printer,
+    ConversionDeliverable, ConvertRequest, CoreError, JobLease, ModelBuildRequest,
+    ModelValidationReport, ToolchainPaths, cad, config, converter,
 };
 use std::future::Future;
 
+/// Los pasos de un trabajo. Dejan lo que producen preparado en `job`; entregarlo le toca a quien
+/// llama, con [`JobLease::publish`].
 pub trait ConversionEngine: Send + Sync {
     fn build_model(
         &self,
+        job: &mut JobLease,
         req: &ModelBuildRequest,
     ) -> impl Future<Output = Result<ModelValidationReport, CoreError>> + Send;
 
     fn convert(
         &self,
+        job: &mut JobLease,
         req: &ConvertRequest,
     ) -> impl Future<Output = Result<ConversionDeliverable, CoreError>> + Send;
 }
@@ -38,12 +42,18 @@ impl LocalConversionEngine {
 impl ConversionEngine for LocalConversionEngine {
     async fn build_model(
         &self,
+        job: &mut JobLease,
         req: &ModelBuildRequest,
     ) -> Result<ModelValidationReport, CoreError> {
-        build_and_validate_script(&self.toolchain, req).await
+        cad::build_in_job(&self.toolchain, job, req).await
     }
 
-    async fn convert(&self, req: &ConvertRequest) -> Result<ConversionDeliverable, CoreError> {
-        convert_for_printer(&self.toolchain, req).await
+    async fn convert(
+        &self,
+        job: &mut JobLease,
+        req: &ConvertRequest,
+    ) -> Result<ConversionDeliverable, CoreError> {
+        let config = config::config_path();
+        converter::convert_in_job(&self.toolchain, job, req, config.as_deref()).await
     }
 }

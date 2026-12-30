@@ -1,15 +1,15 @@
 use std::borrow::Cow;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD as BASE64;
 use cad2bambu_core::{
     ConversionDeliverable, ConversionEngine, ConvertRequest, CoreError, ErrorCode as CoreErrorCode,
-    LocalConversionEngine, ModelBuildRequest, ModelValidationReport, Notice, Notifier, PrinterSpec,
-    ToolchainPaths, deliver_notice, tr, validate_expected_geometry, validate_filament_colors,
-    validate_job_name, validate_layer_height,
+    JobLease, LocalConversionEngine, ModelBuildRequest, ModelValidationReport, Notice, Notifier,
+    PrinterSpec, ToolchainPaths, deliver_notice, slice_amount_text, tr, unless_cancelled,
+    validate_expected_geometry, validate_filament_colors, validate_job_name, validate_layer_height,
 };
 use cad2bambu_setup::preflight::{
     PreflightConfig, PreflightReport, WindowsSystemProbe, run_preflight,
@@ -28,16 +28,18 @@ use serde_json::{Value, json};
 
 // Los comentarios `///` de estos parámetros llegan al modelo como parte del esquema: van en inglés.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CheckEnvironmentParams {
     /// Optional cad2bambu installation folder where OrcaSlicer, uv and cad are checked. Omit it to use the detected installation.
     pub target_install_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BuildParametricModelParams {
     /// Path to an existing Python build123d/cad script (.py). Mutually exclusive with script_code.
     pub script_path: Option<String>,
-    /// Inline Python build123d/cad code; it is saved as <output_dir>/<job_name>.py. Mutually exclusive with script_path.
+    /// Inline Python build123d/cad code; it is saved as <output_dir>/<job_name>/<job_name>.py. Mutually exclusive with script_path.
     pub script_code: Option<String>,
     /// Output folder. The .cad.3mf model and the PNG views are saved in <output_dir>/<job_name>/.
     pub output_dir: String,
@@ -51,6 +53,7 @@ pub struct BuildParametricModelParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ConvertToBambuP2sParams {
     /// Path to the CAD .3mf model, for example <output_dir>/<job_name>/<job_name>.cad.3mf. Slicer projects are rejected.
     pub source_3mf: String,
@@ -58,15 +61,16 @@ pub struct ConvertToBambuP2sParams {
     pub output_dir: String,
     /// Base name of the job: names its folder and its files.
     pub job_name: String,
-    /// Filament colors in #RRGGBB format. One color is sliced with Bambu Studio and 2 or more with OrcaSlicer. Each part uses the filament of its own color; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
+    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. One color is sliced with Bambu Studio and 2 or more with OrcaSlicer. Each part uses the filament of its own color; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
     pub filament_colors: Vec<String>,
-    /// Optional layer height in millimeters, from 0.08 to 0.30 for the 0.4 mm nozzle. Defaults to 0.20.
+    /// Optional layer height in millimeters, from 0.08 to 0.28 for the 0.4 mm nozzle. Defaults to 0.20.
     pub layer_height_mm: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DesignAndConvertP2sParams {
-    /// Inline Python build123d/cad code; it is saved as <output_dir>/<job_name>.py. Mutually exclusive with script_path.
+    /// Inline Python build123d/cad code; it is saved as <output_dir>/<job_name>/<job_name>.py. Mutually exclusive with script_path.
     pub script_code: Option<String>,
     /// Path to an existing Python build123d/cad script (.py). Mutually exclusive with script_code.
     pub script_path: Option<String>,
@@ -79,9 +83,9 @@ pub struct DesignAndConvertP2sParams {
     /// Number of separate solid bodies the finished part must have: 1 if everything is joined, and one more for each part that is not. Each colored part counts as a body, even when it touches another. Take it from what the person asked for, never from a result.
     #[schemars(range(min = 1))]
     pub expected_bodies: usize,
-    /// Filament colors in #RRGGBB format. One color is sliced with Bambu Studio and 2 or more with OrcaSlicer. Give each part of the script the color of its filament; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
+    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. One color is sliced with Bambu Studio and 2 or more with OrcaSlicer. Give each part of the script the color of its filament; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
     pub filament_colors: Vec<String>,
-    /// Optional layer height in millimeters, from 0.08 to 0.30 for the 0.4 mm nozzle. Defaults to 0.20.
+    /// Optional layer height in millimeters, from 0.08 to 0.28 for the 0.4 mm nozzle. Defaults to 0.20.
     pub layer_height_mm: Option<f64>,
 }
 
@@ -132,7 +136,7 @@ impl Cad2BambuMcpServer {
                     es: "Convertir y laminar .3mf para Bambu Lab P2S",
                     en: "Convert and slice a .3mf for the Bambu Lab P2S",
                 ),
-                "Turns a CAD .3mf into a .3mf project set up for the Bambu Lab P2S (0.4 mm nozzle, Textured PEI Plate, PLA Basic) and slices it to .gcode.3mf, with Bambu Studio for 1 color or OrcaSlicer for 2 or more. The files are saved in <output_dir>/<job_name>/; nothing is sent to the printer. Returns the file paths, estimated time, grams per filament, filament changes and warnings.",
+                "Turns a CAD .3mf into a .3mf project set up for the Bambu Lab P2S (0.4 mm nozzle, Textured PEI Plate, PLA Basic, without supports) and slices it to .gcode.3mf, with Bambu Studio for 1 color or OrcaSlicer for 2 or more. The files are saved in <output_dir>/<job_name>/; nothing is sent to the printer. A model that did not pass validation is rejected. Returns the file paths, estimated time, grams per filament, filament changes and warnings.",
                 false,
             ),
             tool::<DesignAndConvertP2sParams>(
@@ -181,7 +185,8 @@ Never convert or slice a model that did not pass the check. \
 expected_size_mm is the finished size as [x, y, z] in millimetres. \
 If the person gave only some dimensions (\"48 mm tall\"), choose the others now as a design decision and tell them. \
 expected_bodies is the number of separate solids in the finished model. \
-A figure in one color is 1; each zone of another color adds 1.
+A figure in one color is 1; each zone of another color adds 1. \
+Separate pieces count one by one, and so does each raised letter that touches nothing.
 
 Do one join or cut per line, so an error points to one operation. \
 A bd.Sphere has its poles on its own Z axis. \
@@ -196,16 +201,21 @@ Touching along an edge or at a point, or a gap of 0.001 mm, leaves separate bodi
 Color belongs to a body, not to a face or a painted area. \
 Make each zone of another color its own body, with a label and a color, and return bd.Compound(children=[...]). \
 Bodies of different colors share faces and never overlap: subtract the insert from the part around it. \
+Give each filament color once; a repeated color is rejected. \
 The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. \
 If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own.
 
 Rest the part on a flat face at z = 0; cut round bottoms with a box. \
 Every body is printed exactly where the script puts it. Lay loose parts side by side at z = 0 with a gap between them. \
 Make walls at least 0.8 mm thick; thinner ones are rejected. \
+Files are sliced for Bambu PLA Basic. \
 The profile prints without supports. \
 Keep surfaces that face down at 45 degrees or more from horizontal, or split or turn the part. \
 If a view did not arrive as an image, open its PNG file. \
-If you cannot see images, ask the person to look at them.";
+If you cannot see images, ask the person to look at them.
+
+To print, open the .3mf project in Bambu Studio, check the plate, the material and whether it needs supports, slice there and print. \
+The .gcode.3mf is already sliced: it shows the time and the filament, and it should not be sliced again.";
 
 const TOOL_GUIDE: &str = "Use check_environment to check the Windows/P2S environment, build_parametric_model to iterate on the geometry and review PNG views, convert_to_bambu_p2s to package and slice an existing .3mf, or design_and_convert_p2s to run the whole flow. Summaries, findings and errors come in the language the user chose for cad2bambu (Spanish or English).";
 
@@ -232,9 +242,11 @@ impl ServerHandler for Cad2BambuMcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
+        // Se cancela a petición de la app y también cuando esta se cierra.
+        let cancelled = context.ct.cancelled();
         match request.name.as_ref() {
             "check_environment" => {
                 let params: CheckEnvironmentParams = match parse_params(args) {
@@ -248,11 +260,13 @@ impl ServerHandler for Cad2BambuMcpServer {
                     Ok(p) => p,
                     Err(err_res) => return Ok(err_res.into()),
                 };
-                Ok(
-                    handle_build_parametric_model(params, LocalConversionEngine::discover)
-                        .await
-                        .into(),
+                Ok(handle_build_parametric_model(
+                    params,
+                    LocalConversionEngine::discover,
+                    cancelled,
                 )
+                .await
+                .into())
             }
             "convert_to_bambu_p2s" => {
                 let params: ConvertToBambuP2sParams = match parse_params(args) {
@@ -263,6 +277,7 @@ impl ServerHandler for Cad2BambuMcpServer {
                     params,
                     LocalConversionEngine::discover,
                     self.notifier.clone(),
+                    cancelled,
                 )
                 .await
                 .into())
@@ -276,6 +291,7 @@ impl ServerHandler for Cad2BambuMcpServer {
                     params,
                     LocalConversionEngine::discover,
                     self.notifier.clone(),
+                    cancelled,
                 )
                 .await
                 .into())
@@ -424,6 +440,7 @@ async fn handle_check_environment(params: CheckEnvironmentParams) -> CallToolRes
 async fn handle_build_parametric_model<E: ConversionEngine>(
     params: BuildParametricModelParams,
     discover: impl FnOnce() -> Result<E, CoreError>,
+    cancelled: impl Future<Output = ()>,
 ) -> CallToolResult {
     let output_dir = PathBuf::from(params.output_dir.trim());
     if params.output_dir.trim().is_empty() {
@@ -441,13 +458,9 @@ async fn handle_build_parametric_model<E: ConversionEngine>(
         return err_result(e.to_string(), None);
     }
 
-    let script_path = match resolve_script_path(
-        params.script_path.as_deref(),
-        params.script_code.as_deref(),
-        &output_dir,
-        params.job_name.trim(),
-    ) {
-        Ok(path) => path,
+    let job_name = params.job_name.trim().to_string();
+    let script = match Script::from_params(params.script_path, params.script_code) {
+        Ok(script) => script,
         Err(msg) => return err_result(msg, None),
     };
 
@@ -461,16 +474,32 @@ async fn handle_build_parametric_model<E: ConversionEngine>(
         }
     };
 
+    let mut job = match JobLease::open(&output_dir, &job_name) {
+        Ok(job) => job,
+        Err(e) => return err_result(e.to_string(), None),
+    };
+    let script_path = match script.place_in(&mut job) {
+        Ok(path) => path,
+        Err(e) => return err_result(e.to_string(), None),
+    };
     let req = ModelBuildRequest {
         script_path,
         output_dir,
-        job_name: params.job_name.trim().to_string(),
+        job_name,
         printer: PrinterSpec::bambu_p2s_default(),
         expected_size_mm,
         expected_bodies,
     };
 
-    match engine.build_model(&req).await {
+    let built = async {
+        let report = engine.build_model(&mut job, &req).await?;
+        job.publish().await?;
+        Ok::<_, CoreError>(report)
+    };
+    let Some(built) = unless_cancelled(cancelled, built).await else {
+        return cancelled_result();
+    };
+    match built {
         Ok(report) => {
             let summary = format_validation_summary(&report);
             match serde_json::to_value(&report) {
@@ -498,6 +527,7 @@ async fn handle_convert_to_bambu_p2s<E: ConversionEngine>(
     params: ConvertToBambuP2sParams,
     discover: impl FnOnce() -> Result<E, CoreError>,
     notifier: Arc<dyn Notifier>,
+    cancelled: impl Future<Output = ()>,
 ) -> CallToolResult {
     if params.source_3mf.trim().is_empty() {
         return err_result(
@@ -543,7 +573,19 @@ async fn handle_convert_to_bambu_p2s<E: ConversionEngine>(
         printer,
     };
 
-    match engine.convert(&req).await {
+    let mut job = match JobLease::open(&req.output_dir, &req.job_name) {
+        Ok(job) => job,
+        Err(e) => return err_result(e.to_string(), None),
+    };
+    let converted = async {
+        let deliverable = engine.convert(&mut job, &req).await?;
+        job.publish().await?;
+        Ok::<_, CoreError>(deliverable)
+    };
+    let Some(converted) = unless_cancelled(cancelled, converted).await else {
+        return cancelled_result();
+    };
+    match converted {
         Ok(deliverable) => {
             deliver_notice(notifier, Notice::piece_ready(&req.job_name)).await;
             let summary = format_deliverable_summary(&deliverable);
@@ -572,6 +614,7 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
     params: DesignAndConvertP2sParams,
     discover: impl FnOnce() -> Result<E, CoreError>,
     notifier: Arc<dyn Notifier>,
+    cancelled: impl Future<Output = ()>,
 ) -> CallToolResult {
     if params.output_dir.trim().is_empty() {
         return err_result(
@@ -599,13 +642,8 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
     let output_dir = PathBuf::from(params.output_dir.trim());
     let job_name = params.job_name.trim().to_string();
 
-    let script_path = match resolve_script_path(
-        params.script_path.as_deref(),
-        params.script_code.as_deref(),
-        &output_dir,
-        &job_name,
-    ) {
-        Ok(path) => path,
+    let script = match Script::from_params(params.script_path, params.script_code) {
+        Ok(script) => script,
         Err(msg) => return err_result(msg, None),
     };
 
@@ -619,6 +657,15 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         }
     };
 
+    // Cubre desde aquí hasta que se leen las vistas.
+    let mut job = match JobLease::open(&output_dir, &job_name) {
+        Ok(job) => job,
+        Err(e) => return err_result(e.to_string(), None),
+    };
+    let script_path = match script.place_in(&mut job) {
+        Ok(path) => path,
+        Err(e) => return err_result(e.to_string(), None),
+    };
     let build_req = ModelBuildRequest {
         script_path,
         output_dir: output_dir.clone(),
@@ -628,8 +675,33 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         expected_bodies,
     };
 
-    let validation = match engine.build_model(&build_req).await {
-        Ok(report) => report,
+    let designed = async {
+        let validation = engine.build_model(&mut job, &build_req).await?;
+        let converted = if validation.passed && validation.fits_bed {
+            let convert_req = ConvertRequest {
+                job_id: None,
+                source_3mf: validation.source_3mf.clone(),
+                output_dir,
+                job_name: job_name.clone(),
+                filament_colors: params.filament_colors,
+                layer_height_mm: params.layer_height_mm,
+                printer,
+            };
+            Some(engine.convert(&mut job, &convert_req).await)
+        } else {
+            None
+        };
+        // Si la conversión falla o no se intentó, el modelo y su veredicto se entregan igual.
+        match (job.publish().await, converted) {
+            (Ok(()), converted) => Ok((validation, converted)),
+            (Err(_), Some(Err(e))) | (Err(e), _) => Err(e),
+        }
+    };
+    let Some(designed) = unless_cancelled(cancelled, designed).await else {
+        return cancelled_result();
+    };
+    let (validation, converted) = match designed {
+        Ok(designed) => designed,
         Err(e) => {
             return err_result(
                 tr!(
@@ -641,29 +713,20 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         }
     };
 
-    if !validation.passed || !validation.fits_bed {
+    let Some(converted) = converted else {
         let mut msg = tr!(
             es: "La validación del modelo CAD falló; se detuvo el flujo antes de laminar para que puedas corregir el script.\n",
             en: "The CAD model did not pass validation; the flow stopped before slicing so you can fix the script.\n",
         );
         msg.push_str(&format_validation_summary(&validation));
-        let structured = serde_json::to_value(&validation).ok();
-        return with_views(err_result(msg, structured), &validation.snapshot_paths);
-    }
-
-    let convert_req = ConvertRequest {
-        job_id: None,
-        source_3mf: validation.source_3mf.clone(),
-        output_dir,
-        job_name,
-        filament_colors: params.filament_colors,
-        layer_height_mm: params.layer_height_mm,
-        printer,
+        // No va como error: de un resultado con error, Claude Code solo pasa el texto a la IA, y las
+        // vistas son lo que enseña qué corregir.
+        let structured = serde_json::to_value(&validation).unwrap_or_default();
+        return with_views(ok_result(msg, structured), &validation.snapshot_paths);
     };
-
-    match engine.convert(&convert_req).await {
+    match converted {
         Ok(deliverable) => {
-            deliver_notice(notifier, Notice::piece_ready(&convert_req.job_name)).await;
+            deliver_notice(notifier, Notice::piece_ready(&job_name)).await;
             let summary = format!(
                 "{}\n\n{}",
                 format_validation_summary(&validation),
@@ -697,42 +760,33 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
     }
 }
 
-fn resolve_script_path(
-    script_path: Option<&str>,
-    script_code: Option<&str>,
-    output_dir: &Path,
-    job_name: &str,
-) -> Result<PathBuf, String> {
-    let clean_path = script_path.map(str::trim).filter(|s| !s.is_empty());
-    let clean_code = script_code.filter(|s| !s.trim().is_empty());
+enum Script {
+    Path(PathBuf),
+    Code(String),
+}
 
-    match (clean_path, clean_code) {
-        (Some(_), Some(_)) => Err(tr!(
-            es: "Proporciona solo script_path o solo script_code, no ambos a la vez.",
-            en: "Give either script_path or script_code, not both.",
-        )),
-        (None, None) => Err(tr!(
-            es: "Debes proporcionar script_path o script_code.",
-            en: "You must give script_path or script_code.",
-        )),
-        (Some(path), None) => Ok(PathBuf::from(path)),
-        (None, Some(code)) => {
-            fs::create_dir_all(output_dir).map_err(|e| {
-                tr!(
-                    es: "No se pudo crear la carpeta de salida {}: {e}",
-                    en: "Could not create the output folder {}: {e}",
-                    output_dir.display(),
-                )
-            })?;
-            let target = output_dir.join(format!("{job_name}.py"));
-            fs::write(&target, code).map_err(|e| {
-                tr!(
-                    es: "No se pudo guardar el script en {}: {e}",
-                    en: "Could not save the script to {}: {e}",
-                    target.display(),
-                )
-            })?;
-            Ok(target)
+impl Script {
+    fn from_params(path: Option<String>, code: Option<String>) -> Result<Self, String> {
+        let path = path.filter(|path| !path.trim().is_empty());
+        let code = code.filter(|code| !code.trim().is_empty());
+        match (path, code) {
+            (Some(_), Some(_)) => Err(tr!(
+                es: "Proporciona solo script_path o solo script_code, no ambos a la vez.",
+                en: "Give either script_path or script_code, not both.",
+            )),
+            (None, None) => Err(tr!(
+                es: "Debes proporcionar script_path o script_code.",
+                en: "You must give script_path or script_code.",
+            )),
+            (Some(path), None) => Ok(Self::Path(path.trim().into())),
+            (None, Some(code)) => Ok(Self::Code(code)),
+        }
+    }
+
+    fn place_in(self, job: &mut JobLease) -> Result<PathBuf, CoreError> {
+        match self {
+            Self::Path(path) => Ok(path),
+            Self::Code(code) => job.save_script(&code),
         }
     }
 }
@@ -755,6 +809,16 @@ fn err_result(summary: String, structured: Option<Value>) -> CallToolResult {
         }
         None => CallToolResult::error(vec![ContentBlock::text(summary)]),
     }
+}
+
+fn cancelled_result() -> CallToolResult {
+    err_result(
+        tr!(
+            es: "Trabajo cancelado. No se guardó nada.",
+            en: "Job cancelled. Nothing was saved.",
+        ),
+        None,
+    )
 }
 
 /// Hay apps que rechazan un resultado de más de 1 MiB; el resto queda para el texto.
@@ -886,7 +950,10 @@ fn format_validation_summary(report: &ModelValidationReport) -> String {
 
 fn format_deliverable_summary(deliverable: &ConversionDeliverable) -> String {
     let s = &deliverable.summary;
-    let duration = format_duration(s.estimated_seconds);
+    let duration = match s.estimated_seconds {
+        0 => slice_amount_text(0.0, "s"),
+        seconds => format_duration(seconds),
+    };
     let preview = deliverable
         .preview_png
         .as_ref()
@@ -912,21 +979,21 @@ fn format_deliverable_summary(deliverable: &ConversionDeliverable) -> String {
         ),
         tr!(es: "- Vista previa PNG: {preview}", en: "- PNG preview: {preview}"),
         tr!(
-            es: "- Tiempo estimado: {duration} | Peso total: {:.2} g | Cambios de filamento: {}",
-            en: "- Estimated time: {duration} | Total weight: {:.2} g | Filament changes: {}",
-            s.total_weight_grams,
+            es: "- Tiempo estimado: {duration} | Peso total: {} | Cambios de filamento: {}",
+            en: "- Estimated time: {duration} | Total weight: {} | Filament changes: {}",
+            slice_amount_text(s.total_weight_grams, "g"),
             s.filament_changes,
         ),
     ];
     for fil in &s.filaments {
         lines.push(tr!(
-            es: "  - Filamento #{} ({}, {}): {:.2} g ({:.2} m)",
-            en: "  - Filament #{} ({}, {}): {:.2} g ({:.2} m)",
+            es: "  - Filamento #{} ({}, {}): {} ({})",
+            en: "  - Filament #{} ({}, {}): {} ({})",
             fil.filament_id,
             fil.filament_type,
             fil.hex_color,
-            fil.used_grams,
-            fil.used_meters,
+            slice_amount_text(fil.used_grams, "g"),
+            slice_amount_text(fil.used_meters, "m"),
         ));
     }
     if !s.warnings.is_empty() {
@@ -958,6 +1025,8 @@ mod tests {
     use cad2bambu_core::{CAD_FIRST_USE_MB, FilamentUsage, NoopNotifier, NoticeKind, SliceSummary};
     use rmcp::model::{NumberOrString, ProtocolVersion};
     use rmcp::service::{RoleServer, RunningService, serve_directly};
+    use std::future::pending;
+    use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1130,9 +1199,12 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Scenario {
         Succeeds,
+        /// Por tamaño o cuerpos: sí cabe en la cama.
         ModelRejected,
         BuildFails,
+        BuildHangs,
         ConvertFails,
+        ConvertHangs,
     }
 
     #[derive(Clone)]
@@ -1177,13 +1249,16 @@ mod tests {
     impl ConversionEngine for FakeEngine {
         async fn build_model(
             &self,
+            _job: &mut JobLease,
             req: &ModelBuildRequest,
         ) -> Result<ModelValidationReport, CoreError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
             let expected = (req.expected_size_mm, req.expected_bodies);
             self.expected.lock().unwrap().push(expected);
-            if self.scenario == Scenario::BuildFails {
-                return Err(fake_failure());
+            match self.scenario {
+                Scenario::BuildFails => return Err(fake_failure()),
+                Scenario::BuildHangs => pending().await,
+                _ => {}
             }
             let passed = self.scenario != Scenario::ModelRejected;
             Ok(ModelValidationReport {
@@ -1192,17 +1267,23 @@ mod tests {
                 body_count: 1,
                 object_names: vec!["cuerpo".into()],
                 bounds_mm: Some([10.0, 10.0, 10.0]),
-                fits_bed: passed,
+                fits_bed: true,
                 snapshot_paths: self.views.clone(),
                 findings: Vec::new(),
                 source_3mf: req.output_dir.join("pieza.cad.3mf"),
             })
         }
 
-        async fn convert(&self, req: &ConvertRequest) -> Result<ConversionDeliverable, CoreError> {
+        async fn convert(
+            &self,
+            _job: &mut JobLease,
+            req: &ConvertRequest,
+        ) -> Result<ConversionDeliverable, CoreError> {
             self.conversions.fetch_add(1, Ordering::SeqCst);
-            if self.scenario == Scenario::ConvertFails {
-                return Err(fake_failure());
+            match self.scenario {
+                Scenario::ConvertFails => return Err(fake_failure()),
+                Scenario::ConvertHangs => pending().await,
+                _ => {}
             }
             Ok(ConversionDeliverable {
                 job_id: "trabajo-123".into(),
@@ -1248,10 +1329,18 @@ mod tests {
         }
     }
 
+    /// Una carpeta por llamada: las pruebas corren a la vez y dos trabajos no comparten la suya.
+    fn output_dir() -> String {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, Ordering::SeqCst);
+        let name = format!("cad2bambu-mcp-{}-{call}", std::process::id());
+        std::env::temp_dir().join(name).display().to_string()
+    }
+
     fn convert_params(colors: &[&str]) -> ConvertToBambuP2sParams {
         ConvertToBambuP2sParams {
             source_3mf: "pieza.cad.3mf".into(),
-            output_dir: "salida".into(),
+            output_dir: output_dir(),
             job_name: "pieza".into(),
             filament_colors: colors.iter().map(|c| c.to_string()).collect(),
             layer_height_mm: None,
@@ -1262,7 +1351,7 @@ mod tests {
         DesignAndConvertP2sParams {
             script_code: None,
             script_path: Some("pieza.py".into()),
-            output_dir: "salida".into(),
+            output_dir: output_dir(),
             job_name: "pieza".into(),
             expected_size_mm: [40.0, 31.0, 48.0],
             expected_bodies: 1,
@@ -1282,16 +1371,14 @@ mod tests {
     async fn convert_tool_notifies_only_after_a_successful_conversion() {
         let engine = FakeEngine::new(Scenario::Succeeds);
         let notifier = Arc::new(RecordingNotifier::default());
-        let ok = handle_convert_to_bambu_p2s(
-            convert_params(&["#4A6FA5"]),
-            engine.discover(),
-            notifier.clone(),
-        )
-        .await;
+        let params = convert_params(&["#4A6FA5"]);
+        let manifest = Path::new(&params.output_dir).join("manifest.json");
+        let ok =
+            handle_convert_to_bambu_p2s(params, engine.discover(), notifier.clone(), pending())
+                .await;
         assert_eq!(ok.is_error, Some(false));
         assert_eq!(notifier.kinds(), [NoticeKind::PieceReady]);
         let text = summary_text(&ok);
-        let manifest = Path::new("salida").join("manifest.json");
         assert!(text.contains("job_id): trabajo-123"), "{text}");
         assert!(text.contains(&manifest.display().to_string()), "{text}");
 
@@ -1305,6 +1392,7 @@ mod tests {
                 convert_params(&[colors]),
                 engine.discover(),
                 notifier.clone(),
+                pending(),
             )
             .await;
             assert_eq!(res.is_error, Some(true));
@@ -1314,18 +1402,24 @@ mod tests {
 
     #[tokio::test]
     async fn design_tool_notifies_only_after_validation_and_conversion_succeed() {
-        for (scenario, expected_conversions, expected_notices) in [
-            (Scenario::Succeeds, 1, 1),
-            (Scenario::ModelRejected, 0, 0),
-            (Scenario::BuildFails, 0, 0),
-            (Scenario::ConvertFails, 1, 0),
+        for (scenario, expected_conversions, expected_notices, is_error) in [
+            (Scenario::Succeeds, 1, 1, false),
+            (Scenario::ModelRejected, 0, 0, false),
+            (Scenario::BuildFails, 0, 0, true),
+            (Scenario::ConvertFails, 1, 0, true),
         ] {
             let engine = FakeEngine::new(scenario);
             let notifier = Arc::new(RecordingNotifier::default());
-            let res =
-                handle_design_and_convert_p2s(design_params(), engine.discover(), notifier.clone())
-                    .await;
-            assert_eq!(res.is_error, Some(expected_notices == 0));
+            let res = handle_design_and_convert_p2s(
+                design_params(),
+                engine.discover(),
+                notifier.clone(),
+                pending(),
+            )
+            .await;
+            assert_eq!(res.is_error, Some(is_error));
+            let rejected = summary_text(&res).starts_with("The CAD model did not pass validation;");
+            assert_eq!(rejected, scenario == Scenario::ModelRejected);
             assert_eq!(engine.builds.load(Ordering::SeqCst), 1);
             assert_eq!(
                 engine.conversions.load(Ordering::SeqCst),
@@ -1346,6 +1440,7 @@ mod tests {
             convert_params(&["#4A6FA5"]),
             engine.discover(),
             notifier.clone(),
+            pending(),
         )
         .await;
         assert_eq!(res.is_error, Some(false));
@@ -1356,7 +1451,7 @@ mod tests {
         BuildParametricModelParams {
             script_path: Some("pieza.py".into()),
             script_code: None,
-            output_dir: "salida".into(),
+            output_dir: output_dir(),
             job_name: "pieza".into(),
             expected_size_mm: [40.0, 31.0, 48.0],
             expected_bodies: 1,
@@ -1366,7 +1461,7 @@ mod tests {
     #[tokio::test]
     async fn build_tool_goes_through_the_engine() {
         let engine = FakeEngine::new(Scenario::Succeeds);
-        let res = handle_build_parametric_model(build_params(), engine.discover()).await;
+        let res = handle_build_parametric_model(build_params(), engine.discover(), pending()).await;
         assert_eq!(res.is_error, Some(false));
         assert_eq!(engine.builds.load(Ordering::SeqCst), 1);
         assert_eq!(engine.conversions.load(Ordering::SeqCst), 0);
@@ -1375,13 +1470,14 @@ mod tests {
     #[tokio::test]
     async fn both_tools_send_the_requested_size_and_bodies_to_the_engine() {
         let engine = FakeEngine::new(Scenario::Succeeds);
-        handle_build_parametric_model(build_params(), engine.discover()).await;
+        handle_build_parametric_model(build_params(), engine.discover(), pending()).await;
         let design = DesignAndConvertP2sParams {
             expected_size_mm: [80.0, 60.0, 12.5],
             expected_bodies: 2,
             ..design_params()
         };
-        handle_design_and_convert_p2s(design, engine.discover(), Arc::new(NoopNotifier)).await;
+        handle_design_and_convert_p2s(design, engine.discover(), Arc::new(NoopNotifier), pending())
+            .await;
         assert_eq!(
             *engine.expected.lock().unwrap(),
             [
@@ -1393,7 +1489,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_impossible_size_or_body_count_stops_before_writing_the_script() {
-        let output = std::env::temp_dir().join(format!("cad2bambu-mcp-{}", std::process::id()));
+        let output = PathBuf::from(output_dir());
         for (size, bodies, named) in [
             ([40.0, 0.0, 48.0], 1, "expected_size_mm"),
             ([40.0, 31.0, -48.0], 1, "expected_size_mm"),
@@ -1419,9 +1515,14 @@ mod tests {
                 ..design_params()
             };
             for result in [
-                handle_build_parametric_model(build, engine.discover()).await,
-                handle_design_and_convert_p2s(design, engine.discover(), Arc::new(NoopNotifier))
-                    .await,
+                handle_build_parametric_model(build, engine.discover(), pending()).await,
+                handle_design_and_convert_p2s(
+                    design,
+                    engine.discover(),
+                    Arc::new(NoopNotifier),
+                    pending(),
+                )
+                .await,
             ] {
                 assert_eq!(result.is_error, Some(true), "{size:?} {bodies}");
                 let text = summary_text(&result);
@@ -1656,8 +1757,13 @@ mod tests {
 
             let engine = FakeEngine::new(Scenario::ModelRejected);
             let notifier = Arc::new(RecordingNotifier::default());
-            let result =
-                handle_design_and_convert_p2s(design_params(), engine.discover(), notifier).await;
+            let result = handle_design_and_convert_p2s(
+                design_params(),
+                engine.discover(),
+                notifier,
+                pending(),
+            )
+            .await;
             let text = summary_text(&result);
             assert!(text.starts_with(rejected), "{text}");
         }
@@ -1665,7 +1771,7 @@ mod tests {
 
     #[test]
     fn summaries_read_entirely_in_the_chosen_language() {
-        let deliverable = ConversionDeliverable {
+        let mut deliverable = ConversionDeliverable {
             job_id: "t-1".into(),
             manifest_json: "m.json".into(),
             project_3mf: "p.3mf".into(),
@@ -1740,6 +1846,19 @@ Warnings:
             let _language = use_in_this_thread(language);
             assert_eq!(format_validation_summary(&report), expected_validation);
             assert_eq!(format_deliverable_summary(&deliverable), expected_deliverable);
+        }
+
+        deliverable.summary.estimated_seconds = 0;
+        deliverable.summary.total_weight_grams = 0.0;
+        deliverable.summary.filaments[0].used_grams = 0.0;
+        deliverable.summary.filaments[0].used_meters = 0.0;
+        let _language = use_in_this_thread(Language::Es);
+        let text = format_deliverable_summary(&deliverable);
+        for expected in [
+            "Tiempo estimado: sin dato | Peso total: sin dato",
+            "Filamento #1 (PLA, #4A6FA5): sin dato (sin dato)",
+        ] {
+            assert!(text.contains(expected), "{text}");
         }
     }
 
@@ -1824,7 +1943,8 @@ Warnings:
             (Scenario::ModelRejected, false),
         ] {
             let engine = FakeEngine::with_views(scenario, views.clone());
-            let result = handle_build_parametric_model(build_params(), engine.discover()).await;
+            let result =
+                handle_build_parametric_model(build_params(), engine.discover(), pending()).await;
             assert_eq!(result.is_error, Some(is_error));
             assert_eq!(images(&result), expected);
             assert_eq!(result.structured_content, None);
@@ -1833,17 +1953,132 @@ Warnings:
 
         for (scenario, is_error) in [
             (Scenario::Succeeds, false),
-            (Scenario::ModelRejected, true),
+            (Scenario::ModelRejected, false),
             (Scenario::ConvertFails, true),
         ] {
             let engine = FakeEngine::with_views(scenario, views.clone());
             let notifier = Arc::new(RecordingNotifier::default());
-            let result =
-                handle_design_and_convert_p2s(design_params(), engine.discover(), notifier).await;
+            let result = handle_design_and_convert_p2s(
+                design_params(),
+                engine.discover(),
+                notifier,
+                pending(),
+            )
+            .await;
             assert_eq!(result.is_error, Some(is_error));
             assert_eq!(images(&result), expected);
             assert_eq!(result.structured_content, None);
+            let passed = format!("\"passed\": {}", scenario != Scenario::ModelRejected);
+            assert!(all_text(&result).contains(&passed));
         }
+    }
+
+    #[tokio::test]
+    async fn a_second_call_on_the_same_job_is_refused_without_touching_it() {
+        let _language = use_in_this_thread(Language::Es);
+        let params = design_params();
+        let running = JobLease::open(Path::new(&params.output_dir), &params.job_name).unwrap();
+        let engine = FakeEngine::new(Scenario::Succeeds);
+        let convert = ConvertToBambuP2sParams {
+            output_dir: params.output_dir.clone(),
+            ..convert_params(&["#4A6FA5"])
+        };
+        let build = BuildParametricModelParams {
+            script_path: None,
+            script_code: Some("pieza()".into()),
+            output_dir: params.output_dir.clone(),
+            ..build_params()
+        };
+        let notifier = Arc::new(RecordingNotifier::default());
+        for result in [
+            handle_design_and_convert_p2s(params, engine.discover(), notifier.clone(), pending())
+                .await,
+            handle_convert_to_bambu_p2s(convert, engine.discover(), notifier.clone(), pending())
+                .await,
+            handle_build_parametric_model(build, engine.discover(), pending()).await,
+        ] {
+            assert_eq!(result.is_error, Some(true));
+            let text = summary_text(&result);
+            assert!(text.contains("otro trabajo en curso"), "{text}");
+        }
+        assert_eq!(engine.builds.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.conversions.load(Ordering::SeqCst), 0);
+        assert!(notifier.kinds().is_empty());
+        drop(running);
+    }
+
+    async fn within_limit(call: impl Future<Output = CallToolResult>) -> CallToolResult {
+        tokio::time::timeout(std::time::Duration::from_secs(20), call)
+            .await
+            .expect("cancelar no detuvo el trabajo")
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_saves_nothing_gives_no_notice_and_frees_the_folder() {
+        let _language = use_in_this_thread(Language::Es);
+        let output = output_dir();
+        let notifier = Arc::new(RecordingNotifier::default());
+        let reached = |calls: &Arc<AtomicUsize>| {
+            let calls = calls.clone();
+            async move {
+                while calls.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+
+        for scenario in [Scenario::BuildHangs, Scenario::ConvertHangs] {
+            let engine = FakeEngine::new(scenario);
+            let step = match scenario {
+                Scenario::BuildHangs => &engine.builds,
+                _ => &engine.conversions,
+            };
+            let design = DesignAndConvertP2sParams {
+                output_dir: output.clone(),
+                ..design_params()
+            };
+            let designed = within_limit(handle_design_and_convert_p2s(
+                design,
+                engine.discover(),
+                notifier.clone(),
+                reached(step),
+            ))
+            .await;
+            let other = if scenario == Scenario::BuildHangs {
+                let build = BuildParametricModelParams {
+                    output_dir: output.clone(),
+                    ..build_params()
+                };
+                engine.builds.store(0, Ordering::SeqCst);
+                within_limit(handle_build_parametric_model(
+                    build,
+                    engine.discover(),
+                    reached(step),
+                ))
+                .await
+            } else {
+                let convert = ConvertToBambuP2sParams {
+                    output_dir: output.clone(),
+                    ..convert_params(&["#4A6FA5"])
+                };
+                engine.conversions.store(0, Ordering::SeqCst);
+                let notifier = notifier.clone();
+                within_limit(handle_convert_to_bambu_p2s(
+                    convert,
+                    engine.discover(),
+                    notifier,
+                    reached(step),
+                ))
+                .await
+            };
+            for result in [designed, other] {
+                assert_eq!(result.is_error, Some(true));
+                let text = summary_text(&result);
+                assert_eq!(text, "Trabajo cancelado. No se guardó nada.");
+            }
+            assert!(!Path::new(&output).exists());
+        }
+        assert!(notifier.kinds().is_empty());
     }
 
     #[test]

@@ -6,17 +6,28 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use cad2bambu_core::{CoreError, ErrorCode};
+use cad2bambu_core::{CoreError, ErrorCode, PrinterSpec, ToolchainPaths, flatten_bambu_profiles};
 use serde::{Deserialize, Serialize};
 
 use crate::cad_tool;
-use crate::process::{output_with_limit, run_powershell, utf8_powershell_args};
-use crate::versions::has_prerelease_tag;
+use crate::process::{describe_exit, output_with_limit, run_powershell, utf8_powershell_args};
+use crate::versions::{BAMBU_STUDIO_VERSION, ORCA_VERSION, UV_VERSION};
 use crate::{AgentClientKind, CheckItem};
 
 pub const MIN_FREE_DISK_BYTES: u64 = 2_684_354_560;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Las bibliotecas de Visual C++ que cargan Bambu Studio y las suyas. OrcaSlicer y Python traen las
+/// que necesitan en su propia carpeta.
+const VC_LIBRARIES: [&str; 6] = [
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll",
+    "concrt140.dll",
+];
 
 macro_rules! winget_install {
     ($id:literal) => {
@@ -53,6 +64,12 @@ pub trait SystemProbe: Send + Sync {
     fn find_in_path(&self, exe_name: &str) -> Option<PathBuf>;
     fn env_var(&self, key: &str) -> Option<String>;
     fn run_command(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String>;
+    /// La versión que Windows muestra en las propiedades del archivo.
+    fn file_version(&self, exe: &Path) -> Result<String, String>;
+    /// La versión que dice OrcaSlicer al arrancar: la de las propiedades de su archivo es otra.
+    fn orca_version(&self, exe: &Path) -> Result<String, String>;
+    /// Prepara los perfiles de la P2S como al convertir, en una carpeta temporal que se borra.
+    fn prepare_p2s_profiles(&self, profiles_dir: &Path) -> Result<(), String>;
 }
 
 #[derive(Debug, Default)]
@@ -117,7 +134,7 @@ impl SystemProbe for WindowsSystemProbe {
         OsInfo {
             is_windows_10_or_11: major >= 10,
             arch: arch.clone(),
-            description: format!("Windows (major {major}, arch {arch})"),
+            description: format!("Windows {major}, {arch}"),
         }
     }
 
@@ -132,8 +149,8 @@ impl SystemProbe for WindowsSystemProbe {
         })?;
         if !output.success {
             return Err(tr!(
-                es: "PowerShell devolvió error al consultar unidad {letter}: {}",
-                en: "PowerShell returned an error when checking drive {letter}: {}",
+                es: "Windows no pudo consultar el disco {letter}: {}",
+                en: "Windows could not check disk {letter}: {}",
                 output.stderr.trim(),
             ));
         }
@@ -200,6 +217,59 @@ impl SystemProbe for WindowsSystemProbe {
             PROBE_TIMEOUT,
         )
     }
+
+    fn file_version(&self, exe: &Path) -> Result<String, String> {
+        let exe = cad_tool::quote(exe);
+        let script = format!("(Get-Item -LiteralPath {exe}).VersionInfo.FileVersion");
+        let out = run_powershell(&script, PROBE_TIMEOUT)?;
+        match out.stdout.trim() {
+            "" => Err(tr!(
+                es: "el archivo no dice su versión. {}",
+                en: "the file does not say its version. {}",
+                out.stderr.trim(),
+            )
+            .trim_end()
+            .into()),
+            version => Ok(version.into()),
+        }
+    }
+
+    fn orca_version(&self, exe: &Path) -> Result<String, String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        // Con --help no abre ventana ni toca la configuración, y deja el registro en la carpeta actual.
+        let out = output_with_limit(
+            Command::new(exe)
+                .args(["--debug", "2", "--help"])
+                .current_dir(dir.path()),
+            PROBE_TIMEOUT,
+        )?;
+        let logs = std::fs::read_dir(dir.path()).map_err(|e| e.to_string())?;
+        logs.flatten()
+            .filter_map(|log| std::fs::read(log.path()).ok())
+            .find_map(|log| orca_version_in(&String::from_utf8_lossy(&log)))
+            .ok_or_else(|| {
+                tr!(
+                    es: "no dijo su versión ({}) {}",
+                    en: "it did not say its version ({}) {}",
+                    describe_exit(out.status_code),
+                    out.stderr.trim(),
+                )
+            })
+    }
+
+    fn prepare_p2s_profiles(&self, profiles_dir: &Path) -> Result<(), String> {
+        let out = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let colors = ["#FFFFFF".to_string()];
+        let spec = PrinterSpec::bambu_p2s_default();
+        flatten_bambu_profiles(profiles_dir, &spec, &colors, out.path())
+            .map(drop)
+            .map_err(|e| e.message)
+    }
+}
+
+fn orca_version_in(log: &str) -> Option<String> {
+    let (_, rest) = log.split_once("Current OrcaSlicer Version ")?;
+    rest.split_whitespace().next().map(str::to_string)
 }
 
 /// Busca primero en el PATH heredado y después en el guardado en Windows: un instalador recién
@@ -282,8 +352,9 @@ impl MockSystemProbe {
         probe.set_env("USERPROFILE", r"C:\Users\Usuario");
         probe.set_env("ProgramFiles", r"C:\Program Files");
 
-        probe.add_file(r"C:\Windows\System32\vcruntime140.dll", "dll");
-        probe.add_file(r"C:\Windows\System32\msvcp140.dll", "dll");
+        for dll in VC_LIBRARIES {
+            probe.add_file_path(&Path::new(r"C:\Windows\System32").join(dll), "dll");
+        }
 
         probe.add_file(r"C:\Users\Usuario\.local\bin\claude.exe", "exe");
         probe.add_path_bin(
@@ -291,7 +362,11 @@ impl MockSystemProbe {
             PathBuf::from(r"C:\Users\Usuario\.local\bin\claude.exe"),
         );
 
-        probe.add_file(r"C:\Program Files\Bambu Studio\bambu-studio.exe", "exe");
+        // En los laminadores simulados el contenido es la versión que dicen tener.
+        probe.add_file(
+            r"C:\Program Files\Bambu Studio\bambu-studio.exe",
+            BAMBU_STUDIO_VERSION,
+        );
         probe.add_file(
             r"C:\Program Files\Bambu Studio\resources\profiles\BBL\machine\Bambu Lab P2S 0.4 nozzle.json",
             "{}",
@@ -302,7 +377,7 @@ impl MockSystemProbe {
         );
 
         let orca_dir = install_dir.join("orca-slicer");
-        probe.add_file_path(&orca_dir.join("orca-slicer.exe"), "exe");
+        probe.add_file_path(&orca_dir.join("orca-slicer.exe"), ORCA_VERSION);
         probe.add_file_path(&orca_dir.join("vcruntime140.dll"), "dll");
         probe.add_file_path(
             &orca_dir.join("LICENSE.txt"),
@@ -476,6 +551,23 @@ impl SystemProbe for MockSystemProbe {
             stderr: String::new(),
         })
     }
+
+    fn file_version(&self, exe: &Path) -> Result<String, String> {
+        self.read_to_string(exe)
+    }
+
+    fn orca_version(&self, exe: &Path) -> Result<String, String> {
+        self.read_to_string(exe)
+    }
+
+    /// Un perfil simulado distinto de `{}` es el motivo por el que no se puede preparar.
+    fn prepare_p2s_profiles(&self, profiles_dir: &Path) -> Result<(), String> {
+        let machine = profiles_dir.join(r"machine\Bambu Lab P2S 0.4 nozzle.json");
+        match self.read_to_string(&machine)?.as_str() {
+            "{}" => Ok(()),
+            problem => Err(problem.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -596,9 +688,8 @@ pub fn check_system_disk(probe: &dyn SystemProbe, target_dir: &Path) -> CheckIte
             (
                 true,
                 tr!(
-                    es: "{} compatible; {free_gib:.2} GiB libres.",
-                    en: "{} is compatible; {free_gib:.2} GiB free.",
-                    os.description,
+                    es: "Windows es compatible y quedan {free_gib:.2} GB libres.",
+                    en: "Windows is compatible and there are {free_gib:.2} GB free.",
                 ),
             )
         }
@@ -607,8 +698,8 @@ pub fn check_system_disk(probe: &dyn SystemProbe, target_dir: &Path) -> CheckIte
             (
                 false,
                 tr!(
-                    es: "Sistema incompatible ({}) con {free_gib:.2} GiB libres; se requiere Windows 10/11 x86_64.",
-                    en: "This system is not compatible ({}), with {free_gib:.2} GiB free; Windows 10/11 x86_64 is required.",
+                    es: "cad2bambu necesita Windows 10 u 11 de 64 bits con procesador Intel o AMD, y esta PC tiene {}. Quedan {free_gib:.2} GB libres.",
+                    en: "cad2bambu needs 64-bit Windows 10 or 11 with an Intel or AMD processor, and this PC has {}. There are {free_gib:.2} GB free.",
                     os.description,
                 ),
             )
@@ -618,8 +709,8 @@ pub fn check_system_disk(probe: &dyn SystemProbe, target_dir: &Path) -> CheckIte
             (
                 false,
                 tr!(
-                    es: "Espacio insuficiente en {}: {free_gib:.2} GiB libres (mínimo requerido: 2.50 GiB).",
-                    en: "Not enough space in {}: {free_gib:.2} GiB free (minimum required: 2.50 GiB).",
+                    es: "Quedan {free_gib:.2} GB libres para {} y hacen falta 2.50 GB.",
+                    en: "There are {free_gib:.2} GB free for {} and 2.50 GB are needed.",
                     target_dir.display(),
                 ),
             )
@@ -627,7 +718,7 @@ pub fn check_system_disk(probe: &dyn SystemProbe, target_dir: &Path) -> CheckIte
         (_, Err(err)) => (
             false,
             tr!(
-                es: "No se pudo verificar espacio libre en {}: {err}",
+                es: "No se pudo comprobar el espacio libre en {}: {err}",
                 en: "Could not check the free space in {}: {err}",
                 target_dir.display(),
             ),
@@ -637,30 +728,27 @@ pub fn check_system_disk(probe: &dyn SystemProbe, target_dir: &Path) -> CheckIte
     CheckItem {
         id: "system_disk".into(),
         title: tr!(
-            es: "Sistema Windows 10/11 x86_64 y espacio libre (>= 2.5 GiB)",
-            en: "Windows 10/11 x86_64 system and free space (>= 2.5 GiB)",
+            es: "Windows 10 u 11 de 64 bits y al menos 2.5 GB libres",
+            en: "64-bit Windows 10 or 11 and at least 2.5 GB free",
         ),
         passed,
         detail,
         official_url: Some("https://support.microsoft.com/windows".into()),
         manual_steps: vec![
             tr!(
-                es: "Verifica que estás usando Windows 10 o Windows 11 de 64 bits (x86_64).",
-                en: "Check that you are using 64-bit (x86_64) Windows 10 or Windows 11.",
+                es: "Usa una PC con Windows 10 u 11 de 64 bits.",
+                en: "Use a PC with 64-bit Windows 10 or 11.",
             ),
             tr!(
-                es: "Libera al menos 2.5 GiB (2 684 354 560 bytes) en la unidad de destino ({}).",
-                en: "Free at least 2.5 GiB (2,684,354,560 bytes) on the destination drive ({}).",
+                es: "Deja al menos 2.5 GB libres en el disco de {}.",
+                en: "Leave at least 2.5 GB free on the disk of {}.",
                 target_dir.display(),
             ),
             tr!(
-                es: "Abre Configuración > Sistema > Almacenamiento o ejecuta cleanmgr para limpiar archivos temporales.",
-                en: "Open Settings > System > Storage, or run cleanmgr, to clean up temporary files.",
+                es: "Para hacer sitio, abre Configuración > Sistema > Almacenamiento y borra los archivos temporales.",
+                en: "To make room, open Settings > System > Storage and delete the temporary files.",
             ),
-            tr!(
-                es: "Vuelve a ejecutar cad2bambu.exe setup cuando el espacio esté disponible.",
-                en: "Run cad2bambu.exe setup again when there is enough space.",
-            ),
+            run_setup_again(),
         ],
         auto_install_cmd: None,
     }
@@ -671,30 +759,22 @@ pub fn check_vcredist_x64(probe: &dyn SystemProbe) -> CheckItem {
         .env_var("SystemRoot")
         .unwrap_or_else(|| r"C:\Windows".into());
     let sys32 = PathBuf::from(system_root).join("System32");
-    let vcruntime = sys32.join("vcruntime140.dll");
-    let msvcp = sys32.join("msvcp140.dll");
-
-    let has_vcruntime = probe.file_exists(&vcruntime);
-    let has_msvcp = probe.file_exists(&msvcp);
-    let passed = has_vcruntime && has_msvcp;
-
+    let missing: Vec<&str> = VC_LIBRARIES
+        .into_iter()
+        .filter(|dll| !probe.file_exists(&sys32.join(dll)))
+        .collect();
+    let passed = missing.is_empty();
     let detail = if passed {
         tr!(
-            es: "Encontradas vcruntime140.dll y msvcp140.dll en {}.",
-            en: "Found vcruntime140.dll and msvcp140.dll in {}.",
+            es: "Las {} bibliotecas que necesita Bambu Studio están en {}.",
+            en: "The {} libraries that Bambu Studio needs are in {}.",
+            VC_LIBRARIES.len(),
             sys32.display(),
         )
     } else {
-        let mut missing = Vec::new();
-        if !has_vcruntime {
-            missing.push("vcruntime140.dll");
-        }
-        if !has_msvcp {
-            missing.push("msvcp140.dll");
-        }
         tr!(
-            es: "Faltan DLLs de Visual C++ x64 en {}: {}.",
-            en: "Visual C++ x64 DLLs are missing from {}: {}.",
+            es: "Bambu Studio no puede abrir: faltan bibliotecas de Visual C++ en {}: {}.",
+            en: "Bambu Studio cannot open: Visual C++ libraries are missing from {}: {}.",
             sys32.display(),
             missing.join(", "),
         )
@@ -702,7 +782,7 @@ pub fn check_vcredist_x64(probe: &dyn SystemProbe) -> CheckItem {
 
     CheckItem {
         id: "vcredist_x64".into(),
-        title: "Microsoft Visual C++ Redistributable x64 (14.52.37029.0+)".into(),
+        title: "Microsoft Visual C++ Redistributable x64".into(),
         passed,
         detail,
         official_url: Some("https://aka.ms/vs/17/release/vc_redist.x64.exe".into()),
@@ -716,12 +796,7 @@ pub fn check_vcredist_x64(probe: &dyn SystemProbe) -> CheckItem {
                 es: "Si winget no está disponible, descarga el instalador oficial x64 desde https://aka.ms/vs/17/release/vc_redist.x64.exe y ejecútalo.",
                 en: "If winget is not available, download the official x64 installer from https://aka.ms/vs/17/release/vc_redist.x64.exe and run it.",
             ),
-            tr!(
-                es: "Confirma que existen {} y {} y vuelve a ejecutar cad2bambu.exe setup.",
-                en: "Check that {} and {} exist, and run cad2bambu.exe setup again.",
-                vcruntime.display(),
-                msvcp.display(),
-            ),
+            run_setup_again(),
         ],
         auto_install_cmd: Some(winget_install!("Microsoft.VCRedist.2015+.x64").into()),
     }
@@ -823,11 +898,11 @@ pub fn check_agent_clients(
             .iter()
             .map(|k| client_install_spec(k).display_name)
             .collect();
-        tr!(es: "Clientes de IA detectados: {}.", en: "AI clients detected: {}.", names.join(", "))
+        tr!(es: "Instaladas: {}.", en: "Installed: {}.", names.join(", "))
     } else if selected_clients.is_empty() {
         tr!(
-            es: "No se detectó ningún cliente de IA compatible (Claude Desktop/CLI, OpenAI ChatGPT/Codex CLI o Antigravity/AGY CLI).",
-            en: "No compatible AI client was detected (Claude Desktop/CLI, OpenAI ChatGPT/Codex CLI or Antigravity/AGY CLI).",
+            es: "No se encontró ninguna app de IA compatible (Claude, ChatGPT, Codex o Antigravity).",
+            en: "No compatible AI app was found (Claude, ChatGPT, Codex or Antigravity).",
         )
     } else {
         let names: Vec<&str> = missing_selected
@@ -835,8 +910,8 @@ pub fn check_agent_clients(
             .map(|k| client_install_spec(k).display_name)
             .collect();
         tr!(
-            es: "Faltan clientes seleccionados por el usuario: {}.",
-            en: "These selected clients are missing: {}.",
+            es: "Falta instalar las apps de IA que elegiste: {}.",
+            en: "These AI apps that you chose are not installed: {}.",
             names.join(", "),
         )
     };
@@ -858,7 +933,7 @@ pub fn check_agent_clients(
     for kind in &clients_to_document {
         let spec = client_install_spec(kind);
         let fallback_note = match spec.fallback_cmd {
-            Some(fb) => tr!(es: " (respaldo: {fb})", en: " (alternative: {fb})"),
+            Some(fb) => tr!(es: " (si falla: {fb})", en: " (if it fails: {fb})"),
             None => String::new(),
         };
         manual_steps.push(tr!(
@@ -870,21 +945,22 @@ pub fn check_agent_clients(
         ));
     }
     manual_steps.push(tr!(
-        es: "Inicia sesión con tu cuenta personal dentro del cliente de IA instalado.",
-        en: "Sign in with your personal account in the AI client you installed.",
+        es: "Abre la app e inicia sesión con tu cuenta.",
+        en: "Open the app. Sign in with your account.",
     ));
+    manual_steps.push(run_setup_again());
     manual_steps.push(
         tr!(
-            es: "Si la app de escritorio ya estaba abierta o minimizada en la bandeja del sistema, ciérrala por completo y reiníciala para recargar la configuración MCP.",
-            en: "If the desktop app was already open or minimized to the system tray, close it completely and start it again so it reloads the MCP configuration.",
+            es: "Cierra la app por completo, también en la bandeja junto al reloj, y vuelve a abrirla para que vea cad2bambu.",
+            en: "Close the app completely, also in the system tray next to the clock, and open it again so that it sees cad2bambu.",
         ),
     );
 
     let item = CheckItem {
         id: "agent_clients".into(),
         title: tr!(
-            es: "Cliente de IA oficial instalado (Claude, OpenAI/Codex o Antigravity)",
-            en: "Official AI client installed (Claude, OpenAI/Codex or Antigravity)",
+            es: "App de IA instalada (Claude, ChatGPT, Codex o Antigravity)",
+            en: "AI app installed (Claude, ChatGPT, Codex or Antigravity)",
         ),
         passed,
         detail,
@@ -925,48 +1001,49 @@ fn bambu_studio_candidates(probe: &dyn SystemProbe) -> Vec<PathBuf> {
 }
 
 pub fn check_bambu_studio_p2s(probe: &dyn SystemProbe) -> (CheckItem, Option<PathBuf>) {
-    let found_exe = bambu_studio_candidates(probe)
-        .into_iter()
-        .find(|p| probe.file_exists(p));
-    let profile_path = found_exe.as_ref().and_then(|exe| {
-        exe.parent().map(|dir| {
-            dir.join("resources")
-                .join("profiles")
-                .join("BBL")
-                .join("machine")
-                .join("Bambu Lab P2S 0.4 nozzle.json")
-        })
+    let overridden = override_path(probe, "CAD2BAMBU_BAMBU_EXE");
+    let found_exe = match &overridden {
+        Some(exe) => probe.file_exists(exe).then(|| exe.clone()),
+        None => bambu_studio_candidates(probe)
+            .into_iter()
+            .find(|exe| probe.file_exists(exe)),
+    };
+    let profiles_dir = override_path(probe, "CAD2BAMBU_BAMBU_PROFILES_DIR").or_else(|| {
+        let dir = found_exe.as_ref()?.parent()?;
+        Some(dir.join("resources").join("profiles").join("BBL"))
     });
-    let has_profile = profile_path
-        .as_ref()
-        .is_some_and(|profile| probe.file_exists(profile));
+    let profiles = profiles_dir.map(|dir| probe.prepare_p2s_profiles(&dir));
 
-    let passed = found_exe.is_some() && has_profile;
-    let detail = match (&found_exe, has_profile) {
-        (Some(exe), true) => tr!(
-            es: "Bambu Studio detectado en {} con perfil Bambu Lab P2S 0.4 nozzle.json.",
-            en: "Bambu Studio detected at {} with the profile Bambu Lab P2S 0.4 nozzle.json.",
-            exe.display(),
-        ),
-        (Some(exe), false) => tr!(
-            es: "Bambu Studio encontrado en {}, pero falta el perfil {}.",
-            en: "Bambu Studio was found at {}, but the profile {} is missing.",
-            exe.display(),
-            profile_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-        ),
-        (None, _) => {
+    let (passed, detail) = match (&found_exe, &overridden, profiles) {
+        (Some(exe), _, Some(Ok(()))) => (true, describe_bambu_studio(probe, exe)),
+        (Some(exe), _, problem) => (
+            false,
             tr!(
-                es: "No se encontró bambu-studio.exe ni el perfil Bambu Lab P2S 0.4 nozzle.json.",
-                en: "Neither bambu-studio.exe nor the profile Bambu Lab P2S 0.4 nozzle.json was found.",
-            )
-        }
+                es: "Bambu Studio está en {}, pero sus perfiles de la P2S no se pueden preparar: {}",
+                en: "Bambu Studio is at {}, but its P2S profiles cannot be prepared: {}",
+                exe.display(),
+                problem.and_then(Result::err).unwrap_or_default(),
+            ),
+        ),
+        (None, Some(exe), _) => (
+            false,
+            tr!(
+                es: "CAD2BAMBU_BAMBU_EXE apunta a una ruta inexistente ({}).",
+                en: "CAD2BAMBU_BAMBU_EXE points to a path that does not exist ({}).",
+                exe.display(),
+            ),
+        ),
+        (None, None, _) => (
+            false,
+            tr!(es: "No se encontró Bambu Studio.", en: "Bambu Studio was not found."),
+        ),
     };
 
     let item = CheckItem {
         id: "bambu_studio_p2s".into(),
         title: tr!(
-            es: "Bambu Studio estable (02.09.02.65+) y perfil Bambu Lab P2S 0.4 nozzle",
-            en: "Stable Bambu Studio (02.09.02.65+) and Bambu Lab P2S 0.4 nozzle profile",
+            es: "Bambu Studio con los perfiles de la P2S",
+            en: "Bambu Studio with the P2S profiles",
         ),
         passed,
         detail,
@@ -978,14 +1055,40 @@ pub fn check_bambu_studio_p2s(probe: &dyn SystemProbe) -> (CheckItem, Option<Pat
                 en: "If you prefer a direct download, get the stable Bambu Studio (NOT the Bambu Connect beta) from https://bambulab.com/en/download/studio.",
             ),
             tr!(
-                es: "Comprueba que exista resources\\profiles\\BBL\\machine\\Bambu Lab P2S 0.4 nozzle.json dentro del directorio de instalación.",
-                en: "Check that resources\\profiles\\BBL\\machine\\Bambu Lab P2S 0.4 nozzle.json exists inside the installation folder.",
+                es: "Si ya lo tenías, ábrelo y actualízalo. Si definiste CAD2BAMBU_BAMBU_EXE o CAD2BAMBU_BAMBU_PROFILES_DIR, corrige la ruta o elimina la variable.",
+                en: "If you already had it, open it and update it. If you set CAD2BAMBU_BAMBU_EXE or CAD2BAMBU_BAMBU_PROFILES_DIR, fix the path or remove the variable.",
             ),
+            run_setup_again(),
         ],
-        auto_install_cmd: Some(winget_install!("Bambulab.Bambustudio").into()),
+        auto_install_cmd: overridden
+            .is_none()
+            .then(|| winget_install!("Bambulab.Bambustudio").into()),
     };
 
     (item, found_exe)
+}
+
+/// Otra versión sirve si sus perfiles se preparan bien: se avisa y no se pide cambiarla.
+fn describe_bambu_studio(probe: &dyn SystemProbe, exe: &Path) -> String {
+    let exe_shown = exe.display();
+    match probe.file_version(exe) {
+        Ok(version) if version == BAMBU_STUDIO_VERSION => tr!(
+            es: "Bambu Studio {version} está en {exe_shown} y sus perfiles se pueden preparar.",
+            en: "Bambu Studio {version} is at {exe_shown} and its profiles can be prepared.",
+        ),
+        Ok(version) => tr!(
+            es: "Bambu Studio {version} está en {exe_shown} y sus perfiles se pueden preparar. Aviso: cad2bambu se probó con la {BAMBU_STUDIO_VERSION}; revisa el resultado en Bambu Studio antes de imprimir.",
+            en: "Bambu Studio {version} is at {exe_shown} and its profiles can be prepared. Notice: cad2bambu was tested with {BAMBU_STUDIO_VERSION}; check the result in Bambu Studio before printing.",
+        ),
+        Err(why) => tr!(
+            es: "Bambu Studio está en {exe_shown} y sus perfiles se pueden preparar. Aviso: no se pudo leer su versión ({why}).",
+            en: "Bambu Studio is at {exe_shown} and its profiles can be prepared. Notice: its version could not be read ({why}).",
+        ),
+    }
+}
+
+pub(crate) fn run_setup_again() -> String {
+    tr!(es: "Vuelve a ejecutar cad2bambu setup.", en: "Run cad2bambu setup again.")
 }
 
 pub fn parse_bambu_studio_conf(raw: &str) -> Result<serde_json::Value, String> {
@@ -1027,8 +1130,8 @@ pub fn check_bambu_firstguide(probe: &dyn SystemProbe) -> CheckItem {
         (
             false,
             tr!(
-                es: "No existe {} (asistente inicial de Bambu Studio pendiente).",
-                en: "{} does not exist (the Bambu Studio setup wizard has not been completed).",
+                es: "Bambu Studio no se ha abierto todavía en esta cuenta: no existe {}.",
+                en: "Bambu Studio has not been opened in this account yet: {} does not exist.",
                 conf_path.display(),
             ),
         )
@@ -1040,16 +1143,16 @@ pub fn check_bambu_firstguide(probe: &dyn SystemProbe) -> CheckItem {
             Ok(true) => (
                 true,
                 tr!(
-                    es: "firstguide.finish == true verificado en {}.",
-                    en: "firstguide.finish == true confirmed in {}.",
+                    es: "Bambu Studio lo da por terminado en {}.",
+                    en: "Bambu Studio marks it as finished in {}.",
                     conf_path.display(),
                 ),
             ),
             Ok(false) => (
                 false,
                 tr!(
-                    es: "firstguide.finish es false o no está definido en {}.",
-                    en: "firstguide.finish is false or not set in {}.",
+                    es: "Bambu Studio lo tiene pendiente en {}.",
+                    en: "Bambu Studio marks it as pending in {}.",
                     conf_path.display(),
                 ),
             ),
@@ -1067,8 +1170,8 @@ pub fn check_bambu_firstguide(probe: &dyn SystemProbe) -> CheckItem {
     CheckItem {
         id: "bambu_firstguide".into(),
         title: tr!(
-            es: "Asistente inicial de Bambu Studio completado (región real + P2S)",
-            en: "Bambu Studio setup wizard completed (real region + P2S)",
+            es: "Asistente inicial de Bambu Studio terminado",
+            en: "Bambu Studio setup wizard finished",
         ),
         passed,
         detail,
@@ -1086,6 +1189,7 @@ pub fn check_bambu_firstguide(probe: &dyn SystemProbe) -> CheckItem {
                 es: "3. Selecciona Bambu Lab P2S (0.4 mm nozzle) en el asistente inicial y complétalo.",
                 en: "3. Select Bambu Lab P2S (0.4 mm nozzle) in the setup wizard and finish it.",
             ),
+            run_setup_again(),
         ],
         auto_install_cmd: None,
     }
@@ -1107,41 +1211,50 @@ pub fn check_bundled_tools(probe: &dyn SystemProbe, base: &Path) -> BundledTools
         "CAD2BAMBU_ORCA_EXE",
         base.join("orca-slicer").join("orca-slicer.exe"),
     );
-    match &orca_exe {
-        Ok(exe) => packaged_issues.extend(orca_folder_issues(probe, exe)),
-        Err(missing) => packaged_issues.push(format!("OrcaSlicer 2.5.5: {missing}")),
-    }
-
-    let packaged_uv = base.join("bin").join("uv.exe");
-    let uv_exe = if probe.file_exists(&packaged_uv) {
-        Some(packaged_uv.clone())
-    } else {
-        probe.find_in_path("uv")
+    let orca_issues = match &orca_exe {
+        Ok(exe) => {
+            let mut issues = orca_folder_issues(probe, exe);
+            let version = probe.orca_version(exe);
+            issues.extend(version_issue(
+                "OrcaSlicer",
+                ORCA_VERSION,
+                version,
+                |answer| answer == ORCA_VERSION,
+            ));
+            issues
+        }
+        Err(missing) => vec![format!("OrcaSlicer {ORCA_VERSION}: {missing}")],
     };
-    let uv_issue = match &uv_exe {
-        Some(exe) => tool_version(probe, exe, "uv").err(),
-        None => Some(tr!(
-            es: "uv 0.14.0: no existe {}",
-            en: "uv 0.14.0: {} does not exist",
-            packaged_uv.display(),
-        )),
+    let orca_ready = orca_issues.is_empty();
+    packaged_issues.extend(orca_issues);
+
+    // Un uv de otra versión podría instalar cad de otra forma: solo vale el del instalador.
+    let uv_exe = base.join("bin").join("uv.exe");
+    let uv_issue = if probe.file_exists(&uv_exe) {
+        version_issue("uv", UV_VERSION, tool_answer(probe, &uv_exe), |answer| {
+            answer.split_whitespace().take(2).eq(["uv", UV_VERSION])
+        })
+    } else {
+        Some(tr!(
+            es: "uv {UV_VERSION}: no existe {}",
+            en: "uv {UV_VERSION}: {} does not exist",
+            uv_exe.display(),
+        ))
     };
     let uv_ready = uv_issue.is_none();
     packaged_issues.extend(uv_issue);
 
     let cad_exe = locate_tool(probe, "CAD2BAMBU_CAD_EXE", cad_tool::cad_exe(base));
     let cad_issue = match &cad_exe {
-        Ok(exe) => match tool_version(probe, exe, "cad") {
-            Ok(version) if version.contains(cad_tool::CAD_VERSION) => None,
-            Ok(version) => Some(tr!(
-                es: "cad debe estar en {} estable (detectado: {version})",
-                en: "cad must be the stable {} version (detected: {version})",
-                cad_tool::CAD_VERSION,
-            )),
-            Err(issue) => Some(issue),
-        },
+        Ok(exe) => version_issue(
+            "cad",
+            cad_tool::CAD_VERSION,
+            tool_answer(probe, exe),
+            ToolchainPaths::is_our_cad_version,
+        ),
         Err(missing) => Some(format!("cad {}: {missing}", cad_tool::CAD_VERSION)),
     };
+    let cad_ready = cad_issue.is_none();
 
     let mut issues = packaged_issues.clone();
     let mut repairs = Vec::new();
@@ -1149,7 +1262,7 @@ pub fn check_bundled_tools(probe: &dyn SystemProbe, base: &Path) -> BundledTools
         repairs.push(packaged_tools_repair(base, &packaged_issues));
     }
     if let Some(issue) = cad_issue {
-        repairs.push(cad_repair(probe, base, uv_exe.as_deref(), uv_ready, &issue));
+        repairs.push(cad_repair(probe, base, &uv_exe, uv_ready, &issue));
         issues.push(issue);
     }
 
@@ -1157,23 +1270,26 @@ pub fn check_bundled_tools(probe: &dyn SystemProbe, base: &Path) -> BundledTools
     let item = CheckItem {
         id: "bundled_tools".into(),
         title: tr!(
-            es: "Herramientas incluidas (OrcaSlicer 2.5.5 AGPLv3, uv 0.14.0 y cad 0.11.30)",
-            en: "Included tools (OrcaSlicer 2.5.5 AGPLv3, uv 0.14.0 and cad 0.11.30)",
+            es: "Herramientas de cad2bambu (OrcaSlicer, uv y cad)",
+            en: "cad2bambu tools (OrcaSlicer, uv and cad)",
         ),
         passed,
         detail: if passed {
             tr!(
-                es: "OrcaSlicer 2.5.5 portable (con vcruntime140.dll y LICENSE.txt AGPLv3), uv y cad 0.11.30 verificados.",
-                en: "OrcaSlicer 2.5.5 portable (with vcruntime140.dll and its AGPLv3 LICENSE.txt), uv and cad 0.11.30 verified.",
+                es: "Arrancan y responden con su versión: OrcaSlicer {ORCA_VERSION}, uv {UV_VERSION} y cad {}.",
+                en: "They start and answer with their version: OrcaSlicer {ORCA_VERSION}, uv {UV_VERSION} and cad {}.",
+                cad_tool::CAD_VERSION,
             )
         } else {
             tr!(
-                es: "Herramientas incluidas incompletas: {}.",
-                en: "The included tools are not complete: {}.",
+                es: "Hay que reponer: {}.",
+                en: "These need to be replaced: {}.",
                 issues.join("; "),
             )
         },
-        official_url: Some("https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/v2.5.5".into()),
+        official_url: repairs
+            .first()
+            .and_then(|repair| repair.official_url.clone()),
         manual_steps: repairs
             .iter()
             .flat_map(|repair| repair.manual_steps.clone())
@@ -1186,9 +1302,9 @@ pub fn check_bundled_tools(probe: &dyn SystemProbe, base: &Path) -> BundledTools
     BundledTools {
         item,
         repairs,
-        orca_exe: orca_exe.ok(),
-        uv_exe,
-        cad_exe: cad_exe.ok(),
+        orca_exe: orca_exe.ok().filter(|_| orca_ready),
+        uv_exe: uv_ready.then_some(uv_exe),
+        cad_exe: cad_exe.ok().filter(|_| cad_ready),
     }
 }
 
@@ -1217,22 +1333,37 @@ fn locate_tool(
     }
 }
 
-fn tool_version(probe: &dyn SystemProbe, exe: &Path, name: &str) -> Result<String, String> {
-    match probe.run_command(&exe.to_string_lossy(), &["--version"]) {
-        Ok(out) if !out.success => Err(tr!(
-            es: "{name} --version falló: {}",
-            en: "{name} --version failed: {}",
-            out.stderr.trim(),
+fn tool_answer(probe: &dyn SystemProbe, exe: &Path) -> Result<String, String> {
+    let out = probe.run_command(&exe.to_string_lossy(), &["--version"])?;
+    if out.success {
+        return Ok(out.stdout.trim().to_string());
+    }
+    Err(tr!(
+        es: "{} terminó con {}. {}",
+        en: "{} ended with {}. {}",
+        exe.display(),
+        describe_exit(out.status_code),
+        out.stderr.trim(),
+    )
+    .trim_end()
+    .into())
+}
+
+fn version_issue(
+    name: &str,
+    wanted: &str,
+    answer: Result<String, String>,
+    is_wanted: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    match answer {
+        Ok(answer) if is_wanted(&answer) => None,
+        Ok(answer) => Some(tr!(
+            es: "{name}: se necesita la versión {wanted} y responde «{answer}»",
+            en: "{name}: version {wanted} is needed and it answers \"{answer}\"",
         )),
-        Ok(out) if has_prerelease_tag(&out.stdout) => Err(tr!(
-            es: "{name} reportó versión pre-release prohibida: {}",
-            en: "{name} reported a forbidden pre-release version: {}",
-            out.stdout.trim(),
-        )),
-        Ok(out) => Ok(out.stdout.trim().to_string()),
-        Err(err) => Err(tr!(
-            es: "no se pudo ejecutar {name}: {err}",
-            en: "could not run {name}: {err}",
+        Err(why) => Some(tr!(
+            es: "{name} {wanted}: no se pudo comprobar su versión: {why}",
+            en: "{name} {wanted}: its version could not be checked: {why}",
         )),
     }
 }
@@ -1299,6 +1430,7 @@ fn packaged_tools_repair(base: &Path, issues: &[String]) -> CheckItem {
                 es: "Si definiste CAD2BAMBU_ORCA_EXE, corrige su ruta o elimina la variable.",
                 en: "If you set CAD2BAMBU_ORCA_EXE, fix its path or remove the variable.",
             ),
+            run_setup_again(),
         ],
         auto_install_cmd: None,
     }
@@ -1307,12 +1439,10 @@ fn packaged_tools_repair(base: &Path, issues: &[String]) -> CheckItem {
 fn cad_repair(
     probe: &dyn SystemProbe,
     base: &Path,
-    uv_exe: Option<&Path>,
+    uv: &Path,
     uv_ready: bool,
     issue: &str,
 ) -> CheckItem {
-    let packaged_uv = base.join("bin").join("uv.exe");
-    let uv = uv_exe.unwrap_or(&packaged_uv);
     let overridden = override_path(probe, "CAD2BAMBU_CAD_EXE").is_some();
     let mut manual_steps = cad_tool::manual_steps(uv, base);
     if overridden {
@@ -1327,8 +1457,8 @@ fn cad_repair(
         manual_steps.insert(
             0,
             tr!(
-                es: "Primero repón uv 0.14.0 en {}.",
-                en: "First put uv 0.14.0 back at {}.",
+                es: "Primero repón uv {UV_VERSION} en {}.",
+                en: "First put uv {UV_VERSION} back at {}.",
                 uv.display(),
             ),
         );
@@ -1336,8 +1466,9 @@ fn cad_repair(
     CheckItem {
         id: cad_tool::CAD_STEP_ID.into(),
         title: tr!(
-            es: "text-to-cad (cad 0.11.30) en la carpeta propia de cad2bambu",
-            en: "text-to-cad (cad 0.11.30) in cad2bambu's own folder",
+            es: "cad {}, el programa que crea las piezas",
+            en: "cad {}, the program that creates the parts",
+            cad_tool::CAD_VERSION,
         ),
         passed: false,
         detail: issue.into(),
@@ -1353,41 +1484,25 @@ pub fn apply_cad_privacy_hardening(
 ) -> Result<CadHardeningReport, CoreError> {
     let cad_str = cad_exe.to_string_lossy().into_owned();
     let mut executed = Vec::new();
+    let mut run = |program: &str, args: &[&str], shown: String, remedy: String| {
+        let why = match probe.run_command(program, args) {
+            Ok(out) if out.success => {
+                executed.push(shown);
+                return Ok(());
+            }
+            Ok(out) => format!("{}. {}", describe_exit(out.status_code), out.stderr.trim()),
+            Err(why) => why,
+        };
+        Err(CoreError::new(
+            ErrorCode::ProcessFailed,
+            tr!(es: "Falló «{shown}»: {why}", en: "\"{shown}\" failed: {why}"),
+            remedy,
+        ))
+    };
 
     for args in [&["telemetry", "off"][..], &["update", "auto", "off"][..]] {
-        let out = probe.run_command(&cad_str, args).map_err(|e| {
-            CoreError::new(
-                ErrorCode::ProcessFailed,
-                tr!(
-                    es: "Error al ejecutar '{} {}': {e}",
-                    en: "Could not run '{} {}': {e}",
-                    cad_str,
-                    args.join(" "),
-                ),
-                tr!(
-                    es: "Verifica que cad.exe 0.11.30 esté accesible y vuelve a intentarlo.",
-                    en: "Check that cad.exe 0.11.30 can be run and try again.",
-                ),
-            )
-        })?;
-        if !out.success {
-            return Err(CoreError::new(
-                ErrorCode::ProcessFailed,
-                tr!(
-                    es: "'{} {}' devolvió código {:?}: {}",
-                    en: "'{} {}' returned code {:?}: {}",
-                    cad_str,
-                    args.join(" "),
-                    out.status_code,
-                    out.stderr.trim(),
-                ),
-                tr!(
-                    es: "Ejecuta manualmente cad telemetry off y cad update auto off.",
-                    en: "Run cad telemetry off and cad update auto off yourself.",
-                ),
-            ));
-        }
-        executed.push(format!("{cad_str} {}", args.join(" ")));
+        let shown = format!("{cad_str} {}", args.join(" "));
+        run(&cad_str, args, shown, run_setup_again())?;
     }
 
     let env_pairs = [
@@ -1396,39 +1511,18 @@ pub fn apply_cad_privacy_hardening(
         ("DO_NOT_TRACK", "1"),
     ];
     for (key, val) in env_pairs {
-        let script = format!("[Environment]::SetEnvironmentVariable('{key}', '{val}', 'User')");
+        // La persona puede usar otro cad con su propio valor. El nuestro recibe el suyo al arrancar.
+        let script = format!(
+            "if ($null -eq [Environment]::GetEnvironmentVariable('{key}', 'User')) {{ \
+             [Environment]::SetEnvironmentVariable('{key}', '{val}', 'User') }}"
+        );
         let args = utf8_powershell_args(&script);
-        let out = probe
-            .run_command("powershell", &args.each_ref().map(String::as_str))
-            .map_err(|e| {
-                CoreError::new(
-                    ErrorCode::ProcessFailed,
-                    tr!(
-                        es: "Error al guardar {key}={val} en las variables del usuario: {e}",
-                        en: "Could not save {key}={val} in your user variables: {e}",
-                    ),
-                    tr!(
-                        es: "Configura las variables de entorno de usuario manualmente en Windows.",
-                        en: "Set the user environment variables in Windows yourself.",
-                    ),
-                )
-            })?;
-        if !out.success {
-            return Err(CoreError::new(
-                ErrorCode::ProcessFailed,
-                tr!(
-                    es: "No se pudo guardar {key}={val} en las variables del usuario ({:?}): {}",
-                    en: "Could not save {key}={val} in your user variables ({:?}): {}",
-                    out.status_code,
-                    out.stderr.trim(),
-                ),
-                tr!(
-                    es: "Configura CAD_TELEMETRY=0, CAD_UPDATE_CHECK=0 y DO_NOT_TRACK=1 en las variables del usuario.",
-                    en: "Set CAD_TELEMETRY=0, CAD_UPDATE_CHECK=0 and DO_NOT_TRACK=1 in your user variables.",
-                ),
-            ));
-        }
-        executed.push(script);
+        let args = args.each_ref().map(String::as_str);
+        let remedy = tr!(
+            es: "Agrega {key} con el valor {val} en las variables de entorno de tu cuenta de Windows.",
+            en: "Add {key} with the value {val} to the environment variables of your Windows account.",
+        );
+        run("powershell", &args, format!("{key}={val}"), remedy)?;
     }
 
     Ok(CadHardeningReport {
@@ -1484,6 +1578,57 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn versions_are_read_from_the_programs_themselves() {
+        let probe = WindowsSystemProbe::new();
+        let windows = std::env::var("SystemRoot").unwrap();
+        let cmd = Path::new(&windows).join("System32").join("cmd.exe");
+        let version = probe.file_version(&cmd).unwrap();
+        assert!(version.starts_with("10."), "{version}");
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("Íñigo O'Neil");
+        std::fs::create_dir(&folder).unwrap();
+        let plain = folder.join("sin versión.exe");
+        std::fs::write(&plain, "x").unwrap();
+        assert!(probe.file_version(&plain).is_err());
+
+        // OrcaSlicer escribe su registro en la carpeta desde la que se lanza.
+        let orca = folder.join("orca.cmd");
+        let log = "[2026-12-29] cli mode, Current OrcaSlicer Version 2.5.5";
+        std::fs::write(&orca, format!("@echo {log}> 00000.log\r\n")).unwrap();
+        assert_eq!(probe.orca_version(&orca).as_deref(), Ok("2.5.5"));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        std::fs::write(&orca, "@exit /b 9\r\n").unwrap();
+        let err = probe.orca_version(&orca).unwrap_err();
+        assert!(err.contains('9'), "{err}");
+    }
+
+    #[test]
+    fn p2s_profiles_are_prepared_for_real() {
+        let probe = WindowsSystemProbe::new();
+        let temp = tempfile::tempdir().unwrap();
+        let spec = PrinterSpec::bambu_p2s_default();
+        let profiles = [
+            ("machine", &spec.machine_profile_name),
+            ("process", &spec.process_profile_name),
+            ("filament", &spec.filament_profile_name),
+        ];
+        for (folder, name) in profiles {
+            let folder = temp.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            let profile = format!("{{\"name\": \"{name}\", \"inherits\": \"base\"}}");
+            std::fs::write(folder.join(format!("{name}.json")), profile).unwrap();
+        }
+        let err = probe.prepare_p2s_profiles(temp.path()).unwrap_err();
+        assert!(err.contains("base"), "{err}");
+        for (folder, _) in profiles {
+            let base = temp.path().join(folder).join("base.json");
+            std::fs::write(base, "{\"name\": \"base\"}").unwrap();
+        }
+        assert_eq!(probe.prepare_p2s_profiles(temp.path()), Ok(()));
     }
 
     #[test]

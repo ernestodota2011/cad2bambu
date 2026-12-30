@@ -1,31 +1,41 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cad2bambu_core::{
     CAD_FIRST_USE_MB, CadServerStop, ConversionDeliverable, ConversionEngine, ConvertRequest,
-    CoreError, Language, LocalConversionEngine, ModelBuildRequest, ModelValidationReport, Notice,
-    Notifier, PrinterSpec, ToolchainPaths, config, deliver_notice, filaments, is_cad_prepared,
-    lang, prepare_cad, select_notifier, stop_owned_cad_server, tr, validate_filament_colors,
-    validate_layer_height,
+    CoreError, JobLease, Language, LocalConversionEngine, ModelBuildRequest, ModelValidationReport,
+    Notice, Notifier, PrinterSpec, ToolchainPaths, cad_guard, config, deliver_notice, filaments,
+    guard_cad_job, is_cad_prepared, lang, prepare_cad, select_notifier, slice_amount_text,
+    stop_owned_cad_server, tr, unless_cancelled, validate_filament_colors, validate_layer_height,
 };
 use cad2bambu_mcp::default_install_dir;
 use cad2bambu_setup::cad_tool::CAD_STEP_ID;
-use cad2bambu_setup::installer::{InstallPlan, run_auto_install};
+use cad2bambu_setup::installer::{
+    CommandRunner, InstallPlan, ManualGuideEntry, StepFailures, WindowsCommandRunner, client_step,
+    run_steps,
+};
 use cad2bambu_setup::mcp_config::{
-    McpRegistrationReport, McpTargetPaths, register_mcp_for_clients, unregister_mcp,
+    McpRegistrationReport, McpTargetPaths, check_registered_apps, register_mcp_for_clients,
+    unregister_mcp,
 };
 use cad2bambu_setup::preflight::{
-    PreflightConfig, PreflightReport, WindowsSystemProbe, apply_cad_privacy_hardening,
-    detect_agent_clients, run_preflight,
+    PreflightConfig, SystemProbe, WindowsSystemProbe, apply_cad_privacy_hardening,
+    check_agent_clients, detect_agent_clients, run_preflight,
 };
-use cad2bambu_setup::versions::{StableManifest, validate_stable_manifest};
+use cad2bambu_setup::{AgentClientKind, CheckItem};
 use serde_json::json;
 
 use crate::cli::{CliCommand, default_job_name, help_text, version_text};
+use crate::interrupt::interrupted;
 
 const CAD_SERVER_IN_USE: u8 = 3;
+/// `setup` no falló, pero queda algo por hacer antes de poder usar cad2bambu.
+const SETUP_PENDING: u8 = 2;
+/// `cad doctor` contesta en menos de un segundo; `doctor` no espera más a uno que no responde.
+const CAD_ANSWER_LIMIT: Duration = Duration::from_secs(20);
 
 pub async fn execute(cmd: CliCommand) -> ExitCode {
     match cmd {
@@ -37,10 +47,30 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
             println!("{}", version_text());
             ExitCode::SUCCESS
         }
-        CliCommand::Doctor { json } => run_doctor(json),
-        CliCommand::Install { yes, no_notify } => {
-            let outcome = install_steps(yes).await;
-            exit_code(finish_install(outcome, select_notifier(no_notify)).await)
+        CliCommand::Doctor { json } => run_doctor(json).await,
+        CliCommand::Install {
+            yes,
+            clients,
+            no_notify,
+        } => {
+            let probe = WindowsSystemProbe::new();
+            let Some(pc) = SetupPc::this_one(&probe) else {
+                return ExitCode::FAILURE;
+            };
+            let confirm = || {
+                yes || prompt_yes_no(&tr!(
+                    es: "¿Quieres instalar y descargar todo esto ahora? [s/N]: ",
+                    en: "Do you want to install and download all of this now? [y/N]: ",
+                ))
+            };
+            let missing = set_up(&pc, &clients, confirm, is_cad_prepared, prepare_cad).await;
+            finish_setup(&missing, select_notifier(no_notify))
+                .await
+                .into()
+        }
+        CliCommand::InstallClients { clients } => {
+            let probe = WindowsSystemProbe::new();
+            exit_code(install_clients(&probe, &WindowsCommandRunner, &clients))
         }
         CliCommand::RegisterMcp { exe } => run_register_mcp(exe),
         CliCommand::Build {
@@ -59,7 +89,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
                 expected_size_mm,
                 expected_bodies,
             };
-            run_build(LocalConversionEngine::discover, req, json).await
+            run_build(LocalConversionEngine::discover, req, json, interrupted()).await
         }
         CliCommand::Convert {
             input,
@@ -80,12 +110,23 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
                 printer: PrinterSpec::bambu_p2s_default(),
             };
             let notifier = select_notifier(no_notify);
-            exit_code(run_convert(LocalConversionEngine::discover, req, json, notifier).await)
+            let interrupted = interrupted();
+            exit_code(
+                run_convert(
+                    LocalConversionEngine::discover,
+                    req,
+                    json,
+                    notifier,
+                    interrupted,
+                )
+                .await,
+            )
         }
         CliCommand::Mcp { no_notify } => run_mcp(select_notifier(no_notify)).await,
         CliCommand::Language { change_to } => run_language(change_to),
         CliCommand::Filaments { change_to } => run_filaments(change_to),
         CliCommand::StopCadServer => run_stop_cad_server(),
+        CliCommand::GuardCadJob { record, wait } => run_guard(&record, wait),
         CliCommand::UnregisterMcp => run_unregister_mcp(),
     }
 }
@@ -98,7 +139,7 @@ fn exit_code(succeeded: bool) -> ExitCode {
     }
 }
 
-fn run_doctor(json: bool) -> ExitCode {
+async fn run_doctor(json: bool) -> ExitCode {
     let install_dir = default_install_dir();
     let probe = WindowsSystemProbe::new();
     let preflight = run_preflight(
@@ -108,396 +149,437 @@ fn run_doctor(json: bool) -> ExitCode {
             selected_clients: Vec::new(),
         },
     );
+    let cad_environment = check_cad_environment(preflight.cad_exe_path.is_some()).await;
+    let registered_apps = check_registered_apps(&probe, &preflight.detected_clients);
     let (toolchain, toolchain_error) = match ToolchainPaths::discover() {
         Ok(paths) => (Some(paths), None),
-        Err(err) => (None, Some(err.to_string())),
+        Err(err) => (None, Some(err)),
     };
-
-    let all_ready = preflight.all_passed && toolchain.is_some();
+    let all_ready = preflight.all_passed
+        && cad_environment.passed
+        && registered_apps.passed
+        && toolchain.is_some();
 
     if json {
         let payload = json!({
             "target_install_dir": install_dir,
             "preflight": preflight,
+            "cad_environment": cad_environment,
+            "registered_apps": registered_apps,
             "toolchain": toolchain,
-            "toolchain_error": toolchain_error,
+            "toolchain_error": toolchain_error.map(|err| err.to_string()),
         });
-        match serde_json::to_string_pretty(&payload) {
-            Ok(text) => println!("{text}"),
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    tr!(
-                        es: "Error serializando reporte JSON: {err}",
-                        en: "Could not serialize the JSON report: {err}",
-                    )
-                );
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        println!(
-            "{}",
-            tr!(
-                es: "Diagnóstico cad2bambu (carpeta base: {})",
-                en: "cad2bambu diagnostics (base folder: {})",
-                install_dir.display(),
-            )
-        );
-        print_preflight_checks(&preflight);
-        match (&toolchain, &toolchain_error) {
-            (Some(paths), _) => {
-                println!(
-                    "{}",
-                    tr!(
-                        es: "Toolchain P2S listo:\n  cad.exe: {}\n  bambu-studio.exe: {}\n  orca-slicer.exe: {}",
-                        en: "P2S toolchain ready:\n  cad.exe: {}\n  bambu-studio.exe: {}\n  orca-slicer.exe: {}",
-                        paths.cad_exe.display(),
-                        paths.bambu_studio_exe.display(),
-                        paths.orca_slicer_exe.display(),
-                    )
-                );
-            }
-            (None, Some(err)) => {
-                println!(
-                    "{}",
-                    tr!(es: "Toolchain incompleto: {err}", en: "Toolchain incomplete: {err}")
-                );
-            }
-            _ => {}
-        }
+        println!("{payload:#}");
+        return exit_code(all_ready);
     }
 
-    if all_ready {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
-async fn finish_install(
-    outcome: Result<Vec<String>, Option<String>>,
-    notifier: Arc<dyn Notifier>,
-) -> bool {
-    let notice = match &outcome {
-        Err(component) => Some(Notice::installer_failed(component.as_deref())),
-        Ok(pending) if !pending.is_empty() => Some(Notice::installer_pending(pending)),
-        Ok(_) => None,
-    };
-    if let Some(notice) = notice {
-        deliver_notice(notifier, notice).await;
-    }
-    outcome.is_ok()
-}
-
-/// `Ok` lleva los requisitos que siguen pendientes; `Err`, el componente que falló, si es uno.
-async fn install_steps(yes: bool) -> Result<Vec<String>, Option<String>> {
-    let manifest = StableManifest::verified_baseline();
-    if let Err(err) = validate_stable_manifest(&manifest) {
-        eprintln!(
-            "{}",
-            tr!(
-                es: "Error en catálogo de versiones estables: {err}",
-                en: "Error in the catalog of stable versions: {err}",
-            )
-        );
-        return Err(None);
-    }
     println!(
         "{}",
         tr!(
-            es: "Catálogo estable verificado ({}, {} componentes).",
-            en: "Stable catalog verified ({}, {} components).",
-            manifest.verified_at,
-            manifest.components.len(),
-        )
-    );
-
-    let install_dir = default_install_dir();
-    let probe = WindowsSystemProbe::new();
-    let config = PreflightConfig {
-        target_install_dir: install_dir.clone(),
-        selected_clients: Vec::new(),
-    };
-    let mut preflight = run_preflight(&probe, &config);
-    println!(
-        "{}",
-        tr!(
-            es: "Verificando requisitos en {}:",
-            en: "Checking requirements in {}:",
+            es: "Revisión de cad2bambu (carpeta: {})",
+            en: "cad2bambu check (folder: {})",
             install_dir.display(),
         )
     );
-    print_preflight_checks(&preflight);
-
-    let plan = InstallPlan::from_preflight(&preflight, &[]);
-    let offers_preparation = plan.steps.iter().any(|step| step.id == CAD_STEP_ID)
-        || (preflight.cad_exe_path.is_some() && !is_cad_prepared().await);
-    let mut confirmed = false;
-    if !plan.steps.is_empty() || offers_preparation {
+    print_checks(&preflight.checks);
+    print_checks(&[cad_environment, registered_apps]);
+    if let Some(err) = toolchain_error {
         println!(
             "{}",
             tr!(
-                es: "\nDependencias oficiales instalables automáticamente:",
-                en: "\nOfficial dependencies that can be installed automatically:",
+                es: "\nTodavía no se pueden crear piezas: {} {}",
+                en: "\nParts cannot be created yet: {} {}",
+                err.message,
+                err.remedy,
             )
         );
-        for step in &plan.steps {
-            println!("- {} -> {}", step.title, step.command);
-            println!(
-                "{}",
-                tr!(es: "  Enlace oficial: {}", en: "  Official link: {}", step.official_url)
-            );
-        }
-        if offers_preparation {
-            println!(
-                "{}",
-                tr!(
-                    es: "- {}: se descargan una sola vez, unos {CAD_FIRST_USE_MB} MB. Puede tardar varios minutos según tu conexión.",
-                    en: "- {}: downloaded only once, about {CAD_FIRST_USE_MB} MB. It can take several minutes depending on your connection.",
-                    cad_components(),
-                )
-            );
-        }
-
-        if !plan.steps.is_empty() {
-            println!(
-                "{}",
-                tr!(
-                    es: "Al confirmar, aceptas los acuerdos de licencia de esos programas y de winget.",
-                    en: "By confirming, you accept the license agreements of those programs and of winget.",
-                )
-            );
-        }
-
-        confirmed = if yes {
-            true
-        } else {
-            prompt_yes_no(&tr!(
-                es: "¿Deseas instalar y descargar todo esto ahora? [s/N]: ",
-                en: "Do you want to install and download all of this now? [y/N]: ",
-            ))
-        };
-
-        let install_report = run_auto_install(&plan, confirmed);
-        if install_report.executed {
-            if let Some(ref err) = install_report.error_message {
-                eprintln!(
-                    "{}",
-                    tr!(
-                        es: "\nLa autoinstalación se detuvo: {err}",
-                        en: "\nThe automatic installation stopped: {err}",
-                    )
-                );
-            } else if !install_report.executed_step_ids.is_empty() {
-                println!(
-                    "{}",
-                    tr!(
-                        es: "\nAutoinstalación completada ({} paso(s)).",
-                        en: "\nAutomatic installation finished ({} step(s)).",
-                        install_report.executed_step_ids.len(),
-                    )
-                );
-            }
-        }
-        if !install_report.guides.is_empty() {
-            println!(
-                "{}",
-                tr!(es: "\nPasos manuales pendientes:", en: "\nManual steps pending:")
-            );
-            for guide in &install_report.guides {
-                println!("- {} ({})", guide.title, guide.official_url);
-                if let Some(ref reason) = guide.failure_reason {
-                    println!(
-                        "{}",
-                        tr!(es: "  Motivo: {reason}", en: "  Reason: {reason}")
-                    );
-                }
-                for step in &guide.manual_steps {
-                    println!("  * {step}");
-                }
-            }
-        }
-        if let Some(ref failed) = install_report.failed_step_id {
-            let title = plan
-                .steps
-                .iter()
-                .find(|step| &step.id == failed)
-                .map_or(failed, |step| &step.title);
-            return Err(Some(title.clone()));
-        }
-        preflight = run_preflight(&probe, &config);
-    } else if !plan.manual_only_guides.is_empty() {
+    } else if all_ready {
         println!(
             "{}",
-            tr!(es: "\nPasos manuales pendientes:", en: "\nManual steps pending:")
+            tr!(es: "\nTodo listo para crear piezas.", en: "\nEverything is ready to create parts.")
         );
-        for guide in &plan.manual_only_guides {
-            println!("- {} ({})", guide.title, guide.official_url);
-            for step in &guide.manual_steps {
-                println!("  * {step}");
-            }
-        }
     }
+    exit_code(all_ready)
+}
 
-    let cad_exe = preflight
-        .cad_exe_path
-        .clone()
-        .or_else(|| ToolchainPaths::discover().ok().map(|t| t.cad_exe));
-    if let Some(cad_path) = cad_exe {
-        match apply_cad_privacy_hardening(&probe, &cad_path) {
-            Ok(hardening) => {
-                println!(
-                    "{}",
-                    tr!(
-                        es: "\nPrivacidad de cad aplicada ({} variables persistidas).",
-                        en: "\ncad privacy settings applied ({} variables saved).",
-                        hardening.persistent_env_vars.len(),
-                    )
-                );
-            }
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    tr!(
-                        es: "No se pudo aplicar el endurecimiento anti-telemetría de cad: {err}",
-                        en: "Could not turn off cad telemetry: {err}",
-                    )
-                );
-                return Err(None);
-            }
-        }
+async fn check_cad_environment(cad_is_installed: bool) -> CheckItem {
+    let answer = if cad_is_installed {
+        tokio::time::timeout(CAD_ANSWER_LIMIT, is_cad_prepared()).await
     } else {
-        println!(
-            "{}",
-            tr!(
-                es: "\ncad.exe aún no está disponible; omitiendo endurecimiento anti-telemetría.",
-                en: "\ncad.exe is not available yet; its telemetry was not changed.",
-            )
-        );
-    }
-
-    // Antes de registrar el MCP: así el primer pedido desde la app de IA ya encuentra todo descargado.
-    let mut pending = Vec::new();
-    if offers_preparation && !is_cad_prepared().await {
-        let reason = if confirmed {
-            println!(
-                "{}",
-                tr!(
-                    es: "\nDescargando los componentes de cad para el primer uso (unos {CAD_FIRST_USE_MB} MB). No cierres esta ventana...",
-                    en: "\nDownloading the cad components for the first use (about {CAD_FIRST_USE_MB} MB). Do not close this window...",
-                )
-            );
-            prepare_cad().await.err().map(|err| err.to_string())
-        } else {
-            Some(tr!(es: "no confirmaste la descarga.", en: "you did not confirm the download."))
-        };
-        match reason {
-            None => println!(
-                "{}",
-                tr!(es: "cad está listo para usarse.", en: "cad is ready to use.")
-            ),
-            Some(reason) => {
-                eprintln!(
-                    "{}",
-                    tr!(
-                        es: "\nPaso pendiente: {}.\n  Motivo: {reason}\n  Se descargarán solos la primera vez que pidas un modelo, y ese pedido tardará más. Para hacerlo antes, ejecuta 'cad2bambu setup' con conexión a internet.",
-                        en: "\nPending step: {}.\n  Reason: {reason}\n  They will download on their own the first time you ask for a model, and that request will take longer. To do it earlier, run 'cad2bambu setup' with an internet connection.",
-                        cad_components(),
-                    )
-                );
-                pending.push(cad_components());
+        Ok(false)
+    };
+    CheckItem {
+        id: "cad_environment".into(),
+        title: cad_components(),
+        passed: answer == Ok(true),
+        detail: match answer {
+            _ if !cad_is_installed => {
+                tr!(es: "Primero hay que instalar cad.", en: "cad has to be installed first.")
             }
-        }
+            Ok(true) => tr!(
+                es: "cad responde que ya los tiene.",
+                en: "cad answers that it already has them.",
+            ),
+            Ok(false) => tr!(
+                es: "cad responde que faltan. Son unos {CAD_FIRST_USE_MB} MB.",
+                en: "cad answers that they are missing. They are about {CAD_FIRST_USE_MB} MB.",
+            ),
+            Err(_) => tr!(
+                es: "cad no respondió en {} segundos.",
+                en: "cad did not answer within {} seconds.",
+                CAD_ANSWER_LIMIT.as_secs(),
+            ),
+        },
+        official_url: None,
+        manual_steps: cad_components_steps(),
+        auto_install_cmd: None,
+    }
+}
+
+/// Lo que `setup` consulta y cambia fuera de este proceso.
+struct SetupPc<'a> {
+    probe: &'a dyn SystemProbe,
+    runner: &'a dyn CommandRunner,
+    install_dir: PathBuf,
+    cad2bambu_exe: PathBuf,
+}
+
+impl<'a> SetupPc<'a> {
+    fn this_one(probe: &'a WindowsSystemProbe) -> Option<Self> {
+        Some(Self {
+            probe,
+            runner: &WindowsCommandRunner,
+            install_dir: default_install_dir(),
+            cad2bambu_exe: current_exe()?,
+        })
     }
 
-    let exe_path = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(err) => {
+    /// La línea que repite `setup`, con las apps que aún faltan de las que eligió la persona.
+    fn retry_command(&self, missing_clients: &[AgentClientKind]) -> String {
+        let exe = &self.cad2bambu_exe;
+        let on_path = self.probe.find_in_path("cad2bambu").is_some_and(|found| {
+            std::fs::canonicalize(found).ok() == std::fs::canonicalize(exe).ok()
+        });
+        let program = if on_path {
+            "cad2bambu".into()
+        } else {
+            format!("& '{}'", exe.display().to_string().replace('\'', "''"))
+        };
+        if missing_clients.is_empty() {
+            return format!("{program} setup");
+        }
+        let names: Vec<_> = missing_clients.iter().map(|c| c.option_name()).collect();
+        format!("{program} setup --clients {}", names.join(","))
+    }
+}
+
+fn current_exe() -> Option<PathBuf> {
+    std::env::current_exe()
+        .inspect_err(|err| {
             eprintln!(
                 "{}",
                 tr!(
-                    es: "No se pudo determinar la ruta de cad2bambu.exe: {err}",
-                    en: "Could not find the path of cad2bambu.exe: {err}",
+                    es: "Windows no dice en qué carpeta está cad2bambu.exe: {err}",
+                    en: "Windows does not say which folder cad2bambu.exe is in: {err}",
                 )
             );
-            return Err(None);
+        })
+        .ok()
+}
+
+/// Instala lo que la persona acepte y conecta cad2bambu a sus apps de IA pase lo que pase con lo
+/// demás: así la IA puede decirle qué falta. Devuelve lo que falta para poder usarlo.
+async fn set_up(
+    pc: &SetupPc<'_>,
+    clients: &[AgentClientKind],
+    confirm: impl FnOnce() -> bool,
+    cad_is_prepared: impl AsyncFn() -> bool,
+    prepare_cad: impl AsyncFnOnce() -> Result<(), CoreError>,
+) -> Vec<ManualGuideEntry> {
+    let config = PreflightConfig {
+        target_install_dir: pc.install_dir.clone(),
+        selected_clients: clients.to_vec(),
+    };
+    println!(
+        "{}",
+        tr!(
+            es: "Revisando tu PC (carpeta de cad2bambu: {})",
+            en: "Checking your PC (cad2bambu folder: {})",
+            pc.install_dir.display(),
+        )
+    );
+    let mut report = run_preflight(pc.probe, &config);
+    print_checks(&report.checks);
+
+    let plan = InstallPlan::from_preflight(&report, clients);
+    let downloads_components = plan.steps.iter().any(|step| step.id == CAD_STEP_ID)
+        || (report.cad_exe_path.is_some() && !cad_is_prepared().await);
+    let mut confirmed = false;
+    let mut attempted: &[_] = &[];
+    let mut failures = StepFailures::new();
+    if !plan.steps.is_empty() || downloads_components {
+        print_offer(&plan, downloads_components);
+        confirmed = confirm();
+        if confirmed {
+            attempted = &plan.steps;
+            failures = run_steps(attempted, pc.runner);
+            report = run_preflight(pc.probe, &config);
         }
-    };
-    let clients = if preflight.detected_clients.is_empty() {
-        detect_agent_clients(&probe)
-    } else {
-        preflight.detected_clients.clone()
-    };
-    if clients.is_empty() {
-        println!(
-            "{}",
-            tr!(
-                es: "\nNo se detectó ningún cliente IA para registrar el MCP todavía. Cuando instales uno, ejecuta 'cad2bambu register-mcp'.",
-                en: "\nNo AI client was detected yet to register the MCP server. When you install one, run 'cad2bambu register-mcp'.",
-            )
-        );
-    } else {
-        let targets = McpTargetPaths::from_probe(&probe);
-        match register_mcp_for_clients(&targets, &clients, &exe_path) {
-            Ok(reg) => {
-                println!(
-                    "{}",
-                    tr!(
-                        es: "\nServidor MCP registrado en {} archivo(s):",
-                        en: "\nMCP server registered in {} file(s):",
-                        reg.updated_files.len(),
-                    )
-                );
-                for path in &reg.updated_files {
-                    println!("  - {}", path.display());
-                }
-                print_skill_changes(&reg);
-            }
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    tr!(
-                        es: "Error al registrar el servidor MCP: {err}",
-                        en: "Could not register the MCP server: {err}",
-                    )
-                );
-                return Err(None);
-            }
+    }
+    let mut missing =
+        InstallPlan::from_preflight(&report, clients).into_missing(attempted, &failures);
+
+    if let Some(cad) = &report.cad_exe_path {
+        if let Err(err) = apply_cad_privacy_hardening(pc.probe, cad) {
+            missing.push(ManualGuideEntry {
+                id: "cad_privacy".into(),
+                title: tr!(
+                    es: "Apagar la telemetría y las actualizaciones automáticas de cad",
+                    en: "Turn off cad telemetry and automatic updates",
+                ),
+                official_url: String::new(),
+                manual_steps: vec![err.remedy],
+                failure_reason: Some(err.message),
+            });
+        }
+        if downloads_components {
+            missing.extend(download_cad_components(confirmed, cad_is_prepared, prepare_cad).await);
         }
     }
 
-    pending.extend(
-        preflight
-            .checks
-            .iter()
-            .filter(|check| !check.passed)
-            .map(|check| check.title.clone()),
+    let problems = register_in_apps(pc.probe, &report.detected_clients, &pc.cad2bambu_exe);
+    let connection = check_registered_apps(pc.probe, &report.detected_clients);
+    let is_connected = connection.passed;
+    let has_apps = !report.detected_clients.is_empty();
+    if has_apps && !(is_connected && problems.is_empty()) {
+        let reasons: Vec<_> = problems.iter().map(|err| err.message.as_str()).collect();
+        missing.push(ManualGuideEntry {
+            id: connection.id,
+            title: connection.title,
+            official_url: String::new(),
+            manual_steps: problems
+                .first()
+                .map_or(connection.manual_steps, |err| vec![err.remedy.clone()]),
+            failure_reason: Some(if reasons.is_empty() {
+                connection.detail
+            } else {
+                reasons.join("; ")
+            }),
+        });
+    }
+    let retry = pc.retry_command(&report.missing_selected_clients);
+    print_what_is_next(&missing, &retry, is_connected);
+    missing
+}
+
+fn print_offer(plan: &InstallPlan, downloads_components: bool) {
+    println!(
+        "{}",
+        tr!(es: "\nEsto se puede instalar ahora:", en: "\nThis can be installed now:")
     );
-    Ok(pending)
+    for step in &plan.steps {
+        println!(
+            "- {}\n  {}\n  {}",
+            step.title, step.official_url, step.command
+        );
+    }
+    if downloads_components {
+        println!(
+            "{}",
+            tr!(
+                es: "- {}: unos {CAD_FIRST_USE_MB} MB, una sola vez. Puede tardar varios minutos según tu conexión.",
+                en: "- {}: about {CAD_FIRST_USE_MB} MB, only once. It can take several minutes depending on your connection.",
+                cad_components(),
+            )
+        );
+    }
+    if !plan.steps.is_empty() {
+        println!(
+            "{}",
+            tr!(
+                es: "Al confirmar, aceptas los acuerdos de licencia de esos programas y de winget.",
+                en: "By confirming, you accept the license agreements of those programs and of winget.",
+            )
+        );
+    }
+}
+
+/// Devuelve lo que queda por hacer, si cad sigue sin sus componentes.
+async fn download_cad_components(
+    confirmed: bool,
+    cad_is_prepared: impl AsyncFn() -> bool,
+    prepare_cad: impl AsyncFnOnce() -> Result<(), CoreError>,
+) -> Option<ManualGuideEntry> {
+    let mut failure_reason = None;
+    if confirmed {
+        println!(
+            "{}",
+            tr!(
+                es: "\nDescargando los componentes de cad (unos {CAD_FIRST_USE_MB} MB). No cierres esta ventana...",
+                en: "\nDownloading the cad components (about {CAD_FIRST_USE_MB} MB). Do not close this window...",
+            )
+        );
+        let result = prepare_cad().await;
+        if cad_is_prepared().await {
+            println!(
+                "{}",
+                tr!(es: "cad ya tiene sus componentes.", en: "cad has its components.")
+            );
+            return None;
+        }
+        failure_reason = Some(match result {
+            Err(err) => err.message,
+            Ok(()) => tr!(
+                es: "la descarga terminó, pero cad responde que aún faltan",
+                en: "the download finished, but cad answers that they are still missing",
+            ),
+        });
+    }
+    Some(ManualGuideEntry {
+        id: "cad_environment".into(),
+        title: cad_components(),
+        official_url: String::new(),
+        manual_steps: cad_components_steps(),
+        failure_reason,
+    })
+}
+
+fn print_what_is_next(missing: &[ManualGuideEntry], retry: &str, is_connected: bool) {
+    if missing.is_empty() {
+        println!("\n{}", first_steps());
+        return;
+    }
+    println!(
+        "{}",
+        tr!(
+            es: "\nTodavía falta esto para poder usar cad2bambu:",
+            en: "\nThis is still missing before you can use cad2bambu:",
+        )
+    );
+    print_missing(missing);
+    println!(
+        "{}",
+        tr!(
+            es: "\nDespués, repite la configuración: abre PowerShell desde el menú Inicio, pega esta línea y presiona Enter:\n  {retry}",
+            en: "\nThen, repeat the setup: open PowerShell from the Start menu, paste this line and press Enter:\n  {retry}",
+        )
+    );
+    if is_connected {
+        println!(
+            "{}",
+            tr!(
+                es: "\ncad2bambu ya está conectado a tu app de IA: ciérrala por completo, ábrela y pídele que revise qué le falta a cad2bambu.",
+                en: "\ncad2bambu is already connected to your AI app: close it completely, open it and ask it to check what cad2bambu is missing.",
+            )
+        );
+    }
+}
+
+fn first_steps() -> String {
+    tr!(
+        es: "Todo listo. Para empezar:\n\
+             1. Cierra por completo tu app de IA, también junto al reloj de Windows, y vuelve a abrirla.\n\
+             2. Inicia sesión en ella con tu cuenta.\n\
+             3. Pídele una pieza, por ejemplo: Diseña una caja de 60 x 40 x 30 mm con cad2bambu y prepárala para mi Bambu Lab P2S.",
+        en: "All set. To get started:\n\
+             1. Close your AI app completely, also next to the Windows clock, and open it again.\n\
+             2. Sign in to it with your account.\n\
+             3. Ask it for a part, for example: Design a 60 x 40 x 30 mm box with cad2bambu and prepare it for my Bambu Lab P2S.",
+    )
+}
+
+fn print_missing(missing: &[ManualGuideEntry]) {
+    for guide in missing {
+        println!("- {}", guide.title);
+        if let Some(reason) = &guide.failure_reason {
+            println!(
+                "{}",
+                tr!(es: "  Motivo: {reason}", en: "  Reason: {reason}")
+            );
+        }
+        for step in &guide.manual_steps {
+            println!("  * {step}");
+        }
+    }
+}
+
+/// Avisa si falta algo y devuelve el código de salida: 1 si algo falló y 2 si solo está pendiente.
+async fn finish_setup(missing: &[ManualGuideEntry], notifier: Arc<dyn Notifier>) -> u8 {
+    let failed: Vec<&str> = missing
+        .iter()
+        .filter(|guide| guide.failure_reason.is_some())
+        .map(|guide| guide.title.as_str())
+        .collect();
+    let (notice, code) = match failed[..] {
+        _ if missing.is_empty() => return 0,
+        [] => {
+            let pending: Vec<_> = missing.iter().map(|guide| guide.title.clone()).collect();
+            (Notice::installer_pending(&pending), SETUP_PENDING)
+        }
+        [only] => (Notice::installer_failed(Some(only)), 1),
+        _ => (Notice::installer_failed(None), 1),
+    };
+    deliver_notice(notifier, notice).await;
+    code
+}
+
+/// Instala las apps marcadas en una instalación silenciosa: no pregunta nada ni toca nada más.
+fn install_clients(
+    probe: &dyn SystemProbe,
+    runner: &dyn CommandRunner,
+    clients: &[AgentClientKind],
+) -> bool {
+    let steps_for_missing = || {
+        let (_, _, missing) = check_agent_clients(probe, clients);
+        missing.iter().map(client_step).collect::<Vec<_>>()
+    };
+    let steps = steps_for_missing();
+    let failures = run_steps(&steps, runner);
+    let after = InstallPlan {
+        steps: steps_for_missing(),
+        manual_only_guides: Vec::new(),
+    };
+    let missing = after.into_missing(&steps, &failures);
+    if missing.is_empty() {
+        println!(
+            "{}",
+            tr!(
+                es: "Las apps de IA marcadas están instaladas.",
+                en: "The selected AI apps are installed.",
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            tr!(es: "No se pudo instalar:", en: "These could not be installed:")
+        );
+        print_missing(&missing);
+    }
+    println!(
+        "{}",
+        tr!(
+            es: "Para conectar cad2bambu a tus apps de IA, ejecuta cad2bambu setup.",
+            en: "To connect cad2bambu to your AI apps, run cad2bambu setup.",
+        )
+    );
+    missing.is_empty()
 }
 
 fn cad_components() -> String {
-    tr!(es: "Componentes de cad para el primer uso", en: "cad components for the first use")
+    tr!(es: "Componentes que cad descarga en su primer uso", en: "Components that cad downloads on its first use")
+}
+
+fn cad_components_steps() -> Vec<String> {
+    vec![tr!(
+        es: "Vuelve a ejecutar cad2bambu setup con conexión a internet. Si no, se descargarán con la primera pieza que pidas, que tardará más.",
+        en: "Run cad2bambu setup again with an internet connection. Otherwise, they will be downloaded with the first part you ask for, which will take longer.",
+    )]
 }
 
 fn run_register_mcp(exe: Option<PathBuf>) -> ExitCode {
     let probe = WindowsSystemProbe::new();
-    let exe_path = match exe {
-        Some(path) => path,
-        None => match std::env::current_exe() {
-            Ok(path) => path,
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    tr!(
-                        es: "No se pudo resolver la ruta del ejecutable actual: {err}",
-                        en: "Could not find the path of the current executable: {err}",
-                    )
-                );
-                return ExitCode::FAILURE;
-            }
-        },
+    let Some(exe_path) = exe.or_else(current_exe) else {
+        return ExitCode::FAILURE;
     };
     if !exe_path.is_file() {
         eprintln!(
@@ -515,42 +597,45 @@ fn run_register_mcp(exe: Option<PathBuf>) -> ExitCode {
         eprintln!(
             "{}",
             tr!(
-                es: "No se detectó ningún cliente de IA compatible (Claude Desktop/CLI, ChatGPT/Codex CLI o Antigravity/AGY CLI).",
-                en: "No compatible AI client was detected (Claude Desktop/CLI, ChatGPT/Codex CLI or Antigravity/AGY CLI).",
+                es: "No se encontró ninguna app de IA compatible (Claude, ChatGPT, Codex o Antigravity). Instala una y repítelo.",
+                en: "No compatible AI app was found (Claude, ChatGPT, Codex or Antigravity). Install one and try again.",
             )
         );
         return ExitCode::FAILURE;
     }
 
-    let targets = McpTargetPaths::from_probe(&probe);
-    match register_mcp_for_clients(&targets, &clients, &exe_path) {
-        Ok(report) => {
-            println!(
-                "{}",
-                tr!(
-                    es: "MCP 'cad2bambu' registrado para {} cliente(s) en {} archivo(s):",
-                    en: "MCP server 'cad2bambu' registered for {} client(s) in {} file(s):",
-                    clients.len(),
-                    report.updated_files.len(),
-                )
-            );
-            for path in &report.updated_files {
-                println!("  - {}", path.display());
-            }
-            print_skill_changes(&report);
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!(
-                "{}",
-                tr!(
-                    es: "Error al registrar MCP: {err}",
-                    en: "Could not register the MCP server: {err}",
-                )
-            );
-            ExitCode::FAILURE
+    let problems = register_in_apps(&probe, &clients, &exe_path);
+    for problem in &problems {
+        eprintln!("\n{}\n{}", problem.message, problem.remedy);
+    }
+    exit_code(problems.is_empty())
+}
+
+/// Devuelve los problemas de las configuraciones que no se pudieron cambiar.
+fn register_in_apps(
+    probe: &dyn SystemProbe,
+    clients: &[AgentClientKind],
+    cad2bambu_exe: &Path,
+) -> Vec<CoreError> {
+    let report = match McpTargetPaths::from_probe(probe) {
+        Ok(targets) => register_mcp_for_clients(&targets, clients, cad2bambu_exe),
+        Err(err) => return vec![err],
+    };
+    if !report.updated_files.is_empty() {
+        println!(
+            "{}",
+            tr!(
+                es: "\ncad2bambu quedó registrado en {} archivo(s) de tus apps de IA:",
+                en: "\ncad2bambu is registered in {} file(s) of your AI apps:",
+                report.updated_files.len(),
+            )
+        );
+        for path in &report.updated_files {
+            println!("  - {}", path.display());
         }
     }
+    print_skill_changes(&report);
+    report.problems
 }
 
 fn print_skill_changes(report: &McpRegistrationReport) {
@@ -573,6 +658,7 @@ async fn run_build<E: ConversionEngine>(
     discover: impl FnOnce() -> Result<E, CoreError>,
     req: ModelBuildRequest,
     json: bool,
+    interrupted: impl Future<Output = ()>,
 ) -> ExitCode {
     let engine = match discover() {
         Ok(engine) => engine,
@@ -588,7 +674,17 @@ async fn run_build<E: ConversionEngine>(
         }
     };
 
-    match engine.build_model(&req).await {
+    let built = async {
+        let mut job = JobLease::open(&req.output_dir, &req.job_name)?;
+        let report = engine.build_model(&mut job, &req).await?;
+        job.publish().await?;
+        Ok::<_, CoreError>(report)
+    };
+    let Some(built) = unless_cancelled(interrupted, built).await else {
+        print_interrupted();
+        return ExitCode::FAILURE;
+    };
+    match built {
         Ok(report) => {
             if json {
                 match serde_json::to_string_pretty(&report) {
@@ -628,6 +724,7 @@ async fn run_convert<E: ConversionEngine>(
     req: ConvertRequest,
     json: bool,
     notifier: Arc<dyn Notifier>,
+    interrupted: impl Future<Output = ()>,
 ) -> bool {
     if let Err(err) = validate_filament_colors(&req.filament_colors) {
         eprintln!(
@@ -658,7 +755,17 @@ async fn run_convert<E: ConversionEngine>(
         }
     };
 
-    match engine.convert(&req).await {
+    let converted = async {
+        let mut job = JobLease::open(&req.output_dir, &req.job_name)?;
+        let deliverable = engine.convert(&mut job, &req).await?;
+        job.publish().await?;
+        Ok::<_, CoreError>(deliverable)
+    };
+    let Some(converted) = unless_cancelled(interrupted, converted).await else {
+        print_interrupted();
+        return false;
+    };
+    match converted {
         Ok(deliverable) => {
             if json {
                 match serde_json::to_string_pretty(&deliverable) {
@@ -688,6 +795,18 @@ async fn run_convert<E: ConversionEngine>(
             false
         }
     }
+}
+
+fn print_interrupted() {
+    // Si se cerró la ventana puede no haber dónde escribir, y `eprintln!` entraría en pánico.
+    let _ = writeln!(
+        io::stderr(),
+        "{}",
+        tr!(
+            es: "Trabajo detenido. No se guardó nada.",
+            en: "Job stopped. Nothing was saved.",
+        )
+    );
 }
 
 async fn run_mcp(notifier: Arc<dyn Notifier>) -> ExitCode {
@@ -786,6 +905,19 @@ fn run_filaments(change_to: Option<usize>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_guard(record: &Path, wait: bool) -> ExitCode {
+    let done = if wait {
+        guard_cad_job(record).map_err(|e| e.to_string())
+    } else {
+        cad_guard::detach(record).map_err(|e| e.to_string())
+    };
+    if let Err(e) = done {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
 /// Códigos que lee el instalador: 0, se puede seguir; [`CAD_SERVER_IN_USE`], hay un trabajo en
 /// curso; 1, no se pudo comprobar.
 fn run_stop_cad_server() -> ExitCode {
@@ -826,20 +958,16 @@ fn run_stop_cad_server() -> ExitCode {
 
 /// Lo llama el desinstalador, que muestra al usuario lo que salga por stderr.
 fn run_unregister_mcp() -> ExitCode {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
+    let Some(exe) = current_exe() else {
+        return ExitCode::FAILURE;
+    };
+    let targets = match McpTargetPaths::from_probe(&WindowsSystemProbe::new()) {
+        Ok(targets) => targets,
         Err(err) => {
-            eprintln!(
-                "{}",
-                tr!(
-                    es: "No se pudo determinar la ruta de cad2bambu.exe: {err}",
-                    en: "Could not find the path of cad2bambu.exe: {err}",
-                )
-            );
+            eprintln!("{}\n{}", err.message, err.remedy);
             return ExitCode::FAILURE;
         }
     };
-    let targets = McpTargetPaths::from_probe(&WindowsSystemProbe::new());
     let report = unregister_mcp(&targets, &exe);
     println!(
         "{}",
@@ -868,8 +996,8 @@ fn run_unregister_mcp() -> ExitCode {
     exit_code(report.problems.is_empty())
 }
 
-fn print_preflight_checks(report: &PreflightReport) {
-    for item in &report.checks {
+fn print_checks(checks: &[CheckItem]) {
+    for item in checks {
         let state = if item.passed {
             "OK".into()
         } else {
@@ -949,21 +1077,24 @@ fn format_convert_deliverable(deliverable: &ConversionDeliverable) -> String {
         lines.push(tr!(es: "  Vista previa PNG: {}", en: "  PNG preview: {}", preview.display()));
     }
     lines.push(tr!(
-        es: "  Tiempo estimado: {} s | Peso total: {:.2} g | Cambios de filamento: {}",
-        en: "  Estimated time: {} s | Total weight: {:.2} g | Filament changes: {}",
-        s.estimated_seconds,
-        s.total_weight_grams,
+        es: "  Tiempo estimado: {} | Peso total: {} | Cambios de filamento: {}",
+        en: "  Estimated time: {} | Total weight: {} | Filament changes: {}",
+        match s.estimated_seconds {
+            0 => slice_amount_text(0.0, "s"),
+            seconds => format!("{seconds} s"),
+        },
+        slice_amount_text(s.total_weight_grams, "g"),
         s.filament_changes,
     ));
     for fil in &s.filaments {
         lines.push(tr!(
-            es: "  Filamento #{} ({}, {}): {:.2} g ({:.2} m)",
-            en: "  Filament #{} ({}, {}): {:.2} g ({:.2} m)",
+            es: "  Filamento #{} ({}, {}): {} ({})",
+            en: "  Filament #{} ({}, {}): {} ({})",
             fil.filament_id,
             fil.filament_type,
             fil.hex_color,
-            fil.used_grams,
-            fil.used_meters,
+            slice_amount_text(fil.used_grams, "g"),
+            slice_amount_text(fil.used_meters, "m"),
         ));
     }
     for warning in &s.warnings {
@@ -996,12 +1127,17 @@ mod tests {
     use crate::cli::parse_args;
     use cad2bambu_core::lang::use_in_this_thread;
     use cad2bambu_core::{ErrorCode, NoticeKind, SliceSummary};
+    use cad2bambu_setup::preflight::{CommandOutput, MockSystemProbe};
+    use std::future::pending;
     use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeEngine {
         fails: bool,
+        /// No termina nunca.
+        hangs: bool,
+        approves: bool,
         conversions: Arc<AtomicUsize>,
     }
 
@@ -1032,13 +1168,37 @@ mod tests {
     impl ConversionEngine for FakeEngine {
         async fn build_model(
             &self,
+            _job: &mut JobLease,
             _req: &ModelBuildRequest,
         ) -> Result<ModelValidationReport, CoreError> {
-            Err(fake_failure())
+            if self.hangs {
+                return pending().await;
+            }
+            if self.fails {
+                return Err(fake_failure());
+            }
+            Ok(ModelValidationReport {
+                passed: self.approves,
+                object_count: 1,
+                body_count: 1,
+                object_names: Vec::new(),
+                bounds_mm: None,
+                fits_bed: true,
+                snapshot_paths: Vec::new(),
+                findings: Vec::new(),
+                source_3mf: "m.3mf".into(),
+            })
         }
 
-        async fn convert(&self, req: &ConvertRequest) -> Result<ConversionDeliverable, CoreError> {
+        async fn convert(
+            &self,
+            _job: &mut JobLease,
+            req: &ConvertRequest,
+        ) -> Result<ConversionDeliverable, CoreError> {
             self.conversions.fetch_add(1, Ordering::SeqCst);
+            if self.hangs {
+                return pending().await;
+            }
             if self.fails {
                 return Err(fake_failure());
             }
@@ -1078,18 +1238,21 @@ mod tests {
         let conversions = Arc::new(AtomicUsize::new(0));
         let engine = FakeEngine {
             fails: engine_fails,
+            hangs: false,
+            approves: true,
             conversions: conversions.clone(),
         };
+        let out = tempfile::tempdir().unwrap();
         let req = ConvertRequest {
             job_id: None,
             source_3mf: "pieza.cad.3mf".into(),
-            output_dir: "salida".into(),
+            output_dir: out.path().to_path_buf(),
             job_name: "pieza".into(),
             filament_colors: vec![color.into()],
             layer_height_mm: None,
             printer: PrinterSpec::bambu_p2s_default(),
         };
-        let succeeded = run_convert(move || Ok(engine), req, false, notifier).await;
+        let succeeded = run_convert(move || Ok(engine), req, false, notifier, pending()).await;
         (succeeded, conversions.load(Ordering::SeqCst))
     }
 
@@ -1113,20 +1276,307 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_notifies_when_it_fails_or_leaves_manual_steps() {
-        for (outcome, succeeds, expected_notices) in [
-            (Err(Some("uv".to_string())), false, 1),
-            (Err(None), false, 1),
-            (Ok(vec!["Bambu Studio".to_string()]), true, 1),
-            (Ok(Vec::new()), true, 0),
+    async fn build_succeeds_only_with_an_approved_model() {
+        for (fails, approves, expected) in [
+            (false, true, ExitCode::SUCCESS),
+            (false, false, ExitCode::FAILURE),
+            (true, true, ExitCode::FAILURE),
         ] {
+            for json in [false, true] {
+                let out = tempfile::tempdir().unwrap();
+                let engine = FakeEngine {
+                    fails,
+                    hangs: false,
+                    approves,
+                    conversions: Arc::default(),
+                };
+                let req = ModelBuildRequest {
+                    script_path: "pieza.py".into(),
+                    output_dir: out.path().to_path_buf(),
+                    job_name: "pieza".into(),
+                    printer: PrinterSpec::bambu_p2s_default(),
+                    expected_size_mm: None,
+                    expected_bodies: None,
+                };
+                let code = run_build(move || Ok(engine), req, json, pending()).await;
+                assert_eq!(code, expected, "{fails} {approves} {json}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_job_fails_without_a_notice_and_frees_its_folder() {
+        let out = tempfile::tempdir().unwrap();
+        let hangs = || FakeEngine {
+            fails: false,
+            hangs: true,
+            approves: true,
+            conversions: Arc::default(),
+        };
+        let stop = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        let build = ModelBuildRequest {
+            script_path: "pieza.py".into(),
+            output_dir: out.path().to_path_buf(),
+            job_name: "pieza".into(),
+            printer: PrinterSpec::bambu_p2s_default(),
+            expected_size_mm: None,
+            expected_bodies: None,
+        };
+        let code = run_build(|| Ok(hangs()), build, false, stop()).await;
+        assert_eq!(code, ExitCode::FAILURE);
+        JobLease::open(out.path(), "pieza").unwrap();
+
+        let convert = ConvertRequest {
+            job_id: None,
+            source_3mf: "pieza.cad.3mf".into(),
+            output_dir: out.path().to_path_buf(),
+            job_name: "pieza".into(),
+            filament_colors: vec!["#4A6FA5".into()],
+            layer_height_mm: None,
+            printer: PrinterSpec::bambu_p2s_default(),
+        };
+        let notifier = Arc::new(RecordingNotifier::default());
+        assert!(!run_convert(|| Ok(hangs()), convert, false, notifier.clone(), stop()).await);
+        assert!(notifier.kinds().is_empty());
+        JobLease::open(out.path(), "pieza").unwrap();
+    }
+
+    /// Una PC simulada cuyas carpetas de usuario están en `dir`: `setup` no toca nada fuera de ahí.
+    struct FakePc {
+        dir: tempfile::TempDir,
+        probe: MockSystemProbe,
+        commands: Mutex<Vec<String>>,
+    }
+
+    /// Todos los instaladores fallan.
+    impl CommandRunner for FakePc {
+        fn run_shell_command(&self, command: &str) -> Result<CommandOutput, String> {
+            self.commands.lock().unwrap().push(command.into());
+            Ok(CommandOutput {
+                success: false,
+                status_code: Some(5),
+                stdout: String::new(),
+                stderr: "sin red".into(),
+            })
+        }
+    }
+
+    impl FakePc {
+        fn healthy() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut probe = MockSystemProbe::healthy_windows_default(dir.path());
+            for (variable, folder) in [
+                ("USERPROFILE", dir.path().to_path_buf()),
+                ("APPDATA", dir.path().join("Roaming")),
+                ("LOCALAPPDATA", dir.path().join("Local")),
+            ] {
+                probe.set_env(variable, &folder.to_string_lossy());
+            }
+            probe.add_file_path(
+                &dir.path().join("Roaming/BambuStudio/BambuStudio.conf"),
+                "{\"firstguide\": {\"finish\": true}}",
+            );
+            std::fs::write(dir.path().join("cad2bambu.exe"), "").unwrap();
+            Self {
+                dir,
+                probe,
+                commands: Mutex::default(),
+            }
+        }
+
+        fn without_bambu_studio() -> Self {
+            let mut pc = Self::healthy();
+            let exe = Path::new(r"C:\Program Files\Bambu Studio\bambu-studio.exe");
+            pc.probe.remove_file(exe);
+            pc
+        }
+
+        fn as_setup(&self) -> SetupPc<'_> {
+            SetupPc {
+                probe: &self.probe,
+                runner: self,
+                install_dir: self.dir.path().into(),
+                cad2bambu_exe: self.dir.path().join("cad2bambu.exe"),
+            }
+        }
+
+        async fn set_up(
+            &self,
+            clients: &[AgentClientKind],
+            answer: bool,
+            cad_is_prepared: bool,
+        ) -> (Vec<ManualGuideEntry>, u8) {
+            let missing = set_up(
+                &self.as_setup(),
+                clients,
+                || answer,
+                async || cad_is_prepared,
+                async || Err(fake_failure()),
+            )
+            .await;
             let notifier = Arc::new(RecordingNotifier::default());
-            assert_eq!(finish_install(outcome, notifier.clone()).await, succeeds);
+            let code = finish_setup(&missing, notifier.clone()).await;
+            let expected_notices = usize::from(code != 0);
             assert_eq!(
                 notifier.kinds(),
                 vec![NoticeKind::InstallerBlocked; expected_notices]
             );
+            (missing, code)
         }
+
+        fn is_connected_to_claude(&self) -> bool {
+            std::fs::read_to_string(self.dir.path().join(".claude.json"))
+                .is_ok_and(|text| text.contains("cad2bambu.exe"))
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    fn ids(missing: &[ManualGuideEntry]) -> Vec<&str> {
+        missing.iter().map(|guide| guide.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn setup_is_ready_only_when_nothing_is_missing() {
+        let pc = FakePc::healthy();
+        assert_eq!(pc.set_up(&[], false, true).await, (vec![], 0));
+        assert!(pc.is_connected_to_claude());
+        assert!(pc.commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn answering_no_connects_the_apps_and_leaves_the_rest_pending() {
+        let pc = FakePc::without_bambu_studio();
+        let (missing, code) = pc.set_up(&[], false, false).await;
+        assert_eq!(code, SETUP_PENDING);
+        assert_eq!(ids(&missing), ["bambu_studio_p2s", "cad_environment"]);
+        assert!(missing.iter().all(|guide| guide.failure_reason.is_none()));
+        assert!(pc.commands().is_empty());
+        assert!(pc.is_connected_to_claude());
+    }
+
+    #[tokio::test]
+    async fn a_failure_does_not_stop_the_rest_nor_the_connection() {
+        let pc = FakePc::without_bambu_studio();
+        let chosen = [AgentClientKind::ClaudeCli, AgentClientKind::CodexCli];
+        let (missing, code) = pc.set_up(&chosen, true, false).await;
+        assert_eq!(code, 1);
+        assert_eq!(
+            ids(&missing),
+            ["codex-cli", "bambu_studio_p2s", "cad_environment"]
+        );
+        for guide in &missing[..2] {
+            assert!(guide.failure_reason.as_ref().unwrap().contains("sin red"));
+        }
+        let download = missing[2].failure_reason.as_ref().unwrap();
+        assert!(download.contains("falla simulada"));
+        assert_eq!(pc.commands().len(), 2);
+        assert!(pc.is_connected_to_claude());
+    }
+
+    #[tokio::test]
+    async fn setup_believes_cad_and_not_the_download_that_says_it_worked() {
+        let pc = FakePc::healthy();
+        let missing = set_up(
+            &pc.as_setup(),
+            &[],
+            || true,
+            async || false,
+            async || Ok(()),
+        )
+        .await;
+        assert_eq!(ids(&missing), ["cad_environment"]);
+        assert!(missing[0].failure_reason.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_app_with_a_broken_config_fails_setup_and_the_others_are_connected() {
+        let mut pc = FakePc::healthy();
+        pc.probe.add_path_bin("codex", r"C:\codex.exe".into());
+        let config = pc.dir.path().join(".codex").join("config.toml");
+        std::fs::create_dir(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "roto").unwrap();
+        let (missing, code) = pc.set_up(&[], false, true).await;
+        assert_eq!(code, 1);
+        let [only] = &missing[..] else {
+            panic!("{missing:?}");
+        };
+        let reason = only.failure_reason.as_ref().unwrap();
+        assert!(reason.contains(&config.display().to_string()), "{reason}");
+        assert!(pc.is_connected_to_claude());
+    }
+
+    #[tokio::test]
+    async fn a_cad_that_is_not_ours_keeps_its_settings() {
+        for (answer, touched) in [("cad 0.11.30", true), ("cad 0.11.29", false)] {
+            let mut pc = FakePc::healthy();
+            pc.probe.set_env("CAD2BAMBU_CAD_EXE", r"D:\suyo\cad.exe");
+            pc.probe.add_file(r"D:\suyo\cad.exe", "");
+            pc.probe.set_command_response(
+                r"D:\suyo\cad.exe --version",
+                Ok(CommandOutput {
+                    success: true,
+                    status_code: Some(0),
+                    stdout: answer.into(),
+                    stderr: String::new(),
+                }),
+            );
+            pc.set_up(&[], true, true).await;
+            let commands = pc.probe.recorded_commands();
+            let settings = commands.iter().any(|c| c.contains(&"telemetry".into()));
+            assert_eq!(settings, touched, "{answer}");
+        }
+    }
+
+    #[test]
+    fn the_line_to_repeat_setup_names_the_chosen_apps_that_are_missing() {
+        let pc = FakePc::healthy();
+        let mut setup = pc.as_setup();
+        setup.cad2bambu_exe = r"C:\Ana O'Neil\cad2bambu.exe".into();
+        let missing = [AgentClientKind::OpenAiDesktop, AgentClientKind::AgyCli];
+        assert_eq!(
+            setup.retry_command(&missing),
+            r"& 'C:\Ana O''Neil\cad2bambu.exe' setup --clients chatgpt-desktop,agy-cli"
+        );
+
+        let mut pc = FakePc::healthy();
+        let exe = pc.dir.path().join("cad2bambu.exe");
+        pc.probe.add_path_bin("cad2bambu", exe);
+        assert_eq!(pc.as_setup().retry_command(&[]), "cad2bambu setup");
+    }
+
+    #[test]
+    fn a_ready_setup_ends_with_three_steps() {
+        for (language, clues) in [
+            (
+                Language::Es,
+                ["Cierra por completo", "Inicia sesión", "caja"],
+            ),
+            (Language::En, ["completely", "Sign in", "box"]),
+        ] {
+            let _language = use_in_this_thread(language);
+            let text = first_steps();
+            let steps: Vec<_> = text.lines().skip(1).collect();
+            assert_eq!(steps.len(), 3, "{text}");
+            for (number, (step, clue)) in (1..).zip(steps.iter().zip(clues)) {
+                assert!(step.starts_with(&format!("{number}. ")), "{step}");
+                assert!(step.contains(clue), "{step}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_silent_install_tries_every_chosen_app_and_fails_if_one_is_missing() {
+        let pc = FakePc::healthy();
+        let installed = [AgentClientKind::ClaudeCli];
+        assert!(install_clients(&pc.probe, &pc, &installed));
+        assert!(pc.commands().is_empty());
+
+        assert!(!install_clients(&pc.probe, &pc, &AgentClientKind::ALL));
+        assert_eq!(pc.commands().len(), 5);
+        assert!(!pc.is_connected_to_claude());
     }
 
     #[tokio::test]
@@ -1136,7 +1586,13 @@ mod tests {
             ..Default::default()
         });
         assert!(convert_with("#4A6FA5", false, notifier.clone()).await.0);
-        assert!(finish_install(Ok(vec!["x".into()]), notifier.clone()).await);
+        let (missing, _) = FakePc::without_bambu_studio()
+            .set_up(&[], false, true)
+            .await;
+        assert_eq!(
+            finish_setup(&missing, notifier.clone()).await,
+            SETUP_PENDING
+        );
         assert_eq!(notifier.kinds().len(), 2);
     }
 
@@ -1161,6 +1617,33 @@ mod tests {
             assert!(text.contains(job), "{text}");
             assert!(text.contains(&manifest.display().to_string()), "{text}");
         }
+    }
+
+    #[test]
+    fn a_slice_without_readable_amounts_shows_no_zeros() {
+        let mut unreadable = deliverable(Path::new("salida"));
+        unreadable.summary.estimated_seconds = 0;
+        unreadable.summary.total_weight_grams = 0.0;
+        for (language, expected) in [
+            (
+                Language::Es,
+                "Tiempo estimado: sin dato | Peso total: sin dato",
+            ),
+            (
+                Language::En,
+                "Estimated time: no data | Total weight: no data",
+            ),
+        ] {
+            let _language = use_in_this_thread(language);
+            let text = format_convert_deliverable(&unreadable);
+            assert!(text.contains(expected), "{text}");
+        }
+        let _language = use_in_this_thread(Language::Es);
+        let text = format_convert_deliverable(&deliverable(Path::new("salida")));
+        assert!(
+            text.contains("Tiempo estimado: 60 s | Peso total: 1.00 g"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1210,13 +1693,35 @@ mod tests {
         const ISS: &str = include_str!("../../../installer/cad2bambu.iss");
         assert!(ISS.contains(&format!("CadServerInUse = {CAD_SERVER_IN_USE};")));
         for internal in ["stop-cad-server", "unregister-mcp"] {
-            assert!(ISS.contains(&format!("'{internal}', '', SW_HIDE")));
+            assert!(ISS.contains(&format!("RunApp('{internal}', ")));
             assert!(parse_args([internal]).is_ok());
         }
         assert!(ISS.contains("'language ' + ActiveLanguage"));
         for language in Language::ALL {
             assert!(ISS.contains(&format!("\nName: \"{}\"; MessagesFile", language.code())));
             assert!(parse_args(["language", language.code()]).is_ok());
+        }
+        for with_clients in [
+            "RunApp('install-clients ' + ",
+            "SetupWindow(' --clients ' + ",
+        ] {
+            assert!(ISS.contains(&format!("{with_clients}ChosenClients")));
+        }
+        for client in AgentClientKind::ALL {
+            assert!(ISS.contains(&format!("', '{}');", client.option_name())));
+        }
+    }
+
+    /// Con otro identificador, Windows tendría dos cad2bambu en vez de actualizar el instalado.
+    #[test]
+    fn the_installer_updates_the_published_version() {
+        const ISS: &str = include_str!("../../../installer/cad2bambu.iss");
+        for identity in [
+            "#define IdApp \"{{8D6B5A3C-4B3D-4F55-9D5E-8B59B4E2A711}\"",
+            "#define MyAppName \"cad2bambu\"",
+            "#define ClaveEntorno \"Environment\"",
+        ] {
+            assert_eq!(ISS.matches(identity).count(), 1, "{identity}");
         }
     }
 }

@@ -1,7 +1,9 @@
-use cad2bambu_core::tr;
+use cad2bambu_core::{ToolchainPaths, tr};
 use std::path::{Path, PathBuf};
 
-pub const CAD_VERSION: &str = "0.11.30";
+use crate::preflight::run_setup_again;
+
+pub const CAD_VERSION: &str = ToolchainPaths::CAD_VERSION;
 pub const CAD_STEP_ID: &str = "cad_tool";
 
 /// `cad` arma su núcleo geométrico sobre Python 3.14; con una línea más nueva descargaría otro
@@ -49,14 +51,11 @@ pub fn manual_steps(uv_exe: &Path, base: &Path) -> Vec<String> {
             en: "Check the result with: & {} --version (it must answer cad {CAD_VERSION}).",
             quote(&cad_exe(base)),
         ),
-        tr!(
-            es: "Vuelve a ejecutar cad2bambu.exe setup para apagar la telemetría de cad y registrar el MCP.",
-            en: "Run cad2bambu.exe setup again to turn off cad telemetry and register the MCP server.",
-        ),
+        run_setup_again(),
     ]
 }
 
-fn quote(path: &Path) -> String {
+pub(crate) fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
 

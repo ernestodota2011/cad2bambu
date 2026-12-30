@@ -13,6 +13,10 @@ use std::path::Path;
 /// por debajo de lo que una impresora puede colocar.
 const TOLERANCE_MM: f64 = 0.01;
 
+/// Hueco que Bambu Studio deja entre un soporte y la pieza que descansa en él: a esa distancia una pieza
+/// se imprime apoyada, por finas que sean las capas.
+const SUPPORT_GAP_MM: f64 = 0.2;
+
 /// Cuerpo del diseño, uno por `<item>` del 3MF de `cad`, en el sitio que le da el script.
 pub(crate) struct DesignBody {
     pub name: String,
@@ -255,10 +259,33 @@ pub(crate) fn outside_bed(
         .collect()
 }
 
+/// Se lamina sin soportes: una pieza que no se apoya en nada se imprimiría en el aire.
+pub(crate) fn require_no_airborne_body(
+    design: &[DesignBody],
+    layer_height: f64,
+) -> Result<(), CoreError> {
+    let airborne = airborne_bodies(design, layer_height);
+    if airborne.is_empty() {
+        return Ok(());
+    }
+    Err(CoreError::new(
+        ErrorCode::ValidationFailed,
+        tr!(
+            es: "Estas piezas quedan en el aire y se imprimirían sin nada debajo: {}.",
+            en: "These parts are in the air and would be printed with nothing under them: {}.",
+            airborne.join(", "),
+        ),
+        tr!(
+            es: "Pon cada pieza suelta en z = 0 en el diseño, o haz que toque otra que llegue a la cama.",
+            en: "Put each loose part at z = 0 in the design, or make it touch another one that reaches the bed.",
+        ),
+    ))
+}
+
 /// Cuerpos que no se apoyan en nada: empiezan a más de una capa de la base del diseño y su caja no toca,
 /// ni a través de otras, la de un cuerpo que llegue a ella.
-pub(crate) fn airborne_bodies(design: &[DesignBody], layer_height: f64) -> Vec<&str> {
-    let reach = layer_height + TOLERANCE_MM;
+fn airborne_bodies(design: &[DesignBody], layer_height: f64) -> Vec<&str> {
+    let reach = layer_height.max(SUPPORT_GAP_MM) + TOLERANCE_MM;
     let boxes = body_boxes(design);
     let bottom = boxes
         .iter()
@@ -280,23 +307,6 @@ pub(crate) fn airborne_bodies(design: &[DesignBody], layer_height: f64) -> Vec<&
         .iter()
         .map(|&at| design[at].name.as_str())
         .collect()
-}
-
-/// Cuerpos que quedan por encima de una altura a la que el diseño no tiene nada.
-pub(crate) fn above_empty_layers(design: &[DesignBody]) -> Vec<&str> {
-    let boxes = body_boxes(design);
-    let starts = || boxes.iter().map(|[low, _]| low[2]);
-    let bottom = starts().fold(f64::INFINITY, f64::min);
-    let nothing_reaches = |start: f64| {
-        let mut below = boxes.iter().filter(|[low, _]| low[2] < start);
-        below.all(|[_, high]| high[2] < start - TOLERANCE_MM)
-    };
-    let gap_end = starts()
-        .filter(|&start| start > bottom && nothing_reaches(start))
-        .fold(f64::INFINITY, f64::min);
-    let above = design.iter().zip(starts());
-    let above = above.filter(|&(_, start)| start >= gap_end);
-    above.map(|(body, _)| body.name.as_str()).collect()
 }
 
 fn body_boxes(design: &[DesignBody]) -> Vec<[[f64; 3]; 2]> {
@@ -844,24 +854,17 @@ pub(crate) mod tests {
             assert_eq!(airborne_bodies(&design, 0.2), expected, "{case}");
         }
         assert!(airborne_bodies(&tag(), 0.2).is_empty());
+        for (gap, expected) in [(0.1, vec![]), (0.2, vec![]), (0.4, vec!["tapa"])] {
+            let lid = at("tapa", [0.0, 0.0, 30.0 + gap], [40.0, 40.0, 32.0]);
+            let design = [block(), lid];
+            let found = airborne_bodies(&design, 0.08);
+            assert_eq!(found, expected, "holgura de {gap} mm en capas finas");
+        }
         let raised = [body("sola", 1, [0.0, 0.0, 50.0], [9.0, 9.0, 60.0])];
         assert!(
             airborne_bodies(&raised, 0.2).is_empty(),
             "el conjunto baja a la cama"
         );
-    }
-
-    #[test]
-    fn empty_layers_are_only_those_without_any_part() {
-        let mut design = vec![
-            body("lámpara", 1, [0.0, 0.0, 20.0], [9.0, 9.0, 25.0]),
-            body("cable", 1, [0.0, 0.0, 25.0], [9.0, 9.0, 30.0]),
-            body("suelo", 1, [0.0; 3], [40.0, 40.0, 2.0]),
-        ];
-        assert_eq!(above_empty_layers(&design), ["lámpara", "cable"]);
-        design.push(body("columna", 1, [60.0, 0.0, 0.0], [70.0, 9.0, 20.0]));
-        assert!(above_empty_layers(&design).is_empty());
-        assert!(above_empty_layers(&tag()).is_empty());
     }
 
     #[test]

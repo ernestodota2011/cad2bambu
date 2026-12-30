@@ -20,7 +20,7 @@ Paquete local para Windows 10/11 x64 (servidor MCP por `stdio`, CLI e instalador
 
 - El toolchain está fijado en `rust-toolchain.toml`.
 - Antes de integrar, `cargo xtask check` debe pasar.
-- `cargo xtask dist` compila el ejecutable de release y `cargo xtask installer` genera el instalador; los requisitos están en el [README](README.es.md#para-desarrolladores).
+- `cargo xtask dist` compila el ejecutable de release y `cargo xtask installer` genera el instalador; los requisitos están en el [manual](docs/manual.es.md#para-desarrolladores).
 - La salida de compilación va a `target/`. Define `CARGO_TARGET_DIR` si quieres usar otra carpeta.
 
 ## Cómo proponer un cambio

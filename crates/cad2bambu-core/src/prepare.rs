@@ -1,8 +1,10 @@
 use crate::cad_cli::{CAD_TIMEOUT, run_cad};
+use crate::job::WORK_PREFIX;
+use crate::temp_dirs::TrackedDir;
 use crate::threemf::io_err;
 use crate::{
-    CoreError, ModelBuildRequest, ModelValidationReport, PrinterSpec, ToolchainPaths,
-    build_and_validate_script,
+    CoreError, ErrorCode, ModelBuildRequest, ModelValidationReport, PrinterSpec, ToolchainPaths,
+    build_and_validate_script, tr,
 };
 use serde_json::Value;
 use std::{env, fs};
@@ -63,13 +65,10 @@ pub async fn prepare_cad() -> Result<(), CoreError> {
 async fn prepare_with(
     build: impl AsyncFnOnce(ModelBuildRequest) -> Result<ModelValidationReport, CoreError>,
 ) -> Result<(), CoreError> {
-    let dir = tempfile::Builder::new()
-        .prefix("cad2bambu-")
-        .tempdir()
-        .map_err(io_err)?;
+    let dir = TrackedDir::create(WORK_PREFIX, &env::temp_dir())?;
     let script_path = dir.path().join("preparacion.py");
     fs::write(&script_path, SAMPLE_MODEL).map_err(io_err)?;
-    build(ModelBuildRequest {
+    let report = build(ModelBuildRequest {
         script_path,
         output_dir: dir.path().to_path_buf(),
         job_name: "preparacion".into(),
@@ -78,13 +77,26 @@ async fn prepare_with(
         expected_bodies: None,
     })
     .await?;
-    dir.close().map_err(io_err)
+    if !report.passed {
+        return Err(CoreError::new(
+            ErrorCode::ValidationFailed,
+            tr!(
+                es: "cad está instalado, pero la pieza de prueba no pasó la validación: {}",
+                en: "cad is installed, but the test part did not pass validation: {}",
+                report.findings.join(" "),
+            ),
+            tr!(
+                es: "Reinstala cad2bambu con su instalador y repite.",
+                en: "Reinstall cad2bambu with its installer and try again.",
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ErrorCode;
     use std::path::PathBuf;
 
     #[test]
@@ -111,7 +123,7 @@ mod tests {
 
     #[tokio::test]
     async fn preparing_builds_a_model_in_a_folder_that_is_always_removed() {
-        for fails in [false, true] {
+        for (fails, passed) in [(false, true), (true, true), (false, false)] {
             let mut used = PathBuf::new();
             let result = prepare_with(async |request| {
                 used.clone_from(&request.output_dir);
@@ -121,19 +133,22 @@ mod tests {
                     return Err(CoreError::new(ErrorCode::ProcessFailed, "sin red", ""));
                 }
                 Ok(ModelValidationReport {
-                    passed: true,
+                    passed,
                     object_count: 1,
                     object_names: Vec::new(),
                     body_count: 1,
                     bounds_mm: None,
                     fits_bed: true,
                     snapshot_paths: Vec::new(),
-                    findings: Vec::new(),
+                    findings: vec!["malla abierta".into()],
                     source_3mf: PathBuf::new(),
                 })
             })
             .await;
-            assert_eq!(result.is_err(), fails);
+            assert_eq!(result.is_ok(), !fails && passed);
+            if !passed {
+                assert!(result.unwrap_err().message.contains("malla abierta"));
+            }
             assert!(used.is_absolute() && !used.exists(), "{}", used.display());
         }
     }

@@ -1,5 +1,11 @@
-#define MyAppName "cad2bambu"
-#define MyAppVersion "0.1.0"
+; Las pruebas de instalación cambian el nombre y el identificador para no tocar la instalación real.
+#ifndef MyAppName
+  #define MyAppName "cad2bambu"
+#endif
+#ifndef IdApp
+  #define IdApp "{{8D6B5A3C-4B3D-4F55-9D5E-8B59B4E2A711}"
+#endif
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "AetherLogik"
 #define MyAppURL "https://github.com/ernestodota2011/cad2bambu"
 #define MyAppExeName "cad2bambu.exe"
@@ -24,7 +30,7 @@
 #expr Requerido(OrcaDir + "\LICENSE.txt")
 
 [Setup]
-AppId={{8D6B5A3C-4B3D-4F55-9D5E-8B59B4E2A711}
+AppId={#IdApp}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
@@ -46,6 +52,9 @@ WizardStyle=modern
 ChangesEnvironment=yes
 ShowLanguageDialog=yes
 LanguageDetectionMethod=uilanguage
+; Lo que no se pudo hacer sin ventana, y su motivo, queda en un archivo de la carpeta temporal.
+SetupLogging=yes
+UninstallLogging=yes
 
 ; El primero es el idioma por defecto cuando Windows no está en ninguno de los dos.
 ; El nombre de cada entrada es el código que se guarda en config.json.
@@ -60,16 +69,34 @@ en.AddToPath=Add cad2bambu to the user PATH
 es.AddToPath=Agregar cad2bambu al PATH del usuario
 en.AiClients=Compatible AI apps (installed if missing; checking one accepts its license agreements):
 es.AiClients=Aplicaciones de IA compatibles (se instalan si faltan; al marcar una, aceptas sus acuerdos de licencia):
-en.InstallingClient=Installing %1. This can take several minutes...
-es.InstallingClient=Instalando %1. Puede tardar varios minutos...
+en.SetupWindow=Finish the setup in the window that just opened...
+es.SetupWindow=Termina la configuración en la ventana que se abrió...
 en.RunAssistant=Check requirements, install what is missing and connect your AI apps
 es.RunAssistant=Verificar requisitos, instalar lo que falte y conectar tus aplicaciones de IA
 en.ConfigNotSaved=The chosen language could not be saved in %1.
 es.ConfigNotSaved=No se pudo guardar el idioma elegido en %1.
-en.JobRunning=A cad2bambu job is running and the update would interrupt it. Wait for it to finish and run the installer again. Nothing has been changed.
-es.JobRunning=Hay un trabajo de cad2bambu en curso y la actualización lo interrumpiría. Espera a que termine y vuelve a abrir el instalador. No se cambió nada.
-en.CloseBeforeUninstall=cad2bambu is in use. Wait for any running job to finish, and close your AI apps, OrcaSlicer and any cad server you started.%n%nIf you cancel, nothing is uninstalled.
-es.CloseBeforeUninstall=cad2bambu está en uso. Espera a que termine cualquier trabajo en curso y cierra tus aplicaciones de IA, OrcaSlicer y cualquier servidor de cad que hayas abierto.%n%nSi cancelas, no se desinstala nada.
+en.BeforeContinuing=One step before continuing
+es.BeforeContinuing=Un paso antes de continuar
+en.JobRunning=A cad2bambu job is running. Wait for it to finish.
+es.JobRunning=Hay un trabajo de cad2bambu en curso. Espera a que termine.
+en.AppInUse=cad2bambu is open. Close your AI apps completely, also next to the Windows clock, and close OrcaSlicer and any cad server you started. If you cannot find what to close, restart Windows.
+es.AppInUse=cad2bambu está abierto. Cierra por completo tus aplicaciones de IA, también junto al reloj de Windows, y cierra OrcaSlicer y cualquier servidor de cad que hayas abierto. Si no encuentras qué cerrar, reinicia Windows.
+en.ServerNotChecked=The program that creates the parts (cad) could not be checked or closed.%n%nReason: %1%n%nIf you continue and a part is being created, it will be lost.
+es.ServerNotChecked=No se pudo comprobar o cerrar el programa que crea las piezas (cad).%n%nMotivo: %1%n%nSi continúas y se está creando una pieza, se perderá.
+en.NothingChanged=Nothing has been changed.
+es.NothingChanged=No se cambió nada.
+en.CancelChangesNothing=If you cancel, nothing is changed.
+es.CancelChangesNothing=Si cancelas, no se cambia nada.
+en.Retry=&Try again
+es.Retry=&Reintentar
+en.Continue=&Continue
+es.Continue=&Continuar
+en.Cancel=Cancel
+es.Cancel=Cancelar
+en.NoReason=cad2bambu.exe ended with code %1 and did not say why.
+es.NoReason=cad2bambu.exe terminó con el código %1 y no dijo por qué.
+en.PathNotChanged=Your user PATH could not be changed and is as it was. You can edit it yourself: the cad2bambu folder is %1.
+es.PathNotChanged=No se pudo cambiar el PATH de tu usuario y sigue como estaba. Puedes cambiarlo tú: la carpeta de cad2bambu es %1.
 en.McpEntryLeft=cad2bambu could not be removed from the settings of all your AI apps. The uninstallation will continue.%n%n%1
 es.McpEntryLeft=No se pudo quitar cad2bambu de la configuración de todas tus aplicaciones de IA. La desinstalación continuará.%n%n%1
 
@@ -91,21 +118,14 @@ Source: "{#Requerido(UvExe)}"; DestDir: "{app}\bin"; DestName: "uv.exe"; Flags: 
 Source: "{#OrcaDir}\*"; DestDir: "{app}\orca-slicer"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
-Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: string; ValueName: "CAD_TELEMETRY"; ValueData: "0"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: string; ValueName: "CAD_UPDATE_CHECK"; ValueData: "0"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: string; ValueName: "DO_NOT_TRACK"; ValueData: "1"; Flags: uninsdeletevalue; Check: not HasDoNotTrack
-Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:PathWithApp}"; Tasks: add_to_path; Check: not IsAppInPath
+Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: string; ValueName: "CAD_TELEMETRY"; ValueData: "0"; Flags: uninsdeletevalue; Check: not HasVariable('CAD_TELEMETRY')
+Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: string; ValueName: "CAD_UPDATE_CHECK"; ValueData: "0"; Flags: uninsdeletevalue; Check: not HasVariable('CAD_UPDATE_CHECK')
+Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: string; ValueName: "DO_NOT_TRACK"; ValueData: "1"; Flags: uninsdeletevalue; Check: not HasVariable('DO_NOT_TRACK')
+Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:PathWithApp}"; Tasks: add_to_path; Check: CanAddAppToPath
 
-; skipifdoesntexist exige rutas absolutas: con "winget" a secas la entrada se omitía sin avisar.
+; Con apps de IA marcadas, [Code] ya abrió esta misma ventana.
 [Run]
-Filename: "{localappdata}\Microsoft\WindowsApps\winget.exe"; Parameters: "install --exact --id Anthropic.Claude --accept-package-agreements --accept-source-agreements --disable-interactivity"; Tasks: client_claude_desktop; StatusMsg: "{cm:InstallingClient,Claude Desktop}"; Flags: runhidden waituntilterminated skipifdoesntexist
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""irm https://claude.ai/install.ps1 | iex"""; Tasks: client_claude_cli; StatusMsg: "{cm:InstallingClient,Claude Code CLI}"; Flags: runhidden waituntilterminated skipifdoesntexist
-Filename: "{localappdata}\Microsoft\WindowsApps\winget.exe"; Parameters: "install --exact --id OpenAI.ChatGPT --accept-package-agreements --accept-source-agreements --disable-interactivity"; Tasks: client_openai_desktop; StatusMsg: "{cm:InstallingClient,OpenAI ChatGPT Desktop}"; Flags: runhidden waituntilterminated skipifdoesntexist
-Filename: "{localappdata}\Microsoft\WindowsApps\winget.exe"; Parameters: "install --exact --id OpenAI.Codex --accept-package-agreements --accept-source-agreements --disable-interactivity"; Tasks: client_codex_cli; StatusMsg: "{cm:InstallingClient,OpenAI Codex CLI}"; Flags: runhidden waituntilterminated skipifdoesntexist
-Filename: "{localappdata}\Microsoft\WindowsApps\winget.exe"; Parameters: "install --exact --id Google.Antigravity --accept-package-agreements --accept-source-agreements --disable-interactivity"; Tasks: client_antigravity_desktop; StatusMsg: "{cm:InstallingClient,Google Antigravity App}"; Flags: runhidden waituntilterminated skipifdoesntexist
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""irm https://antigravity.google/cli/install.ps1 | iex"""; Tasks: client_agy_cli; StatusMsg: "{cm:InstallingClient,Google Antigravity CLI}"; Flags: runhidden waituntilterminated skipifdoesntexist
-; Sin la pausa, la consola se cerraría antes de que se puedan leer los pasos pendientes.
-Filename: "{cmd}"; Parameters: "/D /C """"{app}\{#MyAppExeName}"" setup & pause"""; WorkingDir: "{app}"; Description: "{cm:RunAssistant}"; Flags: postinstall skipifsilent
+Filename: "{cmd}"; Parameters: "{code:SetupWindow}"; WorkingDir: "{app}"; Description: "{cm:RunAssistant}"; Flags: postinstall skipifsilent; Check: not HasChosenClients
 
 ; [Code] ya lo apagó al decidir si se puede desinstalar; esto cubre un trabajo que haya empezado justo después.
 [UninstallRun]
@@ -120,22 +140,49 @@ Type: dirifempty; Name: "{app}"
 [Code]
 const
   CadServerInUse = 3;
+  ClientsNotInstalled = 20;
 
-{ Apaga el servidor de cad que arrancó cad2bambu. False: un trabajo en curso lo está usando. }
-function StopCadServer: Boolean;
 var
-  ExitCode: Integer;
+  CustomExitCode: Integer;
+
+function IsSilent: Boolean;
 begin
-  Result := True;
-  if not FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
-    exit;
-  if not Exec(ExpandConstant('{app}\{#MyAppExeName}'), 'stop-cad-server', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-    Log('stop-cad-server: ' + SysErrorMessage(ExitCode))
+  if IsUninstaller then
+    Result := UninstallSilent
   else
-  begin
-    Log(Format('stop-cad-server: %d', [ExitCode]));
-    Result := ExitCode <> CadServerInUse;
+    Result := WizardSilent;
+end;
+
+{ En modo silencioso no hay quien cierre un aviso: queda en el registro. }
+procedure Warn(const Text: String);
+begin
+  if IsSilent then
+    Log(Text)
+  else
+    SuppressibleMsgBox(Text, mbError, MB_OK, IDOK);
+end;
+
+{ Ejecuta cad2bambu.exe sin ventana. Si no devuelve 0, Reason dice por qué. }
+function RunApp(const Params: String; var Reason: String): Integer;
+var
+  Output: TExecOutput;
+begin
+  Reason := '';
+  try
+    if not ExecAndCaptureOutput(ExpandConstant('{app}\{#MyAppExeName}'), Params, '', SW_HIDE, ewWaitUntilTerminated, Result, Output) then
+    begin
+      Reason := SysErrorMessage(Result);
+      Result := -1;
+    end
+    else if Result <> 0 then
+      Reason := Trim(StringJoin(#13#10, Output.StdErr));
+  except
+    Reason := GetExceptionMessage;
+    Result := -1;
   end;
+  if (Result <> 0) and (Reason = '') then
+    Reason := FmtMessage(CustomMessage('NoReason'), [IntToStr(Result)]);
+  Log(Format('%s: %d'#13#10'%s'#13#10'%s', [Params, Result, StringJoin(#13#10, Output.StdOut), Reason]));
 end;
 
 function IsFileInUse(const Path: String): Boolean;
@@ -149,6 +196,25 @@ begin
     end;
 end;
 
+{ El servidor de cad corre a la vez con el Python de su entorno y con el de uv, que está aparte. }
+function IsCadInUse: Boolean;
+var
+  Cad, Python: String;
+  Found: TFindRec;
+begin
+  Cad := ExpandConstant('{app}\tools\cad\');
+  Result := IsFileInUse(Cad + '.bin\cad.exe') or IsFileInUse(Cad + '.uv-tools\cad\Scripts\python.exe');
+  if not Result and FindFirst(Cad + '.uv-python\*', Found) then
+    try
+      repeat
+        Python := Cad + '.uv-python\' + Found.Name;
+        Result := IsFileInUse(Python + '\python.exe') or IsFileInUse(Python + '\pythonw.exe');
+      until Result or not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+end;
+
 { Los procesos que se acaban de cerrar tardan un momento en soltar sus archivos. }
 function IsAppInUse: Boolean;
 var
@@ -156,25 +222,80 @@ var
 begin
   for Attempt := 1 to 20 do
   begin
+    { cad solo se borra al desinstalar: una actualización no lo toca. }
     Result := IsFileInUse(ExpandConstant('{app}\{#MyAppExeName}'))
       or IsFileInUse(ExpandConstant('{app}\orca-slicer\orca-slicer.exe'))
-      or IsFileInUse(ExpandConstant('{app}\tools\cad\.uv-tools\cad\Scripts\python.exe'));
+      or (IsUninstaller and IsCadInUse);
     if not Result then
       exit;
     Sleep(250);
   end;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+{ Apaga el servidor de cad que arrancó cad2bambu y comprueba que nada esté abierto, para no dejar la
+  carpeta a medias. Si no se puede seguir, Obstacle dice por qué y no se cambió nada. }
+function IsReadyToChange(var Obstacle: String): Boolean;
+var
+  ExitCode, Buttons, Answer: Integer;
+  Reason: String;
+  Labels: TArrayOfString;
+  IgnoresServer: Boolean;
 begin
-  if not StopCadServer then
-    Result := CustomMessage('JobRunning');
+  IgnoresServer := False;
+  repeat
+    Obstacle := '';
+    Buttons := MB_RETRYCANCEL;
+    Labels := [CustomMessage('Retry'), CustomMessage('Cancel')];
+    if not IgnoresServer and FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
+    begin
+      ExitCode := RunApp('stop-cad-server', Reason);
+      if ExitCode = CadServerInUse then
+        Obstacle := CustomMessage('JobRunning')
+      else if ExitCode <> 0 then
+      begin
+        Obstacle := FmtMessage(CustomMessage('ServerNotChecked'), [Reason]);
+        Buttons := MB_ABORTRETRYIGNORE;
+        Labels := [CustomMessage('Retry'), CustomMessage('Continue'), CustomMessage('Cancel')];
+      end;
+    end;
+    if (Obstacle = '') and IsAppInUse then
+      Obstacle := CustomMessage('AppInUse');
+    Result := Obstacle = '';
+    if Result then
+      exit;
+    Log(Obstacle);
+    if IsSilent then
+      exit;
+    Answer := SuppressibleTaskDialogMsgBox(CustomMessage('BeforeContinuing'), Obstacle + #13#10#13#10 + CustomMessage('CancelChangesNothing'), mbError, Buttons, Labels, 0, IDCANCEL);
+    IgnoresServer := IgnoresServer or (Answer = IDIGNORE);
+  until (Answer <> IDRETRY) and (Answer <> IDIGNORE);
 end;
 
-function UserPath: String;
+{ Sin ventana se comprueba aquí: el motivo que devuelve PrepareToInstall sale siempre en un cuadro que
+  se queda esperando, y al devolver False en modo silencioso el instalador termina solo. }
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Obstacle: String;
 begin
-  if not RegQueryStringValue(HKEY_CURRENT_USER, '{#ClaveEntorno}', 'Path', Result) then
-    Result := '';
+  Result := not WizardSilent or (CurPageID <> wpReady) or IsReadyToChange(Obstacle);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  if not WizardSilent and not IsReadyToChange(Result) then
+    Result := Result + #13#10#13#10 + CustomMessage('NothingChanged');
+end;
+
+function HasVariable(Name: String): Boolean;
+begin
+  Result := RegValueExists(HKEY_CURRENT_USER, '{#ClaveEntorno}', Name);
+end;
+
+{ False: hay un PATH pero no se pudo leer. Escribirlo borraría lo que tiene. }
+function ReadUserPath(var Path: String): Boolean;
+begin
+  Path := '';
+  Result := RegQueryStringValue(HKEY_CURRENT_USER, '{#ClaveEntorno}', 'Path', Path) or not HasVariable('Path');
 end;
 
 { Posición y largo del tramo de PATH que apunta a la carpeta de la aplicación; 0 si no está. }
@@ -199,22 +320,17 @@ begin
   end;
 end;
 
-{ Otros programas también usan DO_NOT_TRACK: si el usuario ya la tenía, no debe borrarse al desinstalar. }
-function HasDoNotTrack: Boolean;
-begin
-  Result := RegValueExists(HKEY_CURRENT_USER, '{#ClaveEntorno}', 'DO_NOT_TRACK');
-end;
-
-function IsAppInPath: Boolean;
+function CanAddAppToPath: Boolean;
 var
+  Path: String;
   Len: Integer;
 begin
-  Result := FindAppInPath(UserPath, Len) > 0;
+  Result := ReadUserPath(Path) and (FindAppInPath(Path, Len) = 0);
 end;
 
 function PathWithApp(Param: String): String;
 begin
-  Result := UserPath;
+  ReadUserPath(Result);
   if (Result <> '') and (Result[Length(Result)] <> ';') then
     Result := Result + ';';
   Result := Result + ExpandConstant('{app}');
@@ -224,61 +340,124 @@ procedure RemoveAppFromPath;
 var
   Path: String;
   Start, Len: Integer;
+  Changed: Boolean;
 begin
-  Path := UserPath;
-  Start := FindAppInPath(Path, Len);
-  if Start = 0 then
-    exit;
-  if Start > 1 then
-    Delete(Path, Start - 1, Len + 1)
-  else
-    Delete(Path, Start, Len + 1);
-  if Path = '' then
-    RegDeleteValue(HKEY_CURRENT_USER, '{#ClaveEntorno}', 'Path')
-  else
-    RegWriteExpandStringValue(HKEY_CURRENT_USER, '{#ClaveEntorno}', 'Path', Path);
+  Changed := ReadUserPath(Path);
+  if Changed then
+  begin
+    Start := FindAppInPath(Path, Len);
+    if Start = 0 then
+      exit;
+    if Start > 1 then
+      Delete(Path, Start - 1, Len + 1)
+    else
+      Delete(Path, Start, Len + 1);
+    if Path = '' then
+      Changed := RegDeleteValue(HKEY_CURRENT_USER, '{#ClaveEntorno}', 'Path')
+    else
+      Changed := RegWriteExpandStringValue(HKEY_CURRENT_USER, '{#ClaveEntorno}', 'Path', Path);
+  end;
+  if not Changed then
+    Warn(FmtMessage(CustomMessage('PathNotChanged'), [ExpandConstant('{app}')]));
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ConfigFile: String;
-  ExitCode: Integer;
+procedure AddIfChosen(var Clients: String; const Task, Client: String);
 begin
-  if CurStep <> ssPostInstall then
+  if not WizardIsTaskSelected(Task) then
     exit;
+  if Clients <> '' then
+    Clients := Clients + ',';
+  Clients := Clients + Client;
+end;
+
+{ Las apps de IA marcadas, con los nombres que entiende cad2bambu.exe. }
+function ChosenClients: String;
+begin
+  Result := '';
+  AddIfChosen(Result, 'client_claude_desktop', 'claude-desktop');
+  AddIfChosen(Result, 'client_claude_cli', 'claude-cli');
+  AddIfChosen(Result, 'client_openai_desktop', 'chatgpt-desktop');
+  AddIfChosen(Result, 'client_codex_cli', 'codex-cli');
+  AddIfChosen(Result, 'client_antigravity_desktop', 'antigravity-desktop');
+  AddIfChosen(Result, 'client_agy_cli', 'agy-cli');
+end;
+
+function HasChosenClients: Boolean;
+begin
+  Result := ChosenClients <> '';
+end;
+
+{ Sin la pausa, la consola se cerraría antes de que se pueda leer lo que falta. }
+function SetupWindow(Options: String): String;
+begin
+  Result := '/D /C ""' + ExpandConstant('{app}\{#MyAppExeName}') + '" setup' + Options + ' & pause"';
+end;
+
+{ Instalar una app de IA puede fallar o pedir algo, y [Run] no mira el resultado: con ventana, la
+  persona lo ve en la de setup; sin ella, queda en el registro y en el código de salida. }
+procedure InstallChosenClients;
+var
+  ExitCode: Integer;
+  Reason: String;
+begin
+  if WizardSilent then
+  begin
+    if RunApp('install-clients ' + ChosenClients, Reason) <> 0 then
+      CustomExitCode := ClientsNotInstalled;
+    exit;
+  end;
+  WizardForm.StatusLabel.Caption := CustomMessage('SetupWindow');
+  if not Exec(ExpandConstant('{cmd}'), SetupWindow(' --clients ' + ChosenClients), ExpandConstant('{app}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ExitCode) then
+    Warn(SysErrorMessage(ExitCode));
+end;
+
+procedure SaveLanguage;
+var
+  ConfigFile, Reason: String;
+begin
   ConfigFile := ExpandConstant('{app}\config.json');
   { Una actualización silenciosa sin /LANG no trae una elección nueva: se respeta la guardada. }
   if WizardSilent and FileExists(ConfigFile) and (ExpandConstant('{param:LANG}') = '') then
     exit;
-  if not Exec(ExpandConstant('{app}\{#MyAppExeName}'), 'language ' + ActiveLanguage, '', SW_HIDE, ewWaitUntilTerminated, ExitCode)
-    or (ExitCode <> 0) then
-    SuppressibleMsgBox(FmtMessage(CustomMessage('ConfigNotSaved'), [ConfigFile]), mbError, MB_OK, IDOK);
+  if RunApp('language ' + ActiveLanguage, Reason) <> 0 then
+    Warn(FmtMessage(CustomMessage('ConfigNotSaved'), [ConfigFile]) + #13#10#13#10 + Reason);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Path: String;
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+  SaveLanguage;
+  if WizardIsTaskSelected('add_to_path') and not ReadUserPath(Path) then
+    Warn(FmtMessage(CustomMessage('PathNotChanged'), [ExpandConstant('{app}')]));
+  if HasChosenClients then
+    InstallChosenClients;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := CustomExitCode;
 end;
 
 { No va en [UninstallRun] porque ahí se perdería el aviso de lo que no se pudo quitar. }
 procedure UnregisterMcp;
 var
-  Output: TExecOutput;
-  ExitCode: Integer;
-  Problems: String;
+  Reason: String;
 begin
-  if not ExecAndCaptureOutput(ExpandConstant('{app}\{#MyAppExeName}'), 'unregister-mcp', '', SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) then
-    Problems := SysErrorMessage(ExitCode)
-  else if ExitCode <> 0 then
-    Problems := StringJoin(#13#10, Output.StdErr);
-  Log(Format('unregister-mcp: %d %s', [ExitCode, StringJoin(' ', Output.StdOut)]));
-  if Problems <> '' then
-    SuppressibleMsgBox(FmtMessage(CustomMessage('McpEntryLeft'), [Problems]), mbError, MB_OK, IDOK);
+  if RunApp('unregister-mcp', Reason) <> 0 then
+    Warn(FmtMessage(CustomMessage('McpEntryLeft'), [Reason]));
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Obstacle: String;
 begin
   if CurUninstallStep <> usUninstall then
     exit;
-  { Windows no deja borrar un programa abierto: se resuelve antes de tocar nada, para no dejar la carpeta a medias. }
-  while not StopCadServer or IsAppInUse do
-    if SuppressibleMsgBox(CustomMessage('CloseBeforeUninstall'), mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
-      Abort;
+  if not IsReadyToChange(Obstacle) then
+    Abort;
   RemoveAppFromPath;
   UnregisterMcp;
 end;

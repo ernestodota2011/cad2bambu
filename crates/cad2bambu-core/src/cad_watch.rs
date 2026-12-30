@@ -1,3 +1,4 @@
+use crate::temp_dirs::TrackedDir;
 use crate::threemf::io_err;
 use crate::{CoreError, ErrorCode, tr};
 use serde::Deserialize;
@@ -6,9 +7,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::iter;
 use std::path::Path;
-use tempfile::{Builder, TempDir};
 
 const WATCH_MODULE: &str = include_str!("cad_watch.py");
+pub(crate) const WATCH_PREFIX: &str = "cad-watch-";
 /// Nombre con el que Python carga un módulo por su cuenta al arrancar.
 const WATCH_FILE: &str = "sitecustomize.py";
 /// Módulo con el que `cad run` ejecuta el script; los `@model` los construye otro proceso, su trabajador.
@@ -16,7 +17,7 @@ const SCRIPT_PROCESS: &str = "cad._internal.program";
 
 /// Vigilancia de uniones y cortes de un trabajo: el módulo que carga Python y lo que dejó anotado.
 pub(crate) struct CadWatch {
-    dir: TempDir,
+    dir: TrackedDir,
 }
 
 /// Proceso que construyó la pieza.
@@ -32,12 +33,17 @@ impl CadWatch {
     }
 
     pub(crate) fn with_module(parent: &Path, module: &str) -> Result<Self, CoreError> {
-        let dir = Builder::new()
-            .prefix("cad-watch-")
-            .tempdir_in(parent)
-            .map_err(io_err)?;
+        let dir = TrackedDir::create_in(parent, WATCH_PREFIX, parent)?;
         fs::write(dir.path().join(WATCH_FILE), module).map_err(io_err)?;
         Ok(Self { dir })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn record(&self) -> Option<&Path> {
+        self.dir.record()
     }
 
     pub fn env(&self) -> Result<Vec<(&'static str, OsString)>, CoreError> {
@@ -64,6 +70,17 @@ impl CadWatch {
         }
         Ok(WatchLog { events })
     }
+}
+
+/// Los trabajadores del servidor de `cad` que cargaron la vigilancia de `watch`. Son solo de ese
+/// trabajo: `cad` no comparte un trabajador entre entornos distintos.
+pub(crate) fn workers_of(watch: &Path) -> Vec<u64> {
+    let logs = fs::read_dir(watch).into_iter().flatten().flatten();
+    logs.map(|entry| entry.path())
+        .filter(|log| log.extension() == Some(OsStr::new("jsonl")))
+        .filter(|log| fs::read_to_string(log).is_ok_and(|text| text.contains("\"worker\": true")))
+        .filter_map(|log| log.file_stem()?.to_str()?.parse().ok())
+        .collect()
 }
 
 fn python_path(watch: &Path, inherited: &OsStr) -> Result<OsString, CoreError> {
@@ -234,6 +251,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::lang::{Language, use_in_this_thread};
     use std::path::PathBuf;
+    use tempfile::TempDir;
 
     pub(crate) const ARMED: &str = r#"{"event": "started", "worker": false, "module": null}
 {"event": "started", "worker": false, "module": "cad._internal.program"}

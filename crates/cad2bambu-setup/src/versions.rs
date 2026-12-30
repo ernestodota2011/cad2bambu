@@ -3,8 +3,9 @@ use cad2bambu_core::{CoreError, ErrorCode};
 use serde::{Deserialize, Serialize};
 
 pub const BASELINE_VERIFIED_DATE: &str = "2026-12-28";
-
-const FORBIDDEN_PRERELEASE_TAGS: &[&str] = &["-alpha", "-beta", "-rc", "-dev", "-nightly"];
+pub const ORCA_VERSION: &str = "2.5.5";
+pub const BAMBU_STUDIO_VERSION: &str = "02.09.02.65";
+pub const UV_VERSION: &str = "0.14.0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentVersion {
@@ -35,7 +36,7 @@ impl StableManifest {
                 ComponentVersion {
                     id: "orcaslicer".into(),
                     name: "OrcaSlicer".into(),
-                    version: "2.5.5".into(),
+                    version: ORCA_VERSION.into(),
                     prerelease: false,
                     package_id: None,
                     note: Some(tr!(
@@ -48,7 +49,7 @@ impl StableManifest {
                 ComponentVersion {
                     id: "bambu_studio".into(),
                     name: "Bambu Studio".into(),
-                    version: "02.09.02.65".into(),
+                    version: BAMBU_STUDIO_VERSION.into(),
                     prerelease: false,
                     package_id: Some("Bambulab.Bambustudio".into()),
                     note: Some(tr!(
@@ -159,11 +160,11 @@ impl StableManifest {
     }
 }
 
-pub fn has_prerelease_tag(version: &str) -> bool {
-    let lower = version.to_ascii_lowercase();
-    FORBIDDEN_PRERELEASE_TAGS
-        .iter()
-        .any(|tag| lower.contains(tag))
+/// Las versiones estables de este catálogo son solo números y puntos. Cada proyecto marca las de
+/// prueba a su manera (`0.11.30rc1`, `2.6.0-beta`, `1.0.dev0`), así que no se buscan las marcas.
+fn is_stable_version(version: &str) -> bool {
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    version.split('.').all(is_number)
 }
 
 pub fn check_blocked_product(
@@ -205,7 +206,7 @@ pub fn check_blocked_product(
 pub fn validate_stable_manifest(manifest: &StableManifest) -> Result<(), CoreError> {
     let mut violations = Vec::new();
 
-    if has_prerelease_tag(&manifest.bambu_bbl_profile_version) {
+    if !is_stable_version(&manifest.bambu_bbl_profile_version) {
         violations.push(tr!(
             es: "perfil BBL.json con etiqueta pre-release prohibida: {}",
             en: "BBL.json profile with a forbidden pre-release tag: {}",
@@ -213,7 +214,7 @@ pub fn validate_stable_manifest(manifest: &StableManifest) -> Result<(), CoreErr
         ));
     }
 
-    if has_prerelease_tag(&manifest.build123d_version) {
+    if !is_stable_version(&manifest.build123d_version) {
         violations.push(tr!(
             es: "build123d con etiqueta pre-release prohibida: {}",
             en: "build123d with a forbidden pre-release tag: {}",
@@ -231,7 +232,7 @@ pub fn validate_stable_manifest(manifest: &StableManifest) -> Result<(), CoreErr
             ));
         }
 
-        if has_prerelease_tag(&component.version) {
+        if !is_stable_version(&component.version) {
             violations.push(tr!(
                 es: "{} tiene versión pre-release prohibida: {}",
                 en: "{} has a forbidden pre-release version: {}",
@@ -263,8 +264,8 @@ pub fn validate_stable_manifest(manifest: &StableManifest) -> Result<(), CoreErr
                 violations.join("; "),
             ),
             tr!(
-                es: "Usa únicamente versiones estables verificadas sin etiquetas -alpha, -beta, -rc, -dev ni -nightly, y excluye Bambu Connect y ChatGPT Beta.",
-                en: "Use only verified stable versions without -alpha, -beta, -rc, -dev or -nightly tags, and leave out Bambu Connect and ChatGPT Beta.",
+                es: "Usa solo versiones estables, escritas con números y puntos, y excluye Bambu Connect y ChatGPT Beta.",
+                en: "Use only stable versions, written with numbers and dots, and leave out Bambu Connect and ChatGPT Beta.",
             ),
         ))
     }
@@ -286,7 +287,7 @@ mod tests {
             manifest.find("bambu_studio").unwrap().version,
             "02.09.02.65"
         );
-        assert_eq!(manifest.find("uv").unwrap().version, "0.14.0");
+        assert_eq!(manifest.find("uv").unwrap().version, UV_VERSION);
         assert_eq!(manifest.find("python").unwrap().version, "3.14.11");
         assert_eq!(manifest.find("cad").unwrap().version, "0.11.30");
         assert_eq!(
@@ -313,9 +314,11 @@ mod tests {
 
     #[test]
     fn rejects_prerelease_tags_and_blocked_products() {
-        for tag in ["-alpha", "-beta", "-rc", "-dev", "-nightly"] {
+        for tag in [
+            "-alpha", "-beta", "-rc", "-dev", "-nightly", "-preview", "a1", "b2", "rc1", ".dev0",
+        ] {
             let mut manifest = StableManifest::verified_baseline();
-            manifest.components[0].version = format!("2.6.0{tag}.1");
+            manifest.components[0].version = format!("2.6.0{tag}");
             let err = validate_stable_manifest(&manifest).unwrap_err();
             assert_eq!(err.code, ErrorCode::ValidationFailed);
         }

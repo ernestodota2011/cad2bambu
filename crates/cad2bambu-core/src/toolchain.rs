@@ -1,9 +1,13 @@
+use crate::cad_cli::run_cad_blocking;
 use crate::{CoreError, ErrorCode, ToolchainPaths, tr};
 use std::env::{self, consts::EXE_SUFFIX};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const P2S_MACHINE_PROFILE_FILE: &str = "Bambu Lab P2S 0.4 nozzle.json";
+const VERSION_TIMEOUT: Duration = Duration::from_secs(60);
+
+type CadVersionReader = fn(&ToolchainPaths) -> Result<String, CoreError>;
 
 #[derive(Debug, Clone, Default)]
 struct EnvOverrides {
@@ -19,7 +23,6 @@ struct EnvOverrides {
     exe_dir: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
     program_files: Option<PathBuf>,
-    path_var: Option<OsString>,
 }
 
 impl EnvOverrides {
@@ -39,7 +42,6 @@ impl EnvOverrides {
                 .and_then(|p| p.parent().map(Path::to_path_buf)),
             local_app_data: env_path("LOCALAPPDATA"),
             program_files: env_path("ProgramFiles"),
-            path_var: env::var_os("PATH"),
         }
     }
 
@@ -72,34 +74,39 @@ fn exe(name: &str) -> String {
 }
 
 impl ToolchainPaths {
+    /// La única versión de `cad` que cad2bambu usa: sus órdenes y respuestas cambian de una a otra.
+    pub const CAD_VERSION: &str = "0.11.30";
+
+    /// Si `answer`, lo que responde `cad --version`, es exactamente [`Self::CAD_VERSION`].
+    pub fn is_our_cad_version(answer: &str) -> bool {
+        answer.split_whitespace().eq(["cad", Self::CAD_VERSION])
+    }
+
     pub fn discover() -> Result<Self, CoreError> {
-        Self::discover_with_env(&EnvOverrides::from_process())
+        Self::discover_with_env(&EnvOverrides::from_process(), read_cad_version)
     }
 
     /// Solo `cad`; las rutas de los laminadores quedan vacías. Para apagar su servidor cuando
     /// Bambu Studio u OrcaSlicer ya no están.
     pub(crate) fn discover_cad() -> Result<Self, CoreError> {
-        Self::discover_cad_with_env(&EnvOverrides::from_process())
+        Self::discover_cad_with_env(&EnvOverrides::from_process(), read_cad_version)
     }
 
-    fn discover_cad_with_env(env: &EnvOverrides) -> Result<Self, CoreError> {
+    fn discover_cad_with_env(
+        env: &EnvOverrides,
+        read_version: CadVersionReader,
+    ) -> Result<Self, CoreError> {
         let bases = env.install_bases();
-        let on_path = env
-            .path_var
-            .iter()
-            .flat_map(|path| env::split_paths(path).collect::<Vec<_>>())
-            .map(|dir| dir.join(exe("cad")));
         let cad_exe = resolve_tool(
             env.cad_exe.as_deref(),
             "CAD2BAMBU_CAD_EXE",
             bases
                 .iter()
-                .map(|base| base.join("tools").join("cad").join(".bin").join(exe("cad")))
-                .chain(on_path),
-            "text-to-cad (cad)",
+                .map(|base| base.join("tools").join("cad").join(".bin").join(exe("cad"))),
+            &tr!(es: "cad (el programa que crea las piezas)", en: "cad (the program that creates the parts)"),
             &tr!(
-                es: "Instala text-to-cad con cad2bambu-setup o define CAD2BAMBU_CAD_EXE con la ruta completa.",
-                en: "Install text-to-cad with cad2bambu-setup, or set CAD2BAMBU_CAD_EXE to its full path.",
+                es: "Abre una terminal, ejecuta cad2bambu setup y acepta la instalación.",
+                en: "Open a terminal, run cad2bambu setup and accept the installation.",
             ),
         )?;
         let detected = detect_uv_dirs(&cad_exe);
@@ -109,7 +116,7 @@ impl ToolchainPaths {
                 .map(|base| base.join("bin"))
                 .find(|bin| bin.join(exe("uv")).is_file())
         });
-        Ok(Self {
+        let cad = Self {
             cad_exe,
             uv_install_dir,
             uv_python_dir: env.uv_python_dir.clone().or(detected.python_dir),
@@ -119,11 +126,39 @@ impl ToolchainPaths {
             bambu_studio_exe: PathBuf::new(),
             bambu_profiles_dir: PathBuf::new(),
             orca_slicer_exe: PathBuf::new(),
-        })
+        };
+        let answer = read_version(&cad)?;
+        if Self::is_our_cad_version(&answer) {
+            return Ok(cad);
+        }
+        Err(CoreError::new(
+            ErrorCode::ToolNotFound,
+            tr!(
+                es: "cad2bambu necesita cad {}, y el de {} responde: {}",
+                en: "cad2bambu needs cad {}, and the one at {} answers: {}",
+                Self::CAD_VERSION,
+                cad.cad_exe.display(),
+                answer,
+            ),
+            if env.cad_exe.is_some() {
+                tr!(
+                    es: "Elimina la variable CAD2BAMBU_CAD_EXE o haz que apunte a esa versión.",
+                    en: "Remove the CAD2BAMBU_CAD_EXE variable, or make it point to that version.",
+                )
+            } else {
+                tr!(
+                    es: "Abre una terminal, ejecuta cad2bambu setup y acepta la instalación.",
+                    en: "Open a terminal, run cad2bambu setup and accept the installation.",
+                )
+            },
+        ))
     }
 
-    fn discover_with_env(env: &EnvOverrides) -> Result<Self, CoreError> {
-        let cad = Self::discover_cad_with_env(env)?;
+    fn discover_with_env(
+        env: &EnvOverrides,
+        read_version: CadVersionReader,
+    ) -> Result<Self, CoreError> {
+        let cad = Self::discover_cad_with_env(env, read_version)?;
 
         let bambu_studio_exe = resolve_tool(
             env.bambu_exe.as_deref(),
@@ -137,8 +172,8 @@ impl ToolchainPaths {
             .map(|dir| dir.join("Bambu Studio").join(exe("bambu-studio"))),
             "Bambu Studio",
             &tr!(
-                es: "Instala Bambu Studio o define CAD2BAMBU_BAMBU_EXE con la ruta al ejecutable.",
-                en: "Install Bambu Studio, or set CAD2BAMBU_BAMBU_EXE to the path of its executable.",
+                es: "Instala Bambu Studio desde https://bambulab.com/en/download/studio. Si lo tienes en otra carpeta, define CAD2BAMBU_BAMBU_EXE con la ruta a bambu-studio.exe.",
+                en: "Install Bambu Studio from https://bambulab.com/en/download/studio. If you have it in another folder, set CAD2BAMBU_BAMBU_EXE to the path of bambu-studio.exe.",
             ),
         )?;
         let bambu_profiles_dir = match env.bambu_profiles_dir {
@@ -176,8 +211,8 @@ impl ToolchainPaths {
                 .map(|base| base.join("orca-slicer").join(exe("orca-slicer"))),
             "OrcaSlicer",
             &tr!(
-                es: "Instala OrcaSlicer con cad2bambu-setup o define CAD2BAMBU_ORCA_EXE.",
-                en: "Install OrcaSlicer with cad2bambu-setup, or set CAD2BAMBU_ORCA_EXE.",
+                es: "Vuelve a ejecutar el instalador de cad2bambu, que lo incluye, o define CAD2BAMBU_ORCA_EXE con la ruta a orca-slicer.exe.",
+                en: "Run the cad2bambu installer again, which includes it, or set CAD2BAMBU_ORCA_EXE to the path of orca-slicer.exe.",
             ),
         )?;
 
@@ -188,6 +223,23 @@ impl ToolchainPaths {
             ..cad
         })
     }
+}
+
+fn read_cad_version(toolchain: &ToolchainPaths) -> Result<String, CoreError> {
+    let args = &["--version"];
+    let out = run_cad_blocking(
+        toolchain,
+        args,
+        &env::temp_dir(),
+        Vec::new(),
+        VERSION_TIMEOUT,
+    )?;
+    Ok(if out.success() {
+        out.stdout.trim().to_string()
+    } else {
+        let code = out.code.unwrap_or(-1);
+        format!("error {code} {}", out.combined())
+    })
 }
 
 fn resolve_tool(
@@ -290,6 +342,10 @@ mod tests {
         }
     }
 
+    fn discover(env: &EnvOverrides) -> Result<ToolchainPaths, CoreError> {
+        ToolchainPaths::discover_with_env(env, |_| Ok("cad 0.11.30".into()))
+    }
+
     #[test]
     fn finds_every_tool_in_the_installed_layout() {
         let tmp = TempDir::new().unwrap();
@@ -305,7 +361,7 @@ mod tests {
         touch(&studio.join(exe("bambu-studio")));
         touch_p2s_profile(&studio.join("resources/profiles/BBL"));
 
-        let paths = ToolchainPaths::discover_with_env(&EnvOverrides {
+        let paths = discover(&EnvOverrides {
             exe_dir: Some(base.clone()),
             program_files: Some(tmp.path().join("pf")),
             ..EnvOverrides::default()
@@ -335,7 +391,7 @@ mod tests {
         env.cad_exe = Some(cad_root.join(".bin").join("cad"));
         env.uv_cache_dir = Some(tmp.path().join("mi-cache"));
 
-        let paths = ToolchainPaths::discover_with_env(&env).unwrap();
+        let paths = discover(&env).unwrap();
         assert_eq!(Some(paths.cad_exe), env.cad_exe);
         assert_eq!(Some(paths.bambu_studio_exe), env.bambu_exe);
         assert_eq!(Some(paths.orca_slicer_exe), env.orca_exe);
@@ -344,20 +400,51 @@ mod tests {
     }
 
     #[test]
-    fn finds_cad_on_path_and_profiles_in_their_own_folder() {
+    fn a_cad_that_is_not_ours_is_never_used() {
         let tmp = TempDir::new().unwrap();
-        let path_bin = tmp.path().join("path-bin");
-        touch(&path_bin.join(exe("cad")));
+        // El PATH ni se consulta: solo cuentan la carpeta de cad2bambu y CAD2BAMBU_CAD_EXE.
         let mut env = explicit_slicers(tmp.path());
-        env.path_var = Some(env::join_paths([&path_bin]).unwrap());
+        env.exe_dir = Some(tmp.path().join("ajeno"));
+        touch(&tmp.path().join("ajeno").join(exe("cad")));
+        let err = discover(&env).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ToolNotFound);
+        assert!(err.remedy.contains("cad2bambu setup"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cad_must_answer_with_the_exact_version() {
+        let tmp = TempDir::new().unwrap();
+        let mut env = explicit_slicers(tmp.path());
+        let mut discover_answering = |answer: &str| {
+            let cad = tmp.path().join("cad.cmd");
+            fs::write(&cad, format!("@{answer}\r\n")).unwrap();
+            env.cad_exe = Some(cad);
+            ToolchainPaths::discover_with_env(&env, read_cad_version)
+        };
+        assert!(discover_answering("echo cad 0.11.30").is_ok());
+        for other in ["0.11.31", "0.11.30rc1", "0.11.300", "10.11.30"] {
+            let err = discover_answering(&format!("echo cad {other}")).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ToolNotFound);
+            assert!(err.message.contains(other), "{err}");
+            assert!(err.remedy.contains("CAD2BAMBU_CAD_EXE"), "{err}");
+        }
+        assert!(discover_answering("exit /b 1").is_err());
+    }
+
+    #[test]
+    fn profiles_can_live_in_their_own_folder() {
+        let tmp = TempDir::new().unwrap();
+        let mut env = explicit_slicers(tmp.path());
+        touch(&tmp.path().join("cad"));
+        env.cad_exe = Some(tmp.path().join("cad"));
         env.bambu_profiles_dir = Some(tmp.path().join("perfiles"));
 
-        let err = ToolchainPaths::discover_with_env(&env).unwrap_err();
+        let err = discover(&env).unwrap_err();
         assert_eq!(err.code, ErrorCode::ConfigError);
 
         touch_p2s_profile(&tmp.path().join("perfiles"));
-        let paths = ToolchainPaths::discover_with_env(&env).unwrap();
-        assert_eq!(paths.cad_exe, path_bin.join(exe("cad")));
+        let paths = discover(&env).unwrap();
         assert_eq!(paths.bambu_profiles_dir, tmp.path().join("perfiles"));
         assert!(paths.uv_tool_dir.is_none());
     }
@@ -366,13 +453,13 @@ mod tests {
     fn missing_tools_are_errors_even_on_a_development_machine() {
         let tmp = TempDir::new().unwrap();
         let mut env = explicit_slicers(tmp.path());
-        let err = ToolchainPaths::discover_with_env(&env).unwrap_err();
+        let err = discover(&env).unwrap_err();
         assert_eq!(err.code, ErrorCode::ToolNotFound);
 
         touch(&tmp.path().join("cad"));
         env.cad_exe = Some(tmp.path().join("cad"));
         env.orca_exe = None;
-        let err = ToolchainPaths::discover_with_env(&env).unwrap_err();
+        let err = discover(&env).unwrap_err();
         assert!(err.message.contains("OrcaSlicer"), "{err}");
     }
 }

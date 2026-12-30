@@ -1,3 +1,4 @@
+use crate::converter::explain_exit_code;
 use crate::filaments::MAX_FILAMENTS;
 use crate::job::validate_file_component;
 use crate::threemf::io_err;
@@ -74,6 +75,23 @@ pub fn validate_filament_colors(colors: &[String]) -> Result<(), CoreError> {
                 ),
             ));
         }
+    }
+    let repeated = colors.iter().enumerate().find_map(|(at, color)| {
+        let mut before = colors[..at].iter();
+        before.find(|first| first.eq_ignore_ascii_case(color))
+    });
+    if let Some(color) = repeated {
+        return Err(CoreError::new(
+            ErrorCode::InvalidInput,
+            tr!(
+                es: "El color {color} está repetido.",
+                en: "The color {color} is repeated.",
+            ),
+            tr!(
+                es: "Pide cada color una sola vez: todas las piezas de un color usan el mismo filamento.",
+                en: "Ask for each color only once: all the parts of a color use the same filament.",
+            ),
+        ));
     }
     Ok(())
 }
@@ -160,6 +178,49 @@ pub fn flatten_bambu_profiles(
     })
 }
 
+/// Códigos con los que Bambu Studio y la impresora reconocen el modelo («N7») y el filamento («GFA00»).
+/// `None` si los perfiles instalados no los traen.
+#[derive(Debug)]
+pub(crate) struct BambuIds {
+    pub printer_model: Option<String>,
+    pub filament: Option<String>,
+}
+
+pub(crate) fn read_bambu_ids(
+    bambu_profiles_dir: &Path,
+    spec: &PrinterSpec,
+    flattened: &FlattenedBambuProfiles,
+) -> Result<BambuIds, CoreError> {
+    validate_file_component("model_name", &spec.model_name)?;
+    let model = bambu_profiles_dir
+        .join("machine")
+        .join(format!("{}.json", spec.model_name));
+    let read = |path: &Path, key: &str| -> Result<Option<String>, CoreError> {
+        let id = read_json_map(path)?.get(key).and_then(first_text);
+        Ok(id.filter(|id| !id.trim().is_empty()))
+    };
+    Ok(BambuIds {
+        printer_model: if model.is_file() {
+            read(&model, "model_id")?
+        } else {
+            None
+        },
+        filament: match flattened.filament_jsons.first() {
+            Some(filament) => read(filament, "filament_id")?,
+            None => None,
+        },
+    })
+}
+
+/// Los perfiles guardan unas claves como texto y otras como lista con un valor por boquilla.
+pub(crate) fn first_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Array(items) => items.first()?.as_str(),
+        value => value.as_str(),
+    }
+    .map(str::to_string)
+}
+
 fn flatten_profile(
     folder: &Path,
     name: &str,
@@ -235,6 +296,7 @@ pub async fn build_orca_profiles(
     let cube_stl = tmp_dir.path().join("cube.stl");
     let tpl_json = tmp_dir.path().join("tpl.json");
     fs::write(&cube_stl, minimal_ascii_cube_stl()).map_err(io_err)?;
+    let label = tr!(es: "OrcaSlicer (plantilla de claves)", en: "OrcaSlicer (key template)");
     slicer::run(
         orca_exe,
         &[
@@ -246,9 +308,10 @@ pub async fn build_orca_profiles(
             cube_stl.display().to_string(),
         ],
         tmp_dir.path(),
-        &tr!(es: "OrcaSlicer (plantilla de claves)", en: "OrcaSlicer (key template)"),
+        &label,
     )
-    .await?;
+    .await
+    .map_err(|failure| explain_exit_code(failure, &label, tmp_dir.path()))?;
     if !tpl_json.is_file() {
         return Err(CoreError::new(
             ErrorCode::ProcessFailed,
@@ -617,7 +680,11 @@ mod tests {
 
     #[test]
     fn the_p2s_takes_twenty_colors_at_most() {
-        let colors = |count: usize| vec!["#4A6FA5".to_string(); count];
+        let colors = |count: usize| -> Vec<String> {
+            (0..count)
+                .map(|index| format!("#4A6F{index:02X}"))
+                .collect()
+        };
         validate_filament_colors(&colors(20)).unwrap();
         for (language, start, remedy) in [
             (Language::Es, "Pediste 21 colores", "20 colores o menos"),
@@ -634,6 +701,21 @@ mod tests {
             assert!(err.message.contains("20"), "{err}");
             assert!(err.remedy.contains(remedy), "{err}");
         }
+    }
+
+    #[test]
+    fn a_repeated_color_is_rejected_whatever_its_case() {
+        let colors = ["#4A6FA5", "#D9822B", "#4a6fa5"].map(String::from);
+        for (language, message) in [
+            (Language::Es, "El color #4A6FA5 está repetido."),
+            (Language::En, "The color #4A6FA5 is repeated."),
+        ] {
+            let _language = use_in_this_thread(language);
+            let err = validate_filament_colors(&colors).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert_eq!(err.message, message);
+        }
+        validate_filament_colors(&colors[..2]).unwrap();
     }
 
     #[test]

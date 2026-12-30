@@ -1,5 +1,7 @@
+use cad2bambu_core::cad_guard::{GUARD_COMMAND, GUARD_WAIT};
 use cad2bambu_core::filaments::{MAX_FILAMENTS, slots_from_text};
 use cad2bambu_core::{Language, tr, validate_expected_geometry};
+use cad2bambu_setup::AgentClientKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -9,6 +11,8 @@ pub enum CliCommand {
     },
     Install {
         yes: bool,
+        /// Apps de IA que la persona eligió y que `setup` tiene que instalar si faltan.
+        clients: Vec<AgentClientKind>,
         no_notify: bool,
     },
     RegisterMcp {
@@ -40,8 +44,17 @@ pub enum CliCommand {
     Filaments {
         change_to: Option<usize>,
     },
+    /// Lo usa el instalador en modo silencioso con las apps marcadas; no sale en la ayuda.
+    InstallClients {
+        clients: Vec<AgentClientKind>,
+    },
     /// Lo usa el instalador antes de reemplazar o borrar archivos; no sale en la ayuda.
     StopCadServer,
+    /// Uso interno: vigila un trabajo por si cad2bambu termina a la fuerza.
+    GuardCadJob {
+        record: PathBuf,
+        wait: bool,
+    },
     /// Lo usa el desinstalador antes de borrar archivos; no sale en la ayuda.
     UnregisterMcp,
     Help,
@@ -58,10 +71,12 @@ pub fn help_text() -> String {
         \x20 cad2bambu <SUBCOMANDO> [OPCIONES]\n\
         \n\
         SUBCOMANDOS:\n\
-        \x20 doctor [--json]                                  Verifica los 6 requisitos de Windows y el toolchain\n\
-        \x20 install [--yes] [--no-notify]                    Verifica requisitos, instala faltantes y registra MCP\n\
-        \x20 setup [--yes] [--no-notify]                      Alias de 'install' usado por el instalador de Windows\n\
-        \x20 register-mcp [--exe <ruta>]                      Registra cad2bambu en los clientes IA detectados\n\
+        \x20 doctor [--json]                                  Revisa si tu PC está lista para crear piezas; no cambia nada\n\
+        \x20 setup [--yes] [--clients <apps>] [--no-notify]   Instala lo que falta y conecta cad2bambu a tus apps de IA\n\
+        \x20                                                  <apps>: las que quieres instalar, separadas por comas: {}\n\
+        \x20                                                  Termina con 0 si todo está listo, 1 si algo falló y 2 si queda algo pendiente\n\
+        \x20 install                                          Lo mismo que 'setup'\n\
+        \x20 register-mcp [--exe <ruta>]                      Solo conecta cad2bambu a tus apps de IA\n\
         \x20 build --script <ruta.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--json]\n\
         \x20                                                  Compila script build123d/cad, genera PNG y valida cama, medidas (mm) y cuerpos separados\n\
         \x20 convert --input <ruta.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--json] [--no-notify]\n\
@@ -86,10 +101,12 @@ pub fn help_text() -> String {
         \x20 cad2bambu <SUBCOMMAND> [OPTIONS]\n\
         \n\
         SUBCOMMANDS:\n\
-        \x20 doctor [--json]                                  Checks the 6 Windows requirements and the toolchain\n\
-        \x20 install [--yes] [--no-notify]                    Checks requirements, installs what is missing and registers MCP\n\
-        \x20 setup [--yes] [--no-notify]                      Alias of 'install' used by the Windows installer\n\
-        \x20 register-mcp [--exe <path>]                      Registers cad2bambu in the AI clients it detects\n\
+        \x20 doctor [--json]                                  Checks if your PC is ready to create parts; changes nothing\n\
+        \x20 setup [--yes] [--clients <apps>] [--no-notify]   Installs what is missing and connects cad2bambu to your AI apps\n\
+        \x20                                                  <apps>: the ones you want to install, separated by commas: {}\n\
+        \x20                                                  Ends with 0 if everything is ready, 1 if something failed and 2 if something is pending\n\
+        \x20 install                                          Same as 'setup'\n\
+        \x20 register-mcp [--exe <path>]                      Only connects cad2bambu to your AI apps\n\
         \x20 build --script <path.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--json]\n\
         \x20                                                  Runs a build123d/cad script, creates PNGs and checks the bed, size (mm) and separate bodies\n\
         \x20 convert --input <path.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--json] [--no-notify]\n\
@@ -107,7 +124,14 @@ pub fn help_text() -> String {
         \x20 --no-notify or the variable CAD2BAMBU_NO_NOTIFY=1 turns off Windows notifications.\n\
         ",
         env!("CARGO_PKG_VERSION"),
+        client_names(),
     )
+}
+
+fn client_names() -> String {
+    AgentClientKind::ALL
+        .map(|client| client.option_name())
+        .join(",")
 }
 
 pub fn version_text() -> String {
@@ -139,8 +163,17 @@ where
         "mcp" => parse_mcp(rest),
         "language" => parse_language(rest),
         "filaments" => parse_filaments(rest),
+        "install-clients" if rest.len() == 1 => {
+            parse_clients(&rest[0]).map(|clients| CliCommand::InstallClients { clients })
+        }
         "stop-cad-server" if rest.is_empty() => Ok(CliCommand::StopCadServer),
         "unregister-mcp" if rest.is_empty() => Ok(CliCommand::UnregisterMcp),
+        GUARD_COMMAND if rest.len() == 1 || (rest.len() == 2 && rest[1] == GUARD_WAIT) => {
+            Ok(CliCommand::GuardCadJob {
+                record: PathBuf::from(&rest[0]),
+                wait: rest.len() == 2,
+            })
+        }
         other => Err(tr!(
             es: "Subcomando desconocido: '{other}'.\n\n{}",
             en: "Unknown subcommand: '{other}'.\n\n{}",
@@ -168,10 +201,13 @@ fn parse_doctor(args: &[String]) -> Result<CliCommand, String> {
 
 fn parse_install(args: &[String]) -> Result<CliCommand, String> {
     let mut yes = false;
+    let mut clients = Vec::new();
     let mut no_notify = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
             "--yes" | "-y" => yes = true,
+            "--clients" => clients = parse_clients(&next_value(args, &mut idx, "--clients")?)?,
             "--no-notify" => no_notify = true,
             "--help" | "-h" => return Ok(CliCommand::Help),
             other => {
@@ -181,8 +217,29 @@ fn parse_install(args: &[String]) -> Result<CliCommand, String> {
                 ));
             }
         }
+        idx += 1;
     }
-    Ok(CliCommand::Install { yes, no_notify })
+    Ok(CliCommand::Install {
+        yes,
+        clients,
+        no_notify,
+    })
+}
+
+fn parse_clients(list: &str) -> Result<Vec<AgentClientKind>, String> {
+    let find = |name: &str| {
+        AgentClientKind::ALL
+            .into_iter()
+            .find(|client| client.option_name() == name.trim())
+            .ok_or_else(|| {
+                tr!(
+                    es: "App de IA desconocida: '{name}'. Usa una o varias de estas, separadas por comas: {}.",
+                    en: "Unknown AI app: '{name}'. Use one or more of these, separated by commas: {}.",
+                    client_names(),
+                )
+            })
+    };
+    list.split(',').map(find).collect()
 }
 
 fn parse_register_mcp(args: &[String]) -> Result<CliCommand, String> {
@@ -380,16 +437,20 @@ fn parse_convert(args: &[String]) -> Result<CliCommand, String> {
             en: "The required argument --colors <#RRGGBB,...> is missing.",
         )
     })?;
-    let colors: Vec<String> = colors_str
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if colors.is_empty() {
+    if colors_str.trim().is_empty() {
         return Err(tr!(
             es: "--colors debe incluir al menos un color en formato #RRGGBB.",
             en: "--colors must include at least one color in #RRGGBB format.",
+        ));
+    }
+    let colors: Vec<String> = colors_str
+        .split(',')
+        .map(|color| color.trim().to_string())
+        .collect();
+    if colors.iter().any(String::is_empty) {
+        return Err(tr!(
+            es: "A --colors le falta un color o le sobra una coma (recibido: '{colors_str}').",
+            en: "--colors is missing a color or has an extra comma (received: '{colors_str}').",
         ));
     }
 
@@ -545,7 +606,7 @@ mod tests {
                 assert!(help.contains(&format!("\n  {name} ")), "{name}");
             }
         }
-        for internal in ["stop-cad-server", "unregister-mcp"] {
+        for internal in ["stop-cad-server", "unregister-mcp", GUARD_COMMAND] {
             assert!(!format!("{spanish}{english}").contains(internal));
         }
     }
@@ -606,6 +667,20 @@ mod tests {
             CliCommand::StopCadServer
         );
         assert!(parse_args(["stop-cad-server", "x"]).is_err());
+        for (args, wait) in [
+            ([GUARD_COMMAND, "ficha"].as_slice(), false),
+            (&[GUARD_COMMAND, "ficha", GUARD_WAIT], true),
+        ] {
+            assert_eq!(
+                parse_args(args.iter().copied()).unwrap(),
+                CliCommand::GuardCadJob {
+                    record: PathBuf::from("ficha"),
+                    wait,
+                }
+            );
+        }
+        assert!(parse_args([GUARD_COMMAND]).is_err());
+        assert!(parse_args([GUARD_COMMAND, "ficha", "x"]).is_err());
         assert_eq!(
             parse_args(["unregister-mcp"]).unwrap(),
             CliCommand::UnregisterMcp
@@ -668,17 +743,41 @@ mod tests {
                 parse_args([name]).unwrap(),
                 CliCommand::Install {
                     yes: false,
+                    clients: vec![],
                     no_notify: false
                 }
             );
             assert_eq!(
-                parse_args([name, "--yes", "--no-notify"]).unwrap(),
+                parse_args([
+                    name,
+                    "--yes",
+                    "--clients",
+                    "codex-cli, agy-cli",
+                    "--no-notify"
+                ])
+                .unwrap(),
                 CliCommand::Install {
                     yes: true,
+                    clients: vec![AgentClientKind::CodexCli, AgentClientKind::AgyCli],
                     no_notify: true
                 }
             );
         }
+        for client in AgentClientKind::ALL {
+            let name = client.option_name();
+            assert!(help_text().contains(name), "{name}");
+            assert_eq!(
+                parse_args(["install-clients", name]).unwrap(),
+                CliCommand::InstallClients {
+                    clients: vec![client]
+                }
+            );
+        }
+        for wrong in ["", "codex", "codex-cli,", "Codex-CLI"] {
+            let err = parse_args(["setup", "--clients", wrong]).unwrap_err();
+            assert!(err.contains("codex-cli"), "{err}");
+        }
+        assert!(parse_args(["setup", "--clients"]).is_err());
         assert!(parse_args(["setup", "--bad"]).is_err());
     }
 
@@ -841,6 +940,22 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_missing_color_between_commas_is_rejected() {
+        for colors in ["#FF0000,", ",#FF0000", "#FF0000, ,#00FF00", ","] {
+            for (language, start) in [
+                (Language::Es, "A --colors le falta un color"),
+                (Language::En, "--colors is missing a color"),
+            ] {
+                let _language = use_in_this_thread(language);
+                let args = ["convert", "--input", "a.3mf", "--out", "b", "--colors"];
+                let err = parse_args(args.into_iter().chain([colors])).unwrap_err();
+                assert!(err.starts_with(start), "{colors}: {err}");
+                assert!(err.contains(&format!("'{colors}'")), "{err}");
+            }
+        }
     }
 
     #[test]

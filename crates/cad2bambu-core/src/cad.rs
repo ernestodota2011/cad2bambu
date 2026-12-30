@@ -1,24 +1,25 @@
-use crate::cad_cli::{CAD_FIRST_USE_TIMEOUT, CAD_TIMEOUT, CadOutput, run_cad, run_cad_with};
+use crate::cad_cli::{CAD_FIRST_USE_TIMEOUT, CAD_TIMEOUT, cad_failed, run_cad, run_cad_with};
 use crate::cad_server::CadServerSession;
 use crate::cad_watch::{CadWatch, PartBuilder, not_watched};
+use crate::dfm;
 use crate::expected::{expected_geometry_findings, validate_expected_geometry};
-use crate::job::{EXTRA_VIEWS, JobLayout, absolute, remove_if_present, validate_job_name};
+use crate::job::{EXTRA_VIEWS, JobLease, absolute, is_same_file};
+use crate::manifest::relative_name;
 use crate::mesh::count_bodies;
-use crate::prepare::CAD_FIRST_USE_MB;
 use crate::profiles::format_dim;
+use crate::threemf::io_err;
+use crate::validation::{ModelVerdict, owns_script, sha256_of};
 use crate::{
     CoreError, ErrorCode, ModelBuildRequest, ModelValidationReport, PrinterSpec, ToolchainPaths, tr,
 };
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use tempfile::Builder;
 use uuid::Uuid;
 use zip::ZipArchive;
 
@@ -130,7 +131,18 @@ pub async fn build_and_validate_script(
     toolchain: &ToolchainPaths,
     req: &ModelBuildRequest,
 ) -> Result<ModelValidationReport, CoreError> {
-    validate_job_name(&req.job_name)?;
+    let mut job = JobLease::open(&req.output_dir, &req.job_name)?;
+    let report = build_in_job(toolchain, &mut job, req).await?;
+    job.publish().await?;
+    Ok(report)
+}
+
+/// Deja la pieza preparada en `job`, sin entregarla.
+pub(crate) async fn build_in_job(
+    toolchain: &ToolchainPaths,
+    job: &mut JobLease,
+    req: &ModelBuildRequest,
+) -> Result<ModelValidationReport, CoreError> {
     validate_expected_geometry(req.expected_size_mm, req.expected_bodies)?;
     let script = absolute(&req.script_path)?;
     if !script.is_file() {
@@ -156,15 +168,14 @@ pub async fn build_and_validate_script(
                 toolchain.cad_exe.display(),
             ),
             tr!(
-                es: "Ejecuta ToolchainPaths::discover o instala text-to-cad.",
-                en: "Run ToolchainPaths::discover or install text-to-cad.",
+                es: "Ejecuta 'cad2bambu setup' para instalar cad.",
+                en: "Run 'cad2bambu setup' to install cad.",
             ),
         ));
     }
-    let layout = JobLayout::create(&req.output_dir, &req.job_name)?;
 
     let server = CadServerSession::open(toolchain).await?;
-    let built = build_with_server(toolchain, &layout, &script, req, server.watch()).await;
+    let built = build_with_server(toolchain, job, &script, req, server.watch()).await;
     match (built, server.close().await) {
         (Ok(report), Ok(())) => Ok(report),
         (Ok(mut report), Err(e)) => {
@@ -182,27 +193,24 @@ pub async fn build_and_validate_script(
 
 async fn build_with_server(
     toolchain: &ToolchainPaths,
-    layout: &JobLayout,
+    job: &mut JobLease,
     script: &Path,
     req: &ModelBuildRequest,
     watch: &CadWatch,
 ) -> Result<ModelValidationReport, CoreError> {
+    job.clean_leftovers()?;
+    let layout = &job.layout().clone();
+    let stage = job.start()?;
     let printer = &req.printer;
-    // Se prepara aparte, dentro de la carpeta del trabajo, y se publica completo al final.
-    let stage = Builder::new()
-        .prefix(".cad2bambu-")
-        .tempdir_in(&layout.dir)
-        .map_err(crate::threemf::io_err)?;
-    let staged = |path: &Path| stage.path().join(path.file_name().unwrap_or_default());
-    let staged_3mf = staged(&layout.cad_3mf);
+    let run_dir = stage.run_dir();
+    let staged_3mf = stage.staged(&layout.cad_3mf);
     let source_arg = staged_3mf.to_string_lossy().into_owned();
 
-    let script_target = &layout.project_3mf;
-    let before = modified(script_target);
+    let run_start = stage.time_mark()?;
     let run = run_cad_with(
         toolchain,
         &["run", &script.to_string_lossy()],
-        &layout.dir,
+        &run_dir,
         CAD_FIRST_USE_TIMEOUT,
         watch.env()?,
     )
@@ -229,24 +237,16 @@ async fn build_with_server(
             .map(str::trim)
             .find(|line| !line.is_empty())
             .filter(|line| line.to_ascii_lowercase().ends_with(".3mf"))
-            .map(|line| layout.dir.join(line))
-            .filter(|path| path.is_file());
-        let written = is_updated(before, modified(script_target)).then(|| script_target.clone());
-        let exported = printed.or(written).ok_or_else(|| {
-            CoreError::new(
-                ErrorCode::ValidationFailed,
-                tr!(
-                    es: "El script terminó sin construir ningún modelo.",
-                    en: "The script finished without building any model.",
-                ),
-                tr!(
-                    es: "Declara una función con @model que devuelva la pieza y llámala al final del script.",
-                    en: "Declare a function with @model that returns the part, and call it at the end of the script.",
-                ),
-            )
-        })?;
+            .map(|line| run_dir.join(line));
+        // Un script puede escribir en la carpeta donde corre o, si la conoce, en la del trabajo.
+        let expected = run_dir.join(relative_name(&layout.project_3mf));
+        let exported = printed
+            .iter()
+            .chain([&expected, &layout.project_3mf])
+            .find(|path| is_written_since(path, run_start))
+            .ok_or_else(|| no_model(printed.as_deref()))?;
         watched.require(PartBuilder::Script)?;
-        fs::copy(&exported, &staged_3mf).map_err(crate::threemf::io_err)?;
+        fs::copy(exported, &staged_3mf).map_err(io_err)?;
     } else {
         let model = pick_model(&models, &layout.job_name)?;
         match model.origin {
@@ -262,7 +262,7 @@ async fn build_with_server(
         let export = run_cad(
             toolchain,
             &["model", "export", &model.id, &source_arg],
-            &layout.dir,
+            &run_dir,
             CAD_TIMEOUT,
         )
         .await?;
@@ -312,17 +312,23 @@ async fn build_with_server(
     );
     let [iso, front, right, top] = [0, 1, 2, 3].map(|index| {
         let (camera, target) = &views[index];
-        snapshot(toolchain, layout, &source_arg, camera, staged(target))
+        snapshot(
+            toolchain,
+            &run_dir,
+            &source_arg,
+            camera,
+            stage.staged(target),
+        )
     });
     let (dfm, ..) = tokio::try_join!(
-        run_cad(toolchain, &dfm_args, &layout.dir, CAD_FIRST_USE_TIMEOUT),
+        run_cad(toolchain, &dfm_args, &run_dir, CAD_FIRST_USE_TIMEOUT),
         iso,
         front,
         right,
         top
     )?;
 
-    let (dfm_passed, dfm_findings) = interpret_dfm_output(&dfm)?;
+    let (dfm_passed, dfm_findings) = dfm::read_report(&dfm)?;
     let geom = inspect_3mf_geometry(&staged_3mf, printer)?;
     let mut findings = geom.findings;
     findings.extend(dfm_findings);
@@ -339,25 +345,17 @@ async fn build_with_server(
         && missing.is_empty();
     findings.splice(0..0, missing);
 
-    // El manifiesto describe una conversión anterior a este modelo.
-    remove_if_present(&layout.manifest_json)?;
-    let snapshot_paths: Vec<PathBuf> = views.into_iter().map(|(_, path)| path).collect();
-    for target in snapshot_paths.iter().chain([&layout.cad_3mf]) {
-        fs::rename(staged(target), target).map_err(|e| {
-            CoreError::new(
-                ErrorCode::IoError,
-                tr!(
-                    es: "No se pudo guardar {}: {e}",
-                    en: "Could not save {}: {e}",
-                    target.display(),
-                ),
-                tr!(
-                    es: "Cierra cualquier aplicación que tenga abierto el archivo.",
-                    en: "Close any application that has the file open.",
-                ),
-            )
-        })?;
-    }
+    stage.retire_previous_model(layout, script);
+    // La huella va solo con un script que cad2bambu guardó: con ella sabrá si puede reemplazarlo.
+    let is_our_script = script.starts_with(&run_dir)
+        || (is_same_file(script, &layout.script_py) && owns_script(layout));
+    let script_sha256 = is_our_script
+        .then(|| sha256_of(script))
+        .transpose()
+        .map_err(io_err)?;
+    ModelVerdict::new(&staged_3mf, passed, &findings, script_sha256)?
+        .save(&stage.staged(&layout.validation_json))?;
+    stage.adopt_run_files(layout)?;
 
     Ok(ModelValidationReport {
         passed,
@@ -366,7 +364,7 @@ async fn build_with_server(
         body_count: geom.body_count,
         bounds_mm: geom.bounds_mm,
         fits_bed: geom.fits_bed,
-        snapshot_paths,
+        snapshot_paths: views.into_iter().map(|(_, path)| path).collect(),
         findings,
         source_3mf: layout.cad_3mf.clone(),
     })
@@ -378,7 +376,7 @@ const VIEW_SIZE: [&str; 2] = ["1200", "900"];
 
 async fn snapshot(
     toolchain: &ToolchainPaths,
-    layout: &JobLayout,
+    cwd: &Path,
     source: &str,
     camera: &str,
     target: PathBuf,
@@ -397,7 +395,7 @@ async fn snapshot(
             "--height",
             VIEW_SIZE[1],
         ],
-        &layout.dir,
+        cwd,
         CAD_TIMEOUT,
     )
     .await?;
@@ -504,115 +502,44 @@ fn pick_model<'a>(models: &'a [CadModel], job_name: &str) -> Result<&'a CadModel
     ))
 }
 
-fn cad_failed(what: &str, out: &CadOutput, remedy: &str) -> CoreError {
-    if out.needs_network() {
+/// Una copia puede conservar la fecha de modificación del original, pero no la de creación.
+fn is_written_since(path: &Path, start: SystemTime) -> bool {
+    fs::metadata(path).is_ok_and(|file| {
+        file.is_file()
+            && [file.created(), file.modified()]
+                .into_iter()
+                .flatten()
+                .any(|time| time >= start)
+    })
+}
+
+/// `printed` es el .3mf que anunció el script, si anunció alguno.
+fn no_model(printed: Option<&Path>) -> CoreError {
+    if let Some(stale) = printed.filter(|path| path.is_file()) {
         return CoreError::new(
-            ErrorCode::ProcessFailed,
+            ErrorCode::ValidationFailed,
             tr!(
-                es: "Falta conexión a internet: en el primer uso, cad descarga una sola vez sus componentes (unos {CAD_FIRST_USE_MB} MB). {what} respondió: {}",
-                en: "An internet connection is needed: on first use, cad downloads its components once (about {CAD_FIRST_USE_MB} MB). {what} answered: {}",
-                out.combined(),
+                es: "El script anunció {}, pero ese archivo es de antes de esta corrida.",
+                en: "The script announced {}, but that file is from before this run.",
+                stale.display(),
             ),
             tr!(
-                es: "Conecta la PC a internet, revisa el proxy o el cortafuegos y repite.",
-                en: "Connect the PC to the internet, check the proxy or the firewall, and try again.",
+                es: "Haz que el script exporte la pieza cada vez que corre, o declara una función con @model que la devuelva.",
+                en: "Make the script export the part every time it runs, or declare a function with @model that returns it.",
             ),
         );
     }
     CoreError::new(
-        ErrorCode::ProcessFailed,
+        ErrorCode::ValidationFailed,
         tr!(
-            es: "{what} falló (código {:?}): {}",
-            en: "{what} failed (code {:?}): {}",
-            out.code,
-            out.combined(),
+            es: "El script terminó sin construir ningún modelo.",
+            en: "The script finished without building any model.",
         ),
-        remedy,
+        tr!(
+            es: "Declara una función con @model que devuelva la pieza y llámala al final del script.",
+            en: "Declare a function with @model that returns the part, and call it at the end of the script.",
+        ),
     )
-}
-
-fn modified(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-fn is_updated(before: Option<SystemTime>, after: Option<SystemTime>) -> bool {
-    match (before, after) {
-        (None, Some(_)) => true,
-        (Some(b), Some(a)) => a > b,
-        _ => false,
-    }
-}
-
-fn interpret_dfm_output(output: &CadOutput) -> Result<(bool, Vec<String>), CoreError> {
-    if !output.success() && output.needs_network() {
-        return Err(cad_failed("cad threemf dfm", output, ""));
-    }
-    let mut findings = Vec::new();
-    for line in output
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-    {
-        if let Ok(val) = serde_json::from_str::<Value>(line) {
-            extract_dfm_json_findings(&val, &mut findings);
-        } else {
-            findings.push(line.to_string());
-        }
-    }
-
-    if findings.is_empty() && !output.stderr.trim().is_empty() {
-        findings.push(output.stderr.trim().to_string());
-    }
-
-    match output.code {
-        Some(0) => Ok((true, findings)),
-        Some(1) => {
-            if findings.is_empty() {
-                findings.push(tr!(
-                    es: "cad threemf dfm reportó un fallo de imprimibilidad.",
-                    en: "cad threemf dfm reported a printability failure.",
-                ));
-            }
-            Ok((false, findings))
-        }
-        Some(3) => {
-            if findings.is_empty() {
-                findings.push(tr!(
-                    es: "cad threemf dfm devolvió estado not_checked (código 3).",
-                    en: "cad threemf dfm returned the not_checked status (code 3).",
-                ));
-            }
-            Ok((false, findings))
-        }
-        _ => Err(cad_failed(
-            "cad threemf dfm",
-            output,
-            &tr!(
-                es: "Verifica los argumentos de DFM y que cad esté funcionando.",
-                en: "Check the DFM arguments and that cad is working.",
-            ),
-        )),
-    }
-}
-
-fn extract_dfm_json_findings(val: &Value, findings: &mut Vec<String>) {
-    if let Some(arr) = val.get("findings").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(msg) = item.as_str() {
-                findings.push(msg.to_string());
-            } else if let Some(msg) = item.get("message").and_then(Value::as_str) {
-                findings.push(msg.to_string());
-            } else {
-                findings.push(item.to_string());
-            }
-        }
-    }
-    if let Some(err) = val.get("error").and_then(Value::as_str)
-        && !err.is_empty()
-    {
-        findings.push(err.to_string());
-    }
 }
 
 const ROOT_MODEL_PATH: &str = "3D/3dmodel.model";
@@ -647,34 +574,31 @@ fn read_models(threemf_path: &Path) -> Result<HashMap<String, ParsedModel>, Core
         )
     })?;
 
+    let unreadable = |entry: &str, e: zip::result::ZipError| {
+        CoreError::new(
+            ErrorCode::ArchiveError,
+            tr!(
+                es: "Error al leer {entry} en 3MF: {e}",
+                en: "Could not read {entry} in the 3MF: {e}",
+            ),
+            tr!(
+                es: "El archivo está dañado o protegido: vuelve a exportarlo o a descargarlo.",
+                en: "The file is damaged or protected: export it or download it again.",
+            ),
+        )
+    };
     let mut models: HashMap<String, ParsedModel> = HashMap::new();
-    let entry_names: Vec<String> = (0..archive.len())
-        .filter_map(|i| {
-            archive
-                .by_index(i)
-                .ok()
-                .and_then(|e| e.name().ok().map(|s| s.into_owned()))
-        })
-        .collect();
-
-    for name in entry_names {
+    for index in 0..archive.len() {
+        let position = format!("#{}", index + 1);
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| unreadable(&position, e))?;
+        let name = entry
+            .name()
+            .map_err(|e| unreadable(&position, e))?
+            .into_owned();
         let normalized = normalize_zip_path(&name);
-        if normalized == ROOT_MODEL_PATH
-            || (normalized.starts_with("3D/Objects/") && normalized.ends_with(".model"))
-        {
-            let mut entry = archive.by_name(&name).map_err(|e| {
-                CoreError::new(
-                    ErrorCode::ArchiveError,
-                    tr!(
-                        es: "Error al leer {name} en 3MF: {e}",
-                        en: "Could not read {name} in the 3MF: {e}",
-                    ),
-                    tr!(
-                        es: "Revisa la integridad del paquete 3MF.",
-                        en: "Check that the 3MF package is not damaged.",
-                    ),
-                )
-            })?;
+        if normalized.ends_with(".model") {
             let mut xml = String::new();
             entry.read_to_string(&mut xml).map_err(|e| {
                 CoreError::new(
@@ -749,22 +673,22 @@ pub fn inspect_3mf_geometry(
     };
 
     for item in &top_items {
-        if let Some(obj) = root.objects.get(&item.object_id) {
-            if obj.mesh.is_some() || !obj.components.is_empty() {
-                object_count += 1;
-                object_names.push(
-                    obj.name
-                        .clone()
-                        .unwrap_or_else(|| format!("object_{}", obj.id)),
-                );
-            }
-            traverse_object(
-                &models,
-                ROOT_MODEL_PATH,
-                &item.object_id,
-                item.transform,
-                &mut HashSet::new(),
-                &mut |obj, mesh, transform, scale| accum.add(obj, mesh, transform, scale),
+        traverse_object(
+            &models,
+            ROOT_MODEL_PATH,
+            &item.object_id,
+            item.transform,
+            &mut HashSet::new(),
+            &mut |obj, mesh, transform, scale| accum.add(obj, mesh, transform, scale),
+        )?;
+        if let Some(obj) = root.objects.get(&item.object_id)
+            && (obj.mesh.is_some() || !obj.components.is_empty())
+        {
+            object_count += 1;
+            object_names.push(
+                obj.name
+                    .clone()
+                    .unwrap_or_else(|| format!("object_{}", obj.id)),
             );
         }
     }
@@ -878,7 +802,7 @@ pub(crate) fn read_placed_items(threemf_path: &Path) -> Result<Vec<PlacedItem>, 
                     raw.moved(&transform.map(|value| value * scale)),
                 ));
             },
-        );
+        )?;
         let mut transform = item.transform;
         for offset in &mut transform[9..] {
             *offset *= root.unit_scale_mm;
@@ -887,13 +811,13 @@ pub(crate) fn read_placed_items(threemf_path: &Path) -> Result<Vec<PlacedItem>, 
             .objects
             .get(&item.object_id)
             .and_then(|obj| obj.name.clone());
-        PlacedItem {
+        Ok(PlacedItem {
             name: name.unwrap_or_else(|| format!("object_{}", item.object_id)),
             transform,
             meshes,
-        }
+        })
     });
-    Ok(items.collect())
+    items.collect()
 }
 
 /// Recibe cada malla con su transformación y la escala de su modelo.
@@ -906,38 +830,63 @@ fn traverse_object(
     transform: [f64; 12],
     ancestors: &mut HashSet<(String, String)>,
     visit: &mut MeshVisitor<'_>,
-) {
+) -> Result<(), CoreError> {
     let key = (model_path.to_string(), object_id.to_string());
     if !ancestors.insert(key.clone()) {
-        return;
+        return Err(broken_reference(&tr!(
+            es: "el objeto {object_id} de {model_path} se contiene a sí mismo",
+            en: "the object {object_id} in {model_path} contains itself",
+        )));
     }
 
-    if let Some(model) = models.get(model_path)
-        && let Some(obj) = model.objects.get(object_id)
-    {
-        if let Some(ref mesh) = obj.mesh {
-            visit(obj, mesh, &transform, model.unit_scale_mm);
-        }
-
-        for comp in &obj.components {
-            let target_path = comp
-                .path
-                .as_deref()
-                .map(normalize_zip_path)
-                .unwrap_or_else(|| model_path.to_string());
-            let composed = compose_transform(&comp.transform, &transform);
-            traverse_object(
-                models,
-                &target_path,
-                &comp.object_id,
-                composed,
-                ancestors,
-                visit,
-            );
-        }
+    let model = models.get(model_path).ok_or_else(|| {
+        broken_reference(&tr!(
+            es: "usa la parte {model_path}, que no está en el archivo",
+            en: "it uses the part {model_path}, which is not in the file",
+        ))
+    })?;
+    let obj = model.objects.get(object_id).ok_or_else(|| {
+        broken_reference(&tr!(
+            es: "usa el objeto {object_id}, que no está en {model_path}",
+            en: "it uses the object {object_id}, which is not in {model_path}",
+        ))
+    })?;
+    if let Some(ref mesh) = obj.mesh {
+        visit(obj, mesh, &transform, model.unit_scale_mm);
+    }
+    for comp in &obj.components {
+        let target_path = comp
+            .path
+            .as_deref()
+            .map(normalize_zip_path)
+            .unwrap_or_else(|| model_path.to_string());
+        let composed = compose_transform(&comp.transform, &transform);
+        traverse_object(
+            models,
+            &target_path,
+            &comp.object_id,
+            composed,
+            ancestors,
+            visit,
+        )?;
     }
 
     ancestors.remove(&key);
+    Ok(())
+}
+
+fn broken_reference(problem: &str) -> CoreError {
+    CoreError::new(
+        ErrorCode::ArchiveError,
+        tr!(
+            es: "El .3mf está incompleto: {problem}. Faltaría una parte de la pieza.",
+            en: "The .3mf is incomplete: {problem}. A piece of the part would be missing.",
+        ),
+        tr!(
+            es: "Vuelve a exportar el modelo desde el programa donde se hizo.",
+            en: "Export the model again from the program where it was made.",
+        ),
+    )
 }
 
 fn parse_model_xml(xml: &str, path: &str) -> Result<ParsedModel, CoreError> {
@@ -961,7 +910,7 @@ fn parse_model_xml(xml: &str, path: &str) -> Result<ParsedModel, CoreError> {
                 match local {
                     "model" => {
                         if let Some(unit) = attr_value(e, "unit")? {
-                            unit_scale_mm = unit_to_mm(&unit);
+                            unit_scale_mm = unit_to_mm(&unit, path)?;
                         }
                     }
                     "object" => {
@@ -1109,7 +1058,7 @@ fn parse_component(
     e: &quick_xml::events::BytesStart<'_>,
     path: &str,
 ) -> Result<ComponentRef, CoreError> {
-    let object_id = attr_value(e, "objectid")?.unwrap_or_default();
+    let object_id = parse_object_id(e, path)?;
     let comp_path = attr_value_local(e, "path")?;
     let transform = match attr_value(e, "transform")? {
         Some(raw) => parse_transform(&raw, path)?,
@@ -1126,7 +1075,7 @@ fn parse_build_item(
     e: &quick_xml::events::BytesStart<'_>,
     path: &str,
 ) -> Result<BuildItem, CoreError> {
-    let object_id = attr_value(e, "objectid")?.unwrap_or_default();
+    let object_id = parse_object_id(e, path)?;
     let transform = match attr_value(e, "transform")? {
         Some(raw) => parse_transform(&raw, path)?,
         None => IDENTITY_TRANSFORM,
@@ -1134,6 +1083,15 @@ fn parse_build_item(
     Ok(BuildItem {
         object_id,
         transform,
+    })
+}
+
+fn parse_object_id(e: &quick_xml::events::BytesStart<'_>, path: &str) -> Result<String, CoreError> {
+    attr_value(e, "objectid")?.ok_or_else(|| {
+        broken_reference(&tr!(
+            es: "una referencia de {path} no dice a qué objeto apunta (falta objectid)",
+            en: "a reference in {path} does not say which object it points to (objectid is missing)",
+        ))
     })
 }
 
@@ -1221,16 +1179,28 @@ fn compose_transform(child: &[f64; 12], parent: &[f64; 12]) -> [f64; 12] {
     out
 }
 
-fn unit_to_mm(unit: &str) -> f64 {
-    match unit.trim().to_ascii_lowercase().as_str() {
+fn unit_to_mm(unit: &str, path: &str) -> Result<f64, CoreError> {
+    Ok(match unit.trim().to_ascii_lowercase().as_str() {
         "micron" => 0.001,
         "millimeter" => 1.0,
         "centimeter" => 10.0,
         "inch" => 25.4,
         "foot" => 304.8,
         "meter" => 1000.0,
-        _ => 1.0,
-    }
+        _ => {
+            return Err(CoreError::new(
+                ErrorCode::ArchiveError,
+                tr!(
+                    es: "El .3mf usa una unidad de medida desconocida en {path}: '{unit}'. La pieza saldría con otro tamaño.",
+                    en: "The .3mf uses an unknown unit of measurement in {path}: '{unit}'. The part would come out in another size.",
+                ),
+                tr!(
+                    es: "Vuelve a exportar el modelo en milímetros.",
+                    en: "Export the model again in millimeters.",
+                ),
+            ));
+        }
+    })
 }
 
 fn normalize_zip_path(raw: &str) -> String {
@@ -1324,9 +1294,14 @@ fn attr_value_local(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cad_server::tests::FakeCad;
+    use crate::cad_cli::CadOutput;
+    use crate::cad_server::tests::{FakeCad, Worker, turn_on_with};
+    use crate::cad_watch::WATCH_PREFIX;
     use crate::cad_watch::tests::{ARMED, BROKEN};
+    use crate::job::STAGE_PREFIX;
     use crate::lang::{Language, use_in_this_thread};
+    use crate::prepare::CAD_FIRST_USE_MB;
+    use crate::temp_dirs::TrackedDir;
     use std::io::Write;
     use tempfile::TempDir;
     use zip::ZipWriter;
@@ -1594,7 +1569,7 @@ mod tests {
         ] {
             let _language = use_in_this_thread(language);
             for err in [
-                interpret_dfm_output(&dfm).unwrap_err(),
+                dfm::read_report(&dfm).unwrap_err(),
                 cad_failed("cad run", &run, "Revisa el script."),
             ] {
                 assert_eq!(err.code, ErrorCode::ProcessFailed);
@@ -1617,26 +1592,39 @@ mod tests {
         let cad = FakeCad::new();
         let script = cad.root.path().join("caja.py");
         fs::write(&script, "x").unwrap();
-        let out = cad.root.path().join("out");
-        let layout = JobLayout::create(&out, "caja").unwrap();
-        fs::write(&layout.cad_3mf, "anterior").unwrap();
-        let session = cad.session().await;
-        let err = build_with_server(
-            &cad.toolchain,
-            &layout,
-            &script,
-            &request(&script, &out),
-            session.watch(),
-        )
-        .await
-        .unwrap_err();
-        session.close().await.unwrap();
+        let req = request(&script, &cad.root.path().join("out"));
+        let dir = req.output_dir.join("caja");
+        let model = dir.join("caja.cad.3mf");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&model, "anterior").unwrap();
+        let err = deliver(&cad, &req).await.unwrap_err();
 
         assert!(err.message.contains("token=***"), "{err}");
         assert!(!err.message.contains("s3cr3t"), "{err}");
         assert!(!cad.is_on());
-        assert_eq!(fs::read_to_string(&layout.cad_3mf).unwrap(), "anterior");
-        assert_eq!(fs::read_dir(&layout.dir).unwrap().count(), 1, "sin restos");
+        assert_eq!(fs::read_to_string(&model).unwrap(), "anterior");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "sin restos");
+    }
+
+    /// Como `build_and_validate_script`, con el servidor del `cad` de mentira.
+    async fn deliver(
+        cad: &FakeCad,
+        req: &ModelBuildRequest,
+    ) -> Result<ModelValidationReport, CoreError> {
+        let mut job = JobLease::open(&req.output_dir, &req.job_name)?;
+        let session = cad.session().await;
+        let built = build_with_server(
+            &cad.toolchain,
+            &mut job,
+            &req.script_path,
+            req,
+            session.watch(),
+        )
+        .await;
+        session.close().await.unwrap();
+        let report = built?;
+        job.publish().await?;
+        Ok(report)
     }
 
     fn request(script: &Path, out: &Path) -> ModelBuildRequest {
@@ -1685,12 +1673,12 @@ mod tests {
     }
 
     #[test]
-    fn copies_inside_one_item_all_count_and_a_cycle_ends() {
+    fn copies_inside_one_item_all_count() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("copias.3mf");
         let block = boxes_object(1, &[([0.0; 3], [10.0; 3], false)]);
         let xml = format!(
-            r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{block}<object id="2"><components><component objectid="1"/><component objectid="1" transform="1 0 0 0 1 0 0 0 1 30 0 0"/><component objectid="2"/></components></object></resources><build><item objectid="2"/></build></model>"#
+            r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{block}<object id="2"><components><component objectid="1"/><component objectid="1" transform="1 0 0 0 1 0 0 0 1 30 0 0"/></components></object></resources><build><item objectid="2"/></build></model>"#
         );
         write_synthetic_3mf(&path, &xml, &[]);
 
@@ -1698,6 +1686,80 @@ mod tests {
         assert_eq!(report.body_count, 2);
         assert_eq!(report.bounds_mm, Some([40.0, 10.0, 10.0]));
         assert_eq!(read_placed_items(&path).unwrap()[0].meshes.len(), 2);
+    }
+
+    #[test]
+    fn a_3mf_with_a_missing_reference_is_an_error_and_not_a_smaller_part() {
+        let _language = use_in_this_thread(Language::Es);
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("roto.3mf");
+        let block = boxes_object(1, &[([0.0; 3], [10.0; 3], false)]);
+        let model = |unit: &str, objects: &str, items: &str| {
+            format!(
+                r#"<model {unit} xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"><resources>{block}{objects}</resources><build><item objectid="1"/>{items}</build></model>"#
+            )
+        };
+        let parent = |component: &str| {
+            format!(
+                r#"<object id="2"><components><component objectid="1"/>{component}</components></object>"#
+            )
+        };
+        let mm = r#"unit="millimeter""#;
+        let second = r#"<item objectid="2"/>"#;
+        for (xml, reason) in [
+            (model(mm, "", r#"<item objectid="7"/>"#), "7"),
+            (model(mm, "", "<item/>"), "objectid"),
+            (
+                model(mm, &parent(r#"<component objectid="9"/>"#), second),
+                "9",
+            ),
+            (
+                model(
+                    mm,
+                    &parent(r#"<component p:path="/3D/Objects/falta.model" objectid="1"/>"#),
+                    second,
+                ),
+                "3D/Objects/falta.model",
+            ),
+            (
+                model(mm, &parent(r#"<component objectid="2"/>"#), second),
+                "2",
+            ),
+            (model(r#"unit="parsec""#, "", ""), "parsec"),
+        ] {
+            write_synthetic_3mf(&path, &xml, &[]);
+            let printer = PrinterSpec::bambu_p2s_default();
+            for err in [
+                inspect_3mf_geometry(&path, &printer).map(drop).unwrap_err(),
+                read_placed_items(&path).map(drop).unwrap_err(),
+            ] {
+                assert_eq!(err.code, ErrorCode::ArchiveError, "{err}");
+                assert!(err.message.contains(reason), "{reason}: {err}");
+            }
+        }
+
+        write_synthetic_3mf(&path, &model("", "", ""), &[]);
+        let report = inspect_3mf_geometry(&path, &PrinterSpec::bambu_p2s_default()).unwrap();
+        assert_eq!(
+            report.bounds_mm,
+            Some([10.0; 3]),
+            "sin unidad son milímetros"
+        );
+    }
+
+    #[test]
+    fn a_damaged_entry_of_the_3mf_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("roto.3mf");
+        write_four_bodies(&path);
+        let mut bytes = fs::read(&path).unwrap();
+        let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let offset_at = central + 42;
+        bytes[offset_at..offset_at + 4].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        let err = inspect_3mf_geometry(&path, &PrinterSpec::bambu_p2s_default()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ArchiveError);
+        assert!(!err.message.contains("does not contain"), "{err}");
     }
 
     const BUILT: &str = "built caja.py::caja cold in 1.53s: bodies none; 7 misses, 0 hits\r\n  id: d23f0824-128b-5f33-ac5c-7fd0a6a3a450\r\n";
@@ -1710,19 +1772,21 @@ mod tests {
         adjust: impl FnOnce(&mut ModelBuildRequest),
     ) -> Result<ModelValidationReport, CoreError> {
         cad.prepare_run(output, watched);
-        write_four_bodies(&cad.root.path().join("pieza.3mf"));
+        let part = cad.root.path().join("pieza.3mf");
+        if !part.exists() {
+            write_four_bodies(&part);
+        }
         let script = cad.root.path().join("caja.py");
         fs::write(&script, "x").unwrap();
         let mut req = request(&script, &cad.root.path().join("out"));
         adjust(&mut req);
-        let layout = JobLayout::create(&req.output_dir, &req.job_name).unwrap();
-        let session = cad.session().await;
-        let built =
-            build_with_server(&cad.toolchain, &layout, &script, &req, session.watch()).await;
-        session.close().await.unwrap();
+        let built = deliver(cad, &req).await;
         let state = fs::read_dir(cad.root.path().join("state")).unwrap();
         assert!(
-            state.flatten().all(|entry| entry.path().is_file()),
+            state.flatten().all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(WATCH_PREFIX)),
             "la carpeta de la vigilancia se borra"
         );
         built
@@ -1769,13 +1833,48 @@ mod tests {
         fs::remove_file(cad.root.path().join("run.txt")).unwrap();
         let script = cad.root.path().join("caja.py");
         let req = request(&script, &cad.root.path().join("out"));
-        let layout = JobLayout::create(&req.output_dir, &req.job_name).unwrap();
-        let session = cad.session().await;
-        let err = build_with_server(&cad.toolchain, &layout, &script, &req, session.watch())
-            .await
-            .unwrap_err();
-        session.close().await.unwrap();
+        let err = deliver(&cad, &req).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationFailed, "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_folder_a_dead_job_was_using_is_cleaned_once_its_worker_is_stopped() {
+        let mut kept = Vec::new();
+        for dead_job in ["caja", "otra"] {
+            let cad = FakeCad::new();
+            let state = cad.root.path().join("state");
+            let job_dir = cad.root.path().join("out").join(dead_job);
+            for dir in [&state, &job_dir] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let stage = TrackedDir::create(STAGE_PREFIX, &job_dir).unwrap();
+            let watch = TrackedDir::create_in(&state, WATCH_PREFIX, &state).unwrap();
+            let mut worker = Worker::start_in(stage.path());
+            worker.is_watched_from(watch.path());
+            turn_on_with(&cad, &[(&worker, true)]);
+            assert!(worker.is_alive(), "ya tiene abierta su carpeta");
+            let left_behind = stage.path().to_path_buf();
+            stage.abandon();
+            watch.abandon();
+
+            cad.prepare_run(BUILT, ARMED);
+            write_four_bodies(&cad.root.path().join("pieza.3mf"));
+            let out = cad.root.path().join("out");
+            let mut job = JobLease::open(&out, "caja").unwrap();
+            let script = job.save_script("x").unwrap();
+            let session = cad.session().await;
+            let req = request(&script, &out);
+            build_with_server(&cad.toolchain, &mut job, &script, &req, session.watch())
+                .await
+                .unwrap();
+            let delivered = job.current(&job.layout().script_py);
+            assert!(delivered.is_file(), "lo del trabajo en curso no se limpia");
+            assert!(!worker.is_alive());
+            if left_behind.exists() {
+                kept.push(dead_job);
+            }
+        }
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     #[tokio::test]
@@ -1792,8 +1891,7 @@ mod tests {
             (exported, only_the_worker),
         ] {
             let cad = FakeCad::new();
-            fs::create_dir_all(cad.root.path().join("out").join("caja")).unwrap();
-            write_four_bodies(&cad.root.path().join("out").join("caja").join("caja.3mf"));
+            write_four_bodies(&cad.written_by_the_script().join("caja.3mf"));
             let err = build(&cad, output, watched, |_| {}).await.unwrap_err();
             assert_eq!(err.code, ErrorCode::ValidationFailed, "{output}: {err}");
             if output != reused {
@@ -1801,6 +1899,102 @@ mod tests {
                 assert!(report.passed, "{output}: {report:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_3mf_from_before_this_run_is_never_accepted() {
+        let _language = use_in_this_thread(Language::Es);
+        let cad = FakeCad::new();
+        let dir = cad.root.path().join("out").join("caja");
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("caja.3mf");
+        write_four_bodies(&old);
+        let announced = format!("{}\n", old.display());
+        for output in ["caja.3mf\n", announced.as_str(), "listo\n"] {
+            let err = build(&cad, output, ARMED, |_| {}).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationFailed, "{output}");
+            let is_old = err.message.contains("antes de esta corrida");
+            assert_eq!(is_old, output == announced, "{err}");
+            assert!(!dir.join("caja.cad.3mf").exists());
+        }
+
+        write_four_bodies(&cad.written_by_the_script().join("caja.3mf"));
+        for output in ["caja.3mf\n", "listo\n"] {
+            let report = build(&cad, output, ARMED, |_| {}).await.unwrap();
+            assert!(report.passed, "{output}: {report:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_mesh_or_a_failed_print_check_rejects_the_model() {
+        let _language = use_in_this_thread(Language::Es);
+        let cad = FakeCad::new();
+        let report = build(&cad, BUILT, ARMED, |_| {}).await.unwrap();
+        assert!(report.passed, "{report:?}");
+
+        let thin = r#"{"findings": [{"severity": "error", "code": "printing.wall_supported", "message": "thin", "location": "mesh", "hint": "x", "value": 0.2, "limit": 0.8}]}"#;
+        let not_checked = r#"{"error": "mesh is not watertight", "findings": []}"#;
+        for (code, answer, finding) in [
+            (1, thin, "0.8 mm"),
+            (3, not_checked, "mesh is not watertight"),
+        ] {
+            cad.prepare_dfm(code, answer);
+            let report = build(&cad, BUILT, ARMED, |_| {}).await.unwrap();
+            assert!(!report.passed, "código {code}");
+            assert!(report.findings[0].contains(finding), "{report:?}");
+        }
+
+        cad.prepare_dfm(0, r#"{"findings": []}"#);
+        let xml = r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="9" y="0" z="0"/><vertex x="0" y="9" z="0"/><vertex x="0" y="0" z="9"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/><triangle v1="1" v2="2" v3="3"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#;
+        write_synthetic_3mf(&cad.root.path().join("pieza.3mf"), xml, &[]);
+        let report = build(&cad, BUILT, ARMED, |_| {}).await.unwrap();
+        assert!(!report.passed);
+        assert!(report.fits_bed);
+        assert_eq!(report.findings.len(), 1, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_new_model_retires_the_previous_delivery_and_leaves_its_verdict() {
+        let cad = FakeCad::new();
+        let dir = cad.root.path().join("out").join("caja");
+        fs::create_dir_all(&dir).unwrap();
+        let from_before = ["caja.3mf", "caja.gcode.3mf", "manifest.json", "caja.py"];
+        for name in from_before {
+            fs::write(dir.join(name), "anterior").unwrap();
+        }
+        fs::write(cad.written_by_the_script().join("caja.step"), "extra").unwrap();
+        let report = build(&cad, BUILT, ARMED, |req| req.expected_bodies = Some(1))
+            .await
+            .unwrap();
+        assert!(!report.passed);
+
+        let mut delivered: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        delivered.sort();
+        assert_eq!(
+            delivered,
+            [
+                "caja.cad.3mf",
+                "caja.front.png",
+                "caja.png",
+                "caja.py",
+                "caja.right.png",
+                "caja.step",
+                "caja.top.png",
+                "validation.json"
+            ]
+        );
+        assert_eq!(fs::read(dir.join("caja.py")).unwrap(), b"anterior");
+        let verdict = fs::read_to_string(dir.join("validation.json")).unwrap();
+        let verdict: serde_json::Value = serde_json::from_str(&verdict).unwrap();
+        assert_eq!(verdict["passed"], false);
+        assert_eq!(verdict["findings"], serde_json::json!(report.findings));
+        assert_eq!(
+            verdict["sha256"],
+            sha256_of(&dir.join("caja.cad.3mf")).unwrap()
+        );
     }
 
     const BROKEN_CAT: &str = include_str!("../tests/fixtures/gato_defectuoso.py");
@@ -1815,7 +2009,10 @@ note.write_text('{"event": "armed", "worker": true}\n', encoding="utf-8")
     async fn the_cat_that_lost_its_body_is_stopped_by_each_defense_alone() {
         let _language = use_in_this_thread(Language::Es);
         let toolchain = ToolchainPaths::discover_cad().unwrap();
-        let root = Builder::new().prefix("Íñigo Peña gato ").tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("Íñigo Peña gato ")
+            .tempdir()
+            .unwrap();
         let build = async |name: &str, source: &str, passive: bool| {
             let script = root.path().join(format!("{name}.py"));
             fs::write(&script, source).unwrap();
@@ -1828,17 +2025,19 @@ note.write_text('{"event": "armed", "worker": true}\n', encoding="utf-8")
             if !passive {
                 return build_and_validate_script(&toolchain, &req).await;
             }
-            let layout = JobLayout::create(&req.output_dir, &req.job_name).unwrap();
-            let watch = CadWatch::with_module(root.path(), PASSIVE_WATCH).unwrap();
-            let session = CadServerSession::open(&toolchain).await.unwrap();
-            let built = build_with_server(&toolchain, &layout, &script, &req, &watch).await;
-            session.close().await.unwrap();
+            let mut job = JobLease::open(&req.output_dir, &req.job_name)?;
+            let watch = CadWatch::with_module(root.path(), PASSIVE_WATCH)?;
+            let session = CadServerSession::open(&toolchain).await?;
+            let built = build_with_server(&toolchain, &mut job, &script, &req, &watch).await;
+            session.close().await?;
             built
         };
 
         let stopped = build("vigilado", BROKEN_CAT, false).await.unwrap_err();
         assert_eq!(stopped.code, ErrorCode::ValidationFailed, "{stopped}");
         assert!(stopped.message.contains("línea 10"), "{stopped}");
+        // La superficie también queda rota: sin mirar el motivo, no se sabría si se midió el volumen.
+        assert!(stopped.message.contains("fuera de lo posible"), "{stopped}");
         assert!(!root.path().join("vigilado/vigilado.cad.3mf").exists());
 
         let rejected = build("medido", BROKEN_CAT, true).await.unwrap();

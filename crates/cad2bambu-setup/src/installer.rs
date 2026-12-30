@@ -1,11 +1,12 @@
 use cad2bambu_core::tr;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::AgentClientKind;
-use crate::preflight::{CommandOutput, PreflightReport, client_install_spec};
-use crate::process::{describe_limit, run_powershell};
+use crate::preflight::{CommandOutput, PreflightReport, client_install_spec, run_setup_again};
+use crate::process::{describe_exit, describe_limit, run_powershell};
 
 /// Bambu Studio y cad descargan cientos de MB: el margen cubre una conexión lenta.
 pub const INSTALL_STEP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -60,34 +61,7 @@ impl InstallPlan {
                     selected_clients.to_vec()
                 };
 
-                for kind in target_clients {
-                    let spec = client_install_spec(&kind);
-                    let mut client_steps = vec![tr!(
-                        es: "Ejecuta: {} (web oficial: {})",
-                        en: "Run: {} (official website: {})",
-                        spec.auto_install_cmd,
-                        spec.official_url,
-                    )];
-                    if let Some(fallback) = spec.fallback_cmd {
-                        client_steps.push(tr!(
-                            es: "Comando alternativo: {fallback}",
-                            en: "Alternative command: {fallback}",
-                        ));
-                    }
-                    client_steps.push(
-                        tr!(
-                            es: "Inicia sesión con tu cuenta en el cliente y reinicia la app de escritorio si estaba en la bandeja.",
-                            en: "Sign in to the client with your account and, if the desktop app was in the system tray, restart it.",
-                        ),
-                    );
-                    steps.push(InstallStep {
-                        id: format!("agent_client_{:?}", kind),
-                        title: spec.display_name.into(),
-                        command: spec.auto_install_cmd.into(),
-                        official_url: spec.official_url.into(),
-                        manual_steps: client_steps,
-                    });
-                }
+                steps.extend(target_clients.iter().map(client_step));
                 continue;
             }
 
@@ -121,17 +95,67 @@ impl InstallPlan {
             manual_only_guides,
         }
     }
+
+    /// Lo que falta según una revisión hecha después de instalar. Manda la revisión y no el código de
+    /// salida: winget también falla cuando el programa ya estaba.
+    pub fn into_missing(
+        self,
+        attempted: &[InstallStep],
+        failures: &StepFailures,
+    ) -> Vec<ManualGuideEntry> {
+        let steps = self.steps.into_iter().map(|step| ManualGuideEntry {
+            id: step.id,
+            title: step.title,
+            official_url: step.official_url,
+            manual_steps: step.manual_steps,
+            failure_reason: None,
+        });
+        let mut missing: Vec<_> = steps.chain(self.manual_only_guides).collect();
+        for guide in &mut missing {
+            let was_attempted = attempted.iter().any(|step| step.id == guide.id);
+            guide.failure_reason = failures.get(&guide.id).cloned().or_else(|| {
+                was_attempted.then(|| {
+                    tr!(
+                        es: "su instalador terminó sin error, pero todavía no aparece en tu PC",
+                        en: "its installer finished without errors, but it does not show up on your PC yet",
+                    )
+                })
+            });
+        }
+        missing
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstallReport {
-    pub executed: bool,
-    pub succeeded: bool,
-    pub executed_step_ids: Vec<String>,
-    pub failed_step_id: Option<String>,
-    pub error_message: Option<String>,
-    pub guides: Vec<ManualGuideEntry>,
+pub fn client_step(client: &AgentClientKind) -> InstallStep {
+    let spec = client_install_spec(client);
+    let mut manual_steps = vec![tr!(
+        es: "Ejecuta: {} (web oficial: {})",
+        en: "Run: {} (official website: {})",
+        spec.auto_install_cmd,
+        spec.official_url,
+    )];
+    if let Some(fallback) = spec.fallback_cmd {
+        manual_steps.push(tr!(
+            es: "Comando alternativo: {fallback}",
+            en: "Alternative command: {fallback}",
+        ));
+    }
+    manual_steps.push(tr!(
+        es: "Abre la app e inicia sesión con tu cuenta.",
+        en: "Open the app. Sign in with your account.",
+    ));
+    manual_steps.push(run_setup_again());
+    InstallStep {
+        id: client.option_name().into(),
+        title: spec.display_name.into(),
+        command: spec.auto_install_cmd.into(),
+        official_url: spec.official_url.into(),
+        manual_steps,
+    }
 }
+
+/// Por qué falló cada paso, por su id.
+pub type StepFailures = BTreeMap<String, String>;
 
 pub trait CommandRunner: Send + Sync {
     fn run_shell_command(&self, command: &str) -> Result<CommandOutput, String>;
@@ -142,49 +166,18 @@ pub struct WindowsCommandRunner;
 
 impl CommandRunner for WindowsCommandRunner {
     fn run_shell_command(&self, command: &str) -> Result<CommandOutput, String> {
-        run_powershell(command, INSTALL_STEP_TIMEOUT)
+        // PowerShell sale con 1 ante cualquier error, y el código propio de winget dice qué hacer.
+        let script = format!(
+            "{command}; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}"
+        );
+        run_powershell(&script, INSTALL_STEP_TIMEOUT)
     }
 }
 
-pub fn run_auto_install(plan: &InstallPlan, user_confirmed: bool) -> InstallReport {
-    let runner = WindowsCommandRunner;
-    run_auto_install_with_runner(plan, user_confirmed, &runner)
-}
-
-pub fn run_auto_install_with_runner(
-    plan: &InstallPlan,
-    user_confirmed: bool,
-    runner: &dyn CommandRunner,
-) -> InstallReport {
-    if !user_confirmed {
-        let mut guides: Vec<ManualGuideEntry> = plan
-            .steps
-            .iter()
-            .map(|step| ManualGuideEntry {
-                id: step.id.clone(),
-                title: step.title.clone(),
-                official_url: step.official_url.clone(),
-                manual_steps: step.manual_steps.clone(),
-                failure_reason: None,
-            })
-            .collect();
-        guides.extend(plan.manual_only_guides.clone());
-
-        return InstallReport {
-            executed: false,
-            succeeded: false,
-            executed_step_ids: Vec::new(),
-            failed_step_id: None,
-            error_message: Some(tr!(
-                es: "Autoinstalación no confirmada por el usuario; no se ejecutó ningún comando.",
-                en: "Automatic installation was not confirmed; no command was run.",
-            )),
-            guides,
-        };
-    }
-
-    let mut executed_step_ids = Vec::new();
-    for (idx, step) in plan.steps.iter().enumerate() {
+/// Intenta todos los pasos: si uno falla, los demás se instalan igual.
+pub fn run_steps(steps: &[InstallStep], runner: &dyn CommandRunner) -> StepFailures {
+    let mut failures = StepFailures::new();
+    for step in steps {
         eprintln!(
             "{}",
             tr!(
@@ -194,90 +187,50 @@ pub fn run_auto_install_with_runner(
                 describe_limit(INSTALL_STEP_TIMEOUT),
             )
         );
-        let result = runner.run_shell_command(&step.command);
-        match result {
-            Ok(out) if out.success => {
-                executed_step_ids.push(step.id.clone());
-            }
-            Ok(out) => {
-                let err_msg = tr!(
-                    es: "El instalador '{}' falló (código {:?}): {}",
-                    en: "The installer for '{}' failed (code {:?}): {}",
-                    step.title,
-                    out.status_code,
-                    first_non_empty(&out.stderr, &out.stdout),
-                );
-                let mut guides = vec![ManualGuideEntry {
-                    id: step.id.clone(),
-                    title: step.title.clone(),
-                    official_url: step.official_url.clone(),
-                    manual_steps: step.manual_steps.clone(),
-                    failure_reason: Some(err_msg.clone()),
-                }];
-                for remaining in &plan.steps[idx + 1..] {
-                    guides.push(ManualGuideEntry {
-                        id: remaining.id.clone(),
-                        title: remaining.title.clone(),
-                        official_url: remaining.official_url.clone(),
-                        manual_steps: remaining.manual_steps.clone(),
-                        failure_reason: None,
-                    });
-                }
-                guides.extend(plan.manual_only_guides.clone());
-
-                return InstallReport {
-                    executed: true,
-                    succeeded: false,
-                    executed_step_ids,
-                    failed_step_id: Some(step.id.clone()),
-                    error_message: Some(err_msg),
-                    guides,
-                };
-            }
-            Err(err) => {
-                let err_msg = tr!(
-                    es: "No se pudo ejecutar el instalador '{}': {err}",
-                    en: "Could not run the installer for '{}': {err}",
-                    step.title,
-                );
-                let mut guides = vec![ManualGuideEntry {
-                    id: step.id.clone(),
-                    title: step.title.clone(),
-                    official_url: step.official_url.clone(),
-                    manual_steps: step.manual_steps.clone(),
-                    failure_reason: Some(err_msg.clone()),
-                }];
-                for remaining in &plan.steps[idx + 1..] {
-                    guides.push(ManualGuideEntry {
-                        id: remaining.id.clone(),
-                        title: remaining.title.clone(),
-                        official_url: remaining.official_url.clone(),
-                        manual_steps: remaining.manual_steps.clone(),
-                        failure_reason: None,
-                    });
-                }
-                guides.extend(plan.manual_only_guides.clone());
-
-                return InstallReport {
-                    executed: true,
-                    succeeded: false,
-                    executed_step_ids,
-                    failed_step_id: Some(step.id.clone()),
-                    error_message: Some(err_msg),
-                    guides,
-                };
-            }
-        }
+        let why = match runner.run_shell_command(&step.command) {
+            Ok(out) if out.success => continue,
+            Ok(out) => explain_failure(&out),
+            Err(why) => why,
+        };
+        failures.insert(step.id.clone(), why);
     }
+    failures
+}
 
-    InstallReport {
-        executed: true,
-        succeeded: plan.manual_only_guides.is_empty(),
-        executed_step_ids,
-        failed_step_id: None,
-        error_message: None,
-        guides: plan.manual_only_guides.clone(),
+fn explain_failure(out: &CommandOutput) -> String {
+    let exit = describe_exit(out.status_code);
+    match out.status_code.and_then(winget_reason) {
+        Some(reason) => format!("{reason} ({exit})"),
+        None => format!("{exit}. {}", first_non_empty(&out.stderr, &out.stdout)),
     }
+}
+
+/// https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-manager/winget/returnCodes.md
+fn winget_reason(code: i32) -> Option<String> {
+    Some(match code.cast_unsigned() {
+        0x8A15_002B | 0x8A15_0061 | 0x8A15_010D => tr!(
+            es: "ya hay una versión instalada; ábrela y actualízala desde el propio programa, o desinstálala y repite",
+            en: "a version is already installed; open it and update it from the program itself, or uninstall it and try again",
+        ),
+        0x8A15_0109..=0x8A15_010B => tr!(
+            es: "Windows necesita reiniciarse; reinícialo y repite",
+            en: "Windows needs to restart; restart it and try again",
+        ),
+        0x8A15_0102 => tr!(
+            es: "hay otra instalación en curso; espera a que termine y repite",
+            en: "another installation is in progress; wait for it to finish and try again",
+        ),
+        0x8A15_0107 => tr!(
+            es: "no hay conexión a internet; conéctate y repite",
+            en: "there is no internet connection; connect and try again",
+        ),
+        0x8A15_010C => tr!(es: "se canceló la instalación", en: "the installation was canceled"),
+        0x8A15_003A | 0x8A15_010F => tr!(
+            es: "una norma de tu organización lo impide; pregunta a quien administra esta PC",
+            en: "a rule of your organization blocks it; ask whoever manages this PC",
+        ),
+        _ => return None,
+    })
 }
 
 fn first_non_empty(stderr: &str, stdout: &str) -> String {

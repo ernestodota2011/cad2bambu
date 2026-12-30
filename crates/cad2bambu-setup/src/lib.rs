@@ -18,6 +18,29 @@ pub enum AgentClientKind {
     AgyCli,
 }
 
+impl AgentClientKind {
+    pub const ALL: [Self; 6] = [
+        Self::ClaudeDesktop,
+        Self::ClaudeCli,
+        Self::OpenAiDesktop,
+        Self::CodexCli,
+        Self::AntigravityDesktop,
+        Self::AgyCli,
+    ];
+
+    /// El nombre que usan `setup --clients` y el instalador de Windows.
+    pub fn option_name(&self) -> &'static str {
+        match self {
+            Self::ClaudeDesktop => "claude-desktop",
+            Self::ClaudeCli => "claude-cli",
+            Self::OpenAiDesktop => "chatgpt-desktop",
+            Self::CodexCli => "codex-cli",
+            Self::AntigravityDesktop => "antigravity-desktop",
+            Self::AgyCli => "agy-cli",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckItem {
     pub id: String,

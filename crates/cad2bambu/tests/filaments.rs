@@ -147,10 +147,7 @@ fn convert_rejects_twenty_one_colors_before_looking_for_the_programs() {
         );
         assert_eq!(out.status.code(), Some(1));
         let error = text(out.stderr);
-        assert!(
-            error.contains("[InvalidInput]") && error.contains(message),
-            "{error}"
-        );
+        assert!(error.contains(message), "{error}");
     }
 }
 

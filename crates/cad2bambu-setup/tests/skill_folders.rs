@@ -75,7 +75,7 @@ impl Profile {
     }
 
     fn register(&self, clients: &[AgentClientKind]) -> McpRegistrationReport {
-        register_mcp_for_clients(&self.targets(), clients, &self.at("cad2bambu.exe")).unwrap()
+        register_mcp_for_clients(&self.targets(), clients, &self.at("cad2bambu.exe"))
     }
 
     fn unregister(&self) -> McpRemovalReport {

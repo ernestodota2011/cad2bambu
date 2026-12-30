@@ -4,7 +4,9 @@ pub const SCRIPT: &str = "installer/cad2bambu.iss";
 pub const ORCA_DIR_VAR: &str = "CAD2BAMBU_ORCA_DIR";
 pub const UV_EXE_VAR: &str = "CAD2BAMBU_UV_EXE";
 pub const ISCC_VAR: &str = "CAD2BAMBU_ISCC";
+pub const CAD_EXE_VAR: &str = "CAD2BAMBU_CAD_EXE";
 pub const UV_VERSION: &str = "0.14.0";
+pub const CAD_VERSION: &str = "0.11.30";
 const ORCA_FILES: &[&str] = &["orca-slicer.exe", "vcruntime140.dll", "LICENSE.txt"];
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -13,6 +15,7 @@ type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 pub struct Sources {
     pub orca_dir: PathBuf,
     pub uv_exe: PathBuf,
+    pub cad_exe: PathBuf,
 }
 
 pub fn sources(env: Env) -> Result<Sources, String> {
@@ -33,12 +36,21 @@ pub fn sources(env: Env) -> Result<Sources, String> {
             }
         }
     }
-    let uv_exe = source_path(env, UV_EXE_VAR, "el uv.exe 0.14.0 oficial", &mut missing);
-    if let Some(exe) = uv_exe.as_ref().filter(|exe| !exe.is_file()) {
-        missing.push(format!("{UV_EXE_VAR}: no existe {}", exe.display()));
-    }
-    match (orca_dir, uv_exe) {
-        (Some(orca_dir), Some(uv_exe)) if missing.is_empty() => Ok(Sources { orca_dir, uv_exe }),
+    let mut program = |var: &str, what: &str| {
+        let exe = source_path(env, var, what, &mut missing)?;
+        if !exe.is_file() {
+            missing.push(format!("{var}: no existe {}", exe.display()));
+        }
+        Some(exe)
+    };
+    let uv_exe = program(UV_EXE_VAR, "uv.exe 0.14.0, el oficial");
+    let cad_exe = program(CAD_EXE_VAR, "cad.exe 0.11.30, el que instala setup");
+    match (orca_dir, uv_exe, cad_exe) {
+        (Some(orca_dir), Some(uv_exe), Some(cad_exe)) if missing.is_empty() => Ok(Sources {
+            orca_dir,
+            uv_exe,
+            cad_exe,
+        }),
         _ => Err(missing.join("\n")),
     }
 }
@@ -52,15 +64,71 @@ fn source_path(env: Env, var: &str, what: &str, missing: &mut Vec<String>) -> Op
     path
 }
 
-pub fn check_uv_version(reported: &str) -> Result<(), String> {
-    if reported.split_whitespace().nth(1) == Some(UV_VERSION) {
+/// `reported` es lo que responde el programa a `--version`.
+pub fn check_version(var: &str, expected: &str, reported: &str) -> Result<(), String> {
+    if reported.split_whitespace().nth(1) == Some(expected) {
         Ok(())
     } else {
         Err(format!(
-            "{UV_EXE_VAR} debe ser uv {UV_VERSION} (detectado: {})",
+            "{var} debe ser la versión {expected} (detectado: {})",
             reported.trim()
         ))
     }
+}
+
+/// Las pruebas marcadas con `#[ignore]` porque usan los programas de verdad. El aviso de Windows queda
+/// fuera: solo comprueba algo si además se define su variable.
+pub const REAL_TOOL_TESTS: &[&str] = &[
+    "test",
+    "--locked",
+    "--package",
+    "cad2bambu-core",
+    "--lib",
+    "--",
+    "--ignored",
+    "--test-threads=1",
+    "--skip",
+    "real_toast_is_recorded_by_windows",
+];
+
+/// Instalan, actualizan y desinstalan en carpetas temporales, con otra identidad.
+pub const INSTALLER_TESTS: &[&str] = &[
+    "test",
+    "--locked",
+    "--package",
+    "cad2bambu-setup",
+    "--test",
+    "windows_installer",
+    "--",
+    "--ignored",
+];
+
+/// `cargo test` también termina bien cuando no encuentra ninguna prueba.
+pub fn check_installer_ran(report: &str) -> Result<(), String> {
+    if report
+        .lines()
+        .any(|line| line.starts_with("test ") && line.ends_with("... ok"))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "no corrió ninguna prueba de instalación:\n{report}"
+        ))
+    }
+}
+
+/// Lo mismo, con cada programa de verdad.
+pub fn check_real_tools_ran(report: &str) -> Result<(), String> {
+    for (module, tools) in [("cad", "cad"), ("converter", "Bambu Studio y OrcaSlicer")] {
+        let prefix = format!("test {module}::");
+        let passed = |line: &str| line.starts_with(&prefix) && line.ends_with("... ok");
+        if !report.lines().any(passed) {
+            return Err(format!(
+                "no corrió ninguna prueba con {tools} de verdad:\n{report}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn find_iscc(env: Env, exists: &dyn Fn(&Path) -> bool) -> Result<PathBuf, String> {
@@ -112,7 +180,9 @@ mod tests {
     fn missing_sources_are_all_named_at_once() {
         let err = sources(&|_| None).unwrap_err();
         assert!(
-            err.contains(ORCA_DIR_VAR) && err.contains(UV_EXE_VAR),
+            [ORCA_DIR_VAR, UV_EXE_VAR, CAD_EXE_VAR]
+                .iter()
+                .all(|var| err.contains(&format!("define {var} "))),
             "{err}"
         );
 
@@ -121,16 +191,51 @@ mod tests {
         for file in ORCA_FILES {
             assert!(err.contains(file), "{err}");
         }
+        for var in [UV_EXE_VAR, CAD_EXE_VAR] {
+            assert!(err.contains(&format!("{var}: no existe")), "{err}");
+        }
     }
 
     #[test]
-    fn only_the_pinned_uv_is_packaged() {
-        assert!(check_uv_version("uv 0.14.0 (5fa93ac02 2026-12-17)\n").is_ok());
-        assert!(check_uv_version("uv 0.14.01\n").is_err());
-        assert!(check_uv_version("").is_err());
-        assert!(VERSIONS.replace("\r\n", "\n").contains(&format!(
-            "name: \"uv\".into(),\n                    version: \"{UV_VERSION}\""
-        )));
+    fn only_the_pinned_versions_are_packaged_and_tested() {
+        let uv = |reported| check_version(UV_EXE_VAR, UV_VERSION, reported);
+        assert!(uv("uv 0.14.0 (5fa93ac02 2026-12-17)\n").is_ok());
+        assert!(uv("uv 0.14.01\n").is_err());
+        assert!(uv("").is_err());
+        assert!(check_version(CAD_EXE_VAR, CAD_VERSION, "cad 0.11.30\n").is_ok());
+        for (name, version) in [("uv", UV_VERSION), ("cad", CAD_VERSION)] {
+            assert!(VERSIONS.replace("\r\n", "\n").contains(&format!(
+                "name: \"{name}\".into(),\n                    version: \"{version}\""
+            )));
+        }
+    }
+
+    #[test]
+    fn the_installer_needs_a_passed_test_with_each_real_tool() {
+        let cad = "test cad::tests::the_cat ... ok";
+        let slicers = "test converter::tests::the_real_slicers ... ok";
+        let report = |lines: &[&str]| format!("running 2 tests\n{}\n\n", lines.join("\n"));
+        assert!(check_real_tools_ran(&report(&[cad, slicers])).is_ok());
+        for (lines, missing) in [
+            (&[][..], "cad de verdad"),
+            (&[slicers], "cad de verdad"),
+            (&[cad], "Bambu Studio y OrcaSlicer de verdad"),
+            (
+                &[cad, "test converter::tests::the_real_slicers ... ignored"],
+                "Bambu Studio y OrcaSlicer de verdad",
+            ),
+        ] {
+            let err = check_real_tools_ran(&report(lines)).unwrap_err();
+            assert!(err.contains(missing), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_installer_needs_a_passed_installation_test() {
+        assert!(check_installer_ran("running 1 test\ntest it_installs ... ok\n").is_ok());
+        for report in ["running 0 tests\n", "test it_installs ... ignored\n"] {
+            assert!(check_installer_ran(report).is_err(), "{report}");
+        }
     }
 
     #[test]

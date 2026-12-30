@@ -146,6 +146,26 @@ fn stopping_the_server_with_nothing_running_lets_the_installer_continue() {
 }
 
 #[test]
+fn a_running_job_keeps_the_server_and_tells_the_installer_to_wait() {
+    let app = Installed::new();
+    let state = app.root.path().join("estado").join("cad2bambu");
+    fs::create_dir_all(&state).unwrap();
+    let owned = state.join("cad-server.owned");
+    fs::write(&owned, "4242").unwrap();
+    let job = fs::File::create(state.join("cad-server.users")).unwrap();
+    job.lock_shared().unwrap();
+
+    let out = app.run(Some("es"), &["stop-cad-server"]);
+    assert_eq!(out.status.code(), Some(3), "lo espera el instalador");
+    let shown = text(out.stderr);
+    assert!(
+        shown.contains("Hay un trabajo de cad2bambu en curso"),
+        "{shown}"
+    );
+    assert_eq!(fs::read(&owned).unwrap(), b"4242");
+}
+
+#[test]
 fn unregistering_removes_this_copy_and_reports_what_it_could_not_check() {
     let app = Installed::new();
     let claude = app.root.path().join(".claude.json");

@@ -12,7 +12,7 @@ You write a build123d script. cad2bambu runs it on the person's PC, checks the r
 Decide `expected_size_mm` and `expected_bodies` from the request before writing any code, never from the output of the script. Pass them on every build. They are how a model that silently lost a piece gets caught.
 
 - `expected_size_mm` is the finished size as [x, y, z] in millimetres. If the person gave only some dimensions ("48 mm tall"), choose the others now as a design decision and tell them.
-- `expected_bodies` is the number of separate solids in the finished model. A figure in one color is 1; each zone of another color adds 1.
+- `expected_bodies` is the number of separate solids in the finished model. A figure in one color is 1; each zone of another color adds 1. Separate pieces count one by one, and so does each raised letter that touches nothing.
 - List the parts asked for: ears, sunken eyes, screw holes, text.
 
 ## 2. Shape of the script
@@ -68,6 +68,7 @@ if __name__ == "__main__":
 
 - Color belongs to a body, not to a face or a painted area. Make each zone of another color its own body, with a label and a color, and return `bd.Compound(children=[...])`.
 - Bodies of different colors share faces and never overlap: subtract the insert from the part around it. The notes "the mesh is N separate bodies", "pass through each other" and "clearance between parts 0 mm" also appear when this is right, so they do not reveal a real overlap. A finding that compares expected and found bodies is a real failure.
+- Give each filament color once; a repeated color is rejected. The colors go to the filaments in the order you give them: tell the person which one is 1, 2 and so on.
 - The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own.
 - More colors in the same layer mean more filament changes and more purged material.
 
@@ -111,7 +112,7 @@ A result with `passed: false`, or an error that names a line of the script and a
 
 Moving the tool 0.01 mm, changing its radius, reordering the steps, joining everything in one operation or calling `clean()` does not fix it.
 
-Never convert or slice a model that did not pass the check. A .3mf in the folder can be the rejected model or one from an earlier build.
+Never convert or slice a model that did not pass the check. The folder keeps the verdict in `validation.json`, and `convert_to_bambu_p2s` rejects a model that failed; do not copy it elsewhere to get around that.
 
 Never hide a failure with `try`/`except`, remove a requested part, or change the expected values to match the output. The expected values change only if the person changes the request.
 
@@ -119,9 +120,12 @@ Never hide a failure with `try`/`except`, remove a requested part, or change the
 
 Before slicing, look at the four views in the result and find every part the person asked for. If a view did not arrive as an image, open its PNG file. If you cannot see images, ask the person to look at them. The front view looks from -Y, so faces and text go on the -Y side. If a part is missing, buried or floating, fix the script and build again. After slicing, tell the person the real size, the colors and any warning.
 
+Then tell them which file to use. To print, open the `.3mf` project in Bambu Studio, check the plate, the material and whether it needs supports, slice there and print. Give that same `.3mf` to someone who prints for them. The `.gcode.3mf` is already sliced: it shows the time and the filament, and it should not be sliced again.
+
 ## 6. Printable shapes
 
 - The build volume is 256 x 256 x 256 mm. Rest the part on a flat face at z = 0; cut round bottoms with a box.
-- Every body is printed exactly where the script puts it. Lay loose parts side by side at z = 0 with a gap between them. A lid left above its box is printed in the air.
+- Every body is printed exactly where the script puts it. Lay loose parts side by side at z = 0 with a gap between them. A lid left above its box is rejected, because it would be printed in the air.
 - Make walls at least 0.8 mm thick; thinner ones are rejected.
+- Files are sliced for Bambu PLA Basic. For another material, tell the person to change it in Bambu Studio and slice again.
 - The profile prints without supports. Keep surfaces that face down at 45 degrees or more from horizontal, or split or turn the part. Below that the check only warns: pass the warning on.

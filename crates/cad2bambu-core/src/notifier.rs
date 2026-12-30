@@ -268,8 +268,9 @@ fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<(), CoreError> {
         code => Err(toast_error(
             ErrorCode::ProcessFailed,
             tr!(
-                es: "PowerShell terminó con código {code:?}: {}",
-                en: "PowerShell finished with code {code:?}: {}",
+                es: "PowerShell terminó con código {}: {}",
+                en: "PowerShell finished with code {}: {}",
+                code.unwrap_or(-1),
                 reader.join().unwrap_or_default(),
             ),
         )),

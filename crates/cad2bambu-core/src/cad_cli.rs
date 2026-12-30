@@ -1,9 +1,9 @@
+use crate::prepare::CAD_FIRST_USE_MB;
+use crate::process::{self, Finished, RunError};
 use crate::{CoreError, ErrorCode, ToolchainPaths, tr};
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{Read, Seek};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 pub(crate) const CAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -73,53 +73,38 @@ pub(crate) async fn run_cad_with(
         ));
     }
 
-    let (mut command, mut capture) = prepare(toolchain, args, cwd)?;
-    command.envs(env);
-    let mut command = tokio::process::Command::from(command);
-    command.kill_on_drop(true);
-    let status = tokio::time::timeout(timeout, command.status())
-        .await
-        .map_err(|_| timed_out(args, timeout))?
-        .map_err(|e| not_launched(args, &e))?;
-    capture.finish(status.code())
+    let command = prepare(toolchain, args, cwd, env);
+    cad_output(args, timeout, process::run(command, timeout).await)
 }
 
-/// Versión sin runtime para `Drop`, donde no se puede esperar un futuro.
+/// Como [`run_cad_with`], pero bloquea y lo que `cad` deje abierto sigue vivo. Es para encender,
+/// consultar y apagar su servidor: ninguna de las tres puede quedar a medias, y la última corre en
+/// `Drop`.
 pub(crate) fn run_cad_blocking(
     toolchain: &ToolchainPaths,
     args: &[&str],
     cwd: &Path,
+    env: Vec<(&'static str, OsString)>,
     timeout: Duration,
 ) -> Result<CadOutput, CoreError> {
-    let (mut command, mut capture) = prepare(toolchain, args, cwd)?;
-    let mut child = command.spawn().map_err(|e| not_launched(args, &e))?;
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait().map_err(|e| not_launched(args, &e))? {
-            Some(status) => return capture.finish(status.code()),
-            None if started.elapsed() > timeout => {
-                child.kill().map_err(|e| not_launched(args, &e))?;
-                return Err(timed_out(args, timeout));
-            }
-            None => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
+    let command = prepare(toolchain, args, cwd, env);
+    cad_output(args, timeout, process::run_detached(command, timeout))
 }
 
-/// La salida va a archivos temporales y no a tuberías: `cad server start` deja un proceso
-/// desacoplado y, si heredara una tubería, la lectura no terminaría mientras el servidor viva.
-struct Capture {
-    stdout: File,
-    stderr: File,
-}
-
-impl Capture {
-    fn finish(&mut self, code: Option<i32>) -> Result<CadOutput, CoreError> {
-        Ok(CadOutput {
-            code,
-            stdout: read_redacted(&mut self.stdout)?,
-            stderr: read_redacted(&mut self.stderr)?,
-        })
+fn cad_output(
+    args: &[&str],
+    timeout: Duration,
+    result: Result<Finished, RunError>,
+) -> Result<CadOutput, CoreError> {
+    match result {
+        Ok(done) => Ok(CadOutput {
+            code: done.code,
+            stdout: redact_tokens(&decode_output(&done.stdout)),
+            stderr: redact_tokens(&decode_output(&done.stderr)),
+        }),
+        Err(RunError::NotLaunched(e)) => Err(not_launched(args, &e)),
+        Err(RunError::TimedOut) => Err(timed_out(args, timeout)),
+        Err(RunError::Output(e)) => Err(output_lost("cad", &e)),
     }
 }
 
@@ -127,11 +112,8 @@ fn prepare(
     toolchain: &ToolchainPaths,
     args: &[&str],
     cwd: &Path,
-) -> Result<(Command, Capture), CoreError> {
-    let capture = Capture {
-        stdout: tempfile::tempfile().map_err(capture_err)?,
-        stderr: tempfile::tempfile().map_err(capture_err)?,
-    };
+    env: Vec<(&'static str, OsString)>,
+) -> Command {
     let mut command = Command::new(&toolchain.cad_exe);
     command
         .args(args)
@@ -141,9 +123,7 @@ fn prepare(
         .env("CAD_UPDATE_CHECK", "0")
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
-        .stdin(Stdio::null())
-        .stdout(capture.stdout.try_clone().map_err(capture_err)?)
-        .stderr(capture.stderr.try_clone().map_err(capture_err)?);
+        .envs(env);
     let uv = [
         ("UV_TOOL_DIR", &toolchain.uv_tool_dir),
         ("UV_CACHE_DIR", &toolchain.uv_cache_dir),
@@ -156,14 +136,7 @@ fn prepare(
             command.env(name, value);
         }
     }
-    Ok((command, capture))
-}
-
-fn read_redacted(file: &mut File) -> Result<String, CoreError> {
-    let mut bytes = Vec::new();
-    file.rewind().map_err(capture_err)?;
-    file.read_to_end(&mut bytes).map_err(capture_err)?;
-    Ok(redact_tokens(&decode_output(&bytes)))
+    command
 }
 
 /// Los hijos escriben en UTF-8, pero los mensajes que toman de Windows pueden venir en la página de
@@ -206,12 +179,12 @@ fn redact_tokens(text: &str) -> String {
     out
 }
 
-fn capture_err(e: std::io::Error) -> CoreError {
+pub(crate) fn output_lost(program: &str, e: &std::io::Error) -> CoreError {
     CoreError::new(
         ErrorCode::IoError,
         tr!(
-            es: "No se pudo capturar la salida de cad: {e}",
-            en: "Could not capture the output of cad: {e}",
+            es: "No se pudo leer lo que respondió {program}: {e}",
+            en: "Could not read the answer of {program}: {e}",
         ),
         tr!(
             es: "Verifica permisos y espacio en la carpeta temporal.",
@@ -220,13 +193,88 @@ fn capture_err(e: std::io::Error) -> CoreError {
     )
 }
 
+pub(crate) fn cad_failed(what: &str, out: &CadOutput, remedy: &str) -> CoreError {
+    if out.needs_network() {
+        return CoreError::new(
+            ErrorCode::ProcessFailed,
+            tr!(
+                es: "Falta conexión a internet: en el primer uso, cad descarga una sola vez sus componentes (unos {CAD_FIRST_USE_MB} MB). {what} respondió: {}",
+                en: "An internet connection is needed: on first use, cad downloads its components once (about {CAD_FIRST_USE_MB} MB). {what} answered: {}",
+                out.combined(),
+            ),
+            tr!(
+                es: "Conecta la PC a internet, revisa el proxy o el cortafuegos y repite.",
+                en: "Connect the PC to the internet, check the proxy or the firewall, and try again.",
+            ),
+        );
+    }
+    process_failed(
+        what,
+        out.code,
+        &without_internal_frames(&out.combined()),
+        remedy,
+        &tr!(
+            es: "Repite la operación. Si vuelve a pasar, reinicia la PC y revisa que el antivirus no bloquee cad.",
+            en: "Try again. If it happens again, restart the PC and check that your antivirus is not blocking cad.",
+        ),
+    )
+}
+
+/// `silent_remedy` es qué probar si el programa falló sin escribir nada.
+pub(crate) fn process_failed(
+    what: &str,
+    code: Option<i32>,
+    said: &str,
+    remedy: &str,
+    silent_remedy: &str,
+) -> CoreError {
+    let code = match code {
+        Some(code) => tr!(es: "código {code}", en: "code {code}"),
+        None => tr!(es: "se interrumpió", en: "it was interrupted"),
+    };
+    let said = said.trim();
+    if said.is_empty() {
+        return CoreError::new(
+            ErrorCode::ProcessFailed,
+            tr!(
+                es: "{what} falló sin decir por qué ({code}).",
+                en: "{what} failed without saying why ({code}).",
+            ),
+            silent_remedy,
+        );
+    }
+    CoreError::new(
+        ErrorCode::ProcessFailed,
+        tr!(es: "{what} falló ({code}): {said}", en: "{what} failed ({code}): {said}"),
+        remedy,
+    )
+}
+
+/// En la traza de un script solo sirven sus propias líneas, no las de `cad` que lo ejecuta.
+fn without_internal_frames(trace: &str) -> String {
+    let mut internal = false;
+    let kept: Vec<&str> = trace
+        .lines()
+        .filter(|line| {
+            if let Some(file) = line.strip_prefix("  File \"") {
+                let file = file.replace('\\', "/");
+                internal = file.starts_with("<frozen ") || file.contains("/site-packages/cad/");
+            } else if !line.starts_with("    ") {
+                internal = false;
+            }
+            !internal
+        })
+        .collect();
+    kept.join("\n")
+}
+
 fn not_launched(args: &[&str], e: &std::io::Error) -> CoreError {
     CoreError::new(
         ErrorCode::ProcessFailed,
         tr!(es: "No se pudo ejecutar cad {}: {e}", en: "Could not run cad {}: {e}", args.join(" ")),
         tr!(
-            es: "Verifica la instalación de text-to-cad y sus variables UV.",
-            en: "Check the text-to-cad installation and its UV variables.",
+            es: "Ejecuta 'cad2bambu setup' para reparar la instalación de cad y revisa que el antivirus no lo bloquee.",
+            en: "Run 'cad2bambu setup' to repair the cad installation, and check that your antivirus is not blocking it.",
         ),
     )
 }
@@ -235,14 +283,14 @@ fn timed_out(args: &[&str], timeout: Duration) -> CoreError {
     CoreError::new(
         ErrorCode::ProcessTimeout,
         tr!(
-            es: "cad {} excedió el tiempo límite de {} s.",
-            en: "cad {} went over the time limit of {} s.",
+            es: "cad {} no terminó en {} s y se detuvo.",
+            en: "cad {} did not finish in {} s and was stopped.",
             args.join(" "),
             timeout.as_secs(),
         ),
         tr!(
-            es: "Simplifica la geometría o, si es el primer uso, revisa la conexión: cad descarga su motor una vez.",
-            en: "Simplify the geometry or, if this is the first use, check your connection: cad downloads its engine once.",
+            es: "Simplifica la pieza o, si es el primer uso, revisa la conexión: cad descarga su motor una vez.",
+            en: "Simplify the part or, if this is the first use, check your connection: cad downloads its engine once.",
         ),
     )
 }
@@ -250,6 +298,7 @@ fn timed_out(args: &[&str], timeout: Duration) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::{Language, use_in_this_thread};
 
     #[test]
     fn decodes_utf8_and_windows_text_mixed_in_one_line() {
@@ -259,6 +308,64 @@ mod tests {
             decode_output(&bytes),
             "Diseños/cajón 日本: El parámetro no es válido “año” €\r\n"
         );
+    }
+
+    #[test]
+    fn a_failure_shows_the_lines_of_the_script_and_not_the_inside_of_cad() {
+        let _language = use_in_this_thread(Language::Es);
+        // Respuesta real de cad 0.11.30 a un script que llama a `sys.exit(3)`, abreviada.
+        let output = CadOutput {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "cad: Traceback (most recent call last):\n  \
+                File \"C:\\u\\Lib\\site-packages\\cad\\engine\\worker.py\", line 1074, in main\n    \
+                reports = build(script,\n                    \
+                run=request.get(\"run\"))\n  \
+                File \"<frozen runpy>\", line 203, in _run_module_as_main\n  \
+                File \"D:\\mis piezas\\cad\\caja.py\", line 9, in pieza\n    \
+                sys.exit(3)\n    ~~~~~~~~^^^\nSystemExit: 3"
+                .into(),
+        };
+        let err = cad_failed("cad run", &output, "Revisa el script.");
+        assert_eq!(
+            err.message,
+            "cad run falló (código 1): cad: Traceback (most recent call last):\n  \
+             File \"D:\\mis piezas\\cad\\caja.py\", line 9, in pieza\n    \
+             sys.exit(3)\n    ~~~~~~~~^^^\nSystemExit: 3"
+        );
+        assert_eq!(err.remedy, "Revisa el script.");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_cad_command_that_hangs_is_stopped_with_everything_it_opened() {
+        use crate::process::tests::{endless_program, its_child_is_dead};
+
+        let mut toolchain = crate::cad_server::tests::FakeCad::new().toolchain;
+        let dir = tempfile::tempdir().unwrap();
+        toolchain.cad_exe = endless_program(dir.path());
+        let limit = Duration::from_secs(3);
+        let err = run_cad(&toolchain, &["run"], dir.path(), limit)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProcessTimeout);
+        assert!(its_child_is_dead(dir.path()));
+    }
+
+    #[test]
+    fn a_silent_failure_says_what_to_try() {
+        let _language = use_in_this_thread(Language::Es);
+        let silent = CadOutput {
+            code: Some(-1073741819),
+            stdout: " \n".into(),
+            stderr: String::new(),
+        };
+        let err = cad_failed("cad run", &silent, "Revisa el script.");
+        assert_eq!(
+            err.message,
+            "cad run falló sin decir por qué (código -1073741819)."
+        );
+        assert!(err.remedy.contains("Repite"), "{err}");
     }
 
     #[test]

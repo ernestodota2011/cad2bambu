@@ -4,10 +4,12 @@ use std::path::PathBuf;
 
 pub mod cad;
 mod cad_cli;
+pub mod cad_guard;
 mod cad_server;
 mod cad_watch;
 pub mod config;
 pub mod converter;
+mod dfm;
 pub mod engine;
 mod expected;
 pub mod extruders;
@@ -19,20 +21,24 @@ mod mesh;
 pub mod notifier;
 mod placement;
 mod prepare;
+mod process;
 pub mod profiles;
 mod slicer;
+mod state;
+mod temp_dirs;
 mod threemf;
 pub mod toolchain;
+mod validation;
 
 pub use cad::{GeometryInspection, build_and_validate_script, inspect_3mf_geometry};
-pub use cad_server::{CadServerStop, stop_owned_cad_server};
+pub use cad_server::{CadServerStop, guard_cad_job, stop_owned_cad_server};
 pub use converter::{
     convert_for_printer, parse_slice_summary, prepare_orca_input_3mf, validate_layer_height,
 };
 pub use engine::{ConversionEngine, LocalConversionEngine};
 pub use expected::validate_expected_geometry;
 pub use extruders::{ItemExtruders, plan_item_extruders};
-pub use job::validate_job_name;
+pub use job::{JobLease, unless_cancelled, validate_job_name};
 pub use lang::Language;
 pub use manifest::{JobManifest, MANIFEST_SCHEMA_VERSION, ManifestFiles, ManifestPrinter};
 pub use notifier::{
@@ -48,6 +54,8 @@ pub use profiles::{
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorCode {
     InvalidInput,
+    /// Otro trabajo usa la misma carpeta.
+    Busy,
     ToolNotFound,
     ProcessFailed,
     ProcessTimeout,
@@ -77,9 +85,8 @@ impl CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&tr!(
-            es: "[{:?}] {} (Acción sugerida: {})",
-            en: "[{:?}] {} (Suggested action: {})",
-            self.code,
+            es: "{} (Acción sugerida: {})",
+            en: "{} (Suggested action: {})",
             self.message,
             self.remedy,
         ))
@@ -193,6 +200,15 @@ pub struct SliceSummary {
     pub filament_maps: String,
 }
 
+/// Un 0 del laminado nunca es una medida: o no se pudo leer o no llega a lo que se muestra.
+pub fn slice_amount_text(value: f64, unit: &str) -> String {
+    if value > 0.0 {
+        format!("{value:.2} {unit}")
+    } else {
+        tr!(es: "sin dato", en: "no data")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversionDeliverable {
     pub job_id: String,
@@ -214,13 +230,13 @@ mod tests {
         for (language, expected) in [
             (
                 Language::Es,
-                "[InvalidInput] job_name inválido (\"CON\"): es un nombre reservado de Windows. \
+                "job_name inválido (\"CON\"): es un nombre reservado de Windows. \
                  (Acción sugerida: Usa un nombre simple, por ejemplo 'caja_tornillos': letras, \
                  números, espacios, guiones o puntos.)",
             ),
             (
                 Language::En,
-                "[InvalidInput] Invalid job_name (\"CON\"): it is a name reserved by Windows. \
+                "Invalid job_name (\"CON\"): it is a name reserved by Windows. \
                  (Suggested action: Use a simple name, for example 'screw_box': letters, numbers, \
                  spaces, hyphens or periods.)",
             ),

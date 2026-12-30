@@ -1,0 +1,464 @@
+//! Lo que `cad threemf dfm --json` encuentra, dicho en el idioma elegido y con qué hacer.
+
+use crate::cad_cli::{CadOutput, cad_failed};
+use crate::profiles::format_dim;
+use crate::{CoreError, tr};
+use serde_json::Value;
+
+const FAILED: i32 = 1;
+const NOT_CHECKED: i32 = 3;
+
+/// Si la pieza se puede imprimir y qué se encontró. Solo aprueba con un informe leído.
+pub(crate) fn read_report(output: &CadOutput) -> Result<(bool, Vec<String>), CoreError> {
+    let report = output.stdout.lines().find_map(|line| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .filter(Value::is_object)
+    });
+    let (Some(report), Some(0 | FAILED | NOT_CHECKED), false) = (
+        report,
+        output.code,
+        !output.success() && output.needs_network(),
+    ) else {
+        return Err(cad_failed(
+            "cad threemf dfm",
+            output,
+            &tr!(
+                es: "Repite la operación. Si vuelve a pasar, simplifica la pieza.",
+                en: "Try again. If it happens again, simplify the part.",
+            ),
+        ));
+    };
+
+    let mut findings = report["findings"]
+        .as_array()
+        .map(|findings| describe(findings))
+        .unwrap_or_default();
+    if let Some(problem) = report["error"].as_str().filter(|text| !text.is_empty()) {
+        findings.push(tr!(
+            es: "cad no pudo revisar si la pieza se puede imprimir: {problem}. Repite la operación; si vuelve a pasar, simplifica la pieza.",
+            en: "cad could not check whether the part can be printed: {problem}. Try again; if it happens again, simplify the part.",
+        ));
+    }
+    if !output.success() && findings.is_empty() {
+        findings.push(tr!(
+            es: "cad no aprobó la pieza y no dijo por qué. Repite la operación; si vuelve a pasar, simplifica la pieza.",
+            en: "cad did not approve the part and gave no reason. Try again; if it happens again, simplify the part.",
+        ));
+    }
+    Ok((output.success(), findings))
+}
+
+/// Avisos del mismo tipo, que `cad` repite por cada sitio de la pieza.
+struct Group<'a> {
+    topic: &'a str,
+    blocks: bool,
+    original: &'a str,
+    hint: &'a str,
+    /// Medida más alejada de `limit`.
+    worst: Option<f64>,
+    limit: Option<f64>,
+    place: Option<[f64; 3]>,
+    count: usize,
+}
+
+fn describe(findings: &[Value]) -> Vec<String> {
+    let mut groups: Vec<Group> = Vec::new();
+    for finding in findings {
+        let text = |name: &str| finding[name].as_str().unwrap_or_default();
+        let code = text("code");
+        // Notas de cad sobre sus propias reglas: no dicen nada de la pieza.
+        if matches!(code, "rules_general" | "families_not_measured") {
+            continue;
+        }
+        let topic = topic(code);
+        let original = text("message");
+        // El noveno aviso de una regla resume los demás: «12 more of the same».
+        let count = original
+            .split_once(" more of the same")
+            .and_then(|(count, _)| count.parse().ok())
+            .unwrap_or(1);
+        let (value, limit) = (finding["value"].as_f64(), finding["limit"].as_f64());
+        let blocks = text("severity") == "error";
+        let known = groups
+            .iter_mut()
+            .find(|group| group.topic == topic && explain(group).is_some());
+        let Some(group) = known else {
+            groups.push(Group {
+                topic,
+                blocks,
+                original,
+                hint: text("hint"),
+                worst: value,
+                limit,
+                place: place(text("location")),
+                count,
+            });
+            continue;
+        };
+        group.count += count;
+        group.blocks |= blocks;
+        if let (Some(value), Some(worst), Some(limit)) = (value, group.worst, limit)
+            && (value - limit).abs() > (worst - limit).abs()
+        {
+            group.worst = Some(value);
+            group.limit = Some(limit);
+            group.place = place(text("location"));
+        }
+    }
+    // `overhangs` da el total de lo que la regla ya señala cara a cara.
+    if groups.iter().any(|group| group.topic == "overhang_angle") {
+        groups.retain(|group| group.topic != "overhangs");
+    }
+    groups.sort_by_key(|group| !group.blocks);
+    groups
+        .iter()
+        .map(|group| explain(group).unwrap_or_else(|| original(group)))
+        .collect()
+}
+
+fn topic(code: &str) -> &str {
+    let code = code.strip_prefix("printing.").unwrap_or(code);
+    match code {
+        "wall_supported" | "wall_unsupported" => "wall",
+        "skin_layers" => "skin_layer",
+        "horizontal_hole_diameter" => "horizontal_hole",
+        "several_bodies" => "several_solids",
+        "mesh_overlap" => "bodies_intersect",
+        _ => code,
+    }
+}
+
+fn place(location: &str) -> Option<[f64; 3]> {
+    let numbers: Option<Vec<f64>> = location
+        .split(',')
+        .map(|number| number.trim().parse().ok())
+        .collect();
+    numbers?.try_into().ok()
+}
+
+fn original(group: &Group) -> String {
+    let hint = match group.hint {
+        "" => String::new(),
+        hint => format!(" ({hint})"),
+    };
+    tr!(
+        es: "Aviso de cad, en inglés: {}{hint}",
+        en: "Notice from cad: {}{hint}",
+        group.original,
+    )
+}
+
+fn where_it_is(group: &Group) -> String {
+    let near = group.place.map(|place| {
+        let [x, y, z] = place.map(|value| format_dim((value * 100.0).round() / 100.0));
+        tr!(es: "cerca de X {x}, Y {y}, Z {z} mm", en: "near X {x}, Y {y}, Z {z} mm")
+    });
+    let others = match group.count {
+        0 | 1 => None,
+        2 => Some(tr!(es: "en 1 sitio más", en: "in 1 more place")),
+        count => Some(tr!(es: "en {} sitios más", en: "in {} more places", count - 1)),
+    };
+    match (near, others) {
+        (None, None) => String::new(),
+        (Some(text), None) | (None, Some(text)) => format!(" ({text})"),
+        (Some(near), Some(others)) => {
+            tr!(es: " ({near} y {others})", en: " ({near} and {others})")
+        }
+    }
+}
+
+/// `None` si es un aviso que no conocemos.
+fn explain(group: &Group) -> Option<String> {
+    let at = where_it_is(group);
+    if let Some(text) = explain_shape(group, &at) {
+        return Some(text);
+    }
+    let v = format_dim((group.worst? * 100.0).round() / 100.0);
+    let l = format_dim(group.limit?);
+    Some(match group.topic {
+        "wall" => tr!(
+            es: "Pared demasiado fina{at}: mide {v} mm y necesita al menos {l} mm. Dale más grosor o únela a otra parte de la pieza.",
+            en: "Wall too thin{at}: it measures {v} mm and needs at least {l} mm. Make it thicker or join it to another part of the model.",
+        ),
+        "skin_layer" => tr!(
+            es: "Techo o piso demasiado fino{at}: mide {v} mm y necesita al menos {l} mm. Dale más grosor.",
+            en: "Roof or floor too thin{at}: it measures {v} mm and needs at least {l} mm. Make it thicker.",
+        ),
+        "overhang_angle" => tr!(
+            es: "Voladizo de {v}° respecto de la horizontal{at}: por debajo de {l}° puede necesitar soportes. Actívalos en Bambu Studio antes de imprimir, o gira la pieza.",
+            en: "Overhang at {v}° from horizontal{at}: below {l}° it may need supports. Turn them on in Bambu Studio before printing, or rotate the part.",
+        ),
+        "bridge_length" => tr!(
+            es: "Tramo en el aire entre dos apoyos{at}: mide {v} mm y se recomiendan {l} mm como máximo. Puede necesitar soportes: actívalos en Bambu Studio, o acorta el tramo.",
+            en: "Span in the air between two supports{at}: it measures {v} mm and at most {l} mm is recommended. It may need supports: turn them on in Bambu Studio, or shorten the span.",
+        ),
+        "cantilever_length" => tr!(
+            es: "Saliente en el aire{at}: mide {v} mm y se recomiendan {l} mm como máximo. Puede necesitar soportes: actívalos en Bambu Studio, o acorta el saliente.",
+            en: "Part sticking out in the air{at}: it measures {v} mm and at most {l} mm is recommended. It may need supports: turn them on in Bambu Studio, or make it shorter.",
+        ),
+        "hole_diameter" => tr!(
+            es: "Agujero demasiado pequeño{at}: mide {v} mm y se recomienda al menos {l} mm, o puede quedar cerrado. Hazlo más grande.",
+            en: "Hole too small{at}: it measures {v} mm and at least {l} mm is recommended, or it may close up. Make it bigger.",
+        ),
+        "horizontal_hole" => tr!(
+            es: "Agujero horizontal grande{at}: mide {v} mm y por encima de {l} mm el techo puede descolgarse. Dale forma de gota o activa los soportes en Bambu Studio.",
+            en: "Large horizontal hole{at}: it measures {v} mm and above {l} mm its roof may sag. Give it a teardrop shape or turn on supports in Bambu Studio.",
+        ),
+        "pin_diameter" => tr!(
+            es: "Pasador demasiado fino{at}: mide {v} mm y se recomienda al menos {l} mm. Hazlo más grueso.",
+            en: "Pin too thin{at}: it measures {v} mm and at least {l} mm is recommended. Make it thicker.",
+        ),
+        "pin_aspect" => tr!(
+            es: "Pasador demasiado alto para su grosor{at}: es {v} veces más alto que ancho y se recomienda {l} como máximo. Hazlo más grueso o más corto.",
+            en: "Pin too tall for its thickness{at}: it is {v} times taller than wide and at most {l} is recommended. Make it thicker or shorter.",
+        ),
+        "clearance" => tr!(
+            es: "Partes demasiado juntas{at}: las separan {v} mm y se recomienda al menos {l} mm, o pueden quedar pegadas. Sepáralas más, o únelas si son una sola pieza.",
+            en: "Parts too close together{at}: they are {v} mm apart and at least {l} mm is recommended, or they may fuse. Move them apart, or join them if they are one part.",
+        ),
+        "gap" => tr!(
+            es: "Ranura demasiado estrecha{at}: mide {v} mm y se recomienda al menos {l} mm, o puede quedar cerrada. Ábrela más o ciérrala.",
+            en: "Gap too narrow{at}: it measures {v} mm and at least {l} mm is recommended, or it may close up. Open it more or close it.",
+        ),
+        "emboss_height" => tr!(
+            es: "Relieve demasiado bajo{at}: sobresale {v} mm y se recomienda al menos {l} mm para que se vea. Súbelo.",
+            en: "Raised detail too low{at}: it stands out {v} mm and at least {l} mm is recommended so it can be seen. Raise it.",
+        ),
+        "engrave_depth" => tr!(
+            es: "Grabado poco profundo{at}: mide {v} mm y se recomienda al menos {l} mm para que se vea. Hazlo más hondo.",
+            en: "Engraving too shallow{at}: it measures {v} mm and at least {l} mm is recommended so it can be seen. Make it deeper.",
+        ),
+        "engrave_width" => tr!(
+            es: "Grabado demasiado estrecho{at}: mide {v} mm y se recomienda al menos {l} mm para que se vea. Hazlo más ancho.",
+            en: "Engraving too narrow{at}: it measures {v} mm and at least {l} mm is recommended so it can be seen. Make it wider.",
+        ),
+        "knife_edge" => tr!(
+            es: "Borde en filo{at}: su punta es más fina que {l} mm y saldrá redondeada. Achátala si necesitas la medida exacta.",
+            en: "Knife edge{at}: its tip is thinner than {l} mm and will come out rounded. Flatten it if you need the exact size.",
+        ),
+        "warp_length" => tr!(
+            es: "Pieza larga{at}: mide {v} mm y por encima de {l} mm las esquinas pueden despegarse. Activa el borde de adherencia en Bambu Studio o divídela.",
+            en: "Long part{at}: it measures {v} mm and above {l} mm its corners may lift. Turn on the brim in Bambu Studio or split it.",
+        ),
+        _ => return None,
+    })
+}
+
+/// Avisos sin medida que comparar.
+fn explain_shape(group: &Group, at: &str) -> Option<String> {
+    Some(match group.topic {
+        "overhangs" => tr!(
+            es: "Hay caras en el aire{at} que pueden necesitar soportes. Actívalos en Bambu Studio antes de imprimir, o gira la pieza.",
+            en: "There are faces in the air{at} that may need supports. Turn them on in Bambu Studio before printing, or rotate the part.",
+        ),
+        "several_solids" => tr!(
+            es: "La pieza está formada por {} cuerpos separados. Si debe ser una sola, únelos; si van sueltos a propósito, sigue adelante.",
+            en: "The part is made of {} separate bodies. If it should be a single one, join them; if they are loose on purpose, go ahead.",
+            first_number(group.original)?,
+        ),
+        "bodies_intersect" => tr!(
+            es: "Hay cuerpos o caras que se atraviesan{at} y el laminador puede leerlos mal. Únelos en un solo cuerpo o sepáralos.",
+            en: "Some bodies or faces pass through each other{at} and the slicer may misread them. Join them into one body or move them apart.",
+        ),
+        "not_watertight" => tr!(
+            es: "La superficie está abierta{at}: el laminador no sabe qué es interior. Ciérrala para que sea un sólido.",
+            en: "The surface is open{at}: the slicer cannot tell what is inside. Close it so it is a solid.",
+        ),
+        "not_sound" => tr!(
+            es: "La superficie se cruza consigo misma{at} y el laminador puede rellenarla mal. Une las formas en un solo cuerpo o simplifica los redondeos.",
+            en: "The surface crosses itself{at} and the slicer may fill it wrong. Join the shapes into one body or simplify the fillets.",
+        ),
+        "mesh_repaired" => tr!(
+            es: "cad tuvo que reparar la malla antes de medirla. Compara las vistas con lo que pediste y, si falta algo, corrige el modelo.",
+            en: "cad had to repair the mesh before measuring it. Compare the views with what you asked for and, if something is missing, fix the model.",
+        ),
+        "no_bed_contact" => tr!(
+            es: "La pieza no tiene ninguna cara plana sobre la cama: se apoya en un borde o en una punta. Gírala o dale una base plana.",
+            en: "The part has no flat face on the bed: it stands on an edge or a point. Rotate it or give it a flat base.",
+        ),
+        "elephant_foot" => tr!(
+            es: "Los agujeros que tocan la cama se cierran un poco en las primeras capas. Si necesitas la medida exacta, achaflana su boca de 0.3 a 0.5 mm.",
+            en: "Holes that touch the bed close a little on the first layers. If you need the exact size, chamfer their edge by 0.3 to 0.5 mm.",
+        ),
+        "plate_edge_round" => tr!(
+            es: "Hay bordes redondeados contra la cama{at} que se descuelgan en las primeras capas. Un chaflán de 45° sale más limpio.",
+            en: "Some rounded edges touch the bed{at} and sag on the first layers. A 45° chamfer comes out cleaner.",
+        ),
+        "internal_void" => tr!(
+            es: "La pieza tiene un hueco cerrado por dentro{at}. Se imprime igual; si no lo querías, rellénalo.",
+            en: "The part has a closed hollow inside{at}. It prints anyway; if you did not want it, fill it.",
+        ),
+        "build_volume" => tr!(
+            es: "La pieza no cabe en el espacio de impresión. Redúcela, gírala o divídela.",
+            en: "The part does not fit in the build volume. Make it smaller, rotate it or split it.",
+        ),
+        "units_suspect" => tr!(
+            es: "El tamaño de la pieza no parece normal. Comprueba que las medidas del script estén en milímetros.",
+            en: "The size of the part does not look right. Check that the measurements in the script are in millimeters.",
+        ),
+        _ => return None,
+    })
+}
+
+fn first_number(text: &str) -> Option<u32> {
+    text.split_whitespace().find_map(|word| word.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ErrorCode;
+    use crate::lang::{Language, use_in_this_thread};
+    use serde_json::json;
+
+    fn output(code: i32, stdout: &str) -> CadOutput {
+        CadOutput {
+            code: Some(code),
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    fn report(code: i32, findings: Value) -> (bool, Vec<String>) {
+        read_report(&output(code, &json!({ "findings": findings }).to_string())).unwrap()
+    }
+
+    /// Respuestas reales de cad 0.11.30, sin los campos que no se usan.
+    fn overhang() -> Value {
+        json!([
+            {"severity": "warning", "code": "printing.overhang_angle", "message": "down-facing surface angle from horizontal 0 deg is under the 45 deg recommended minimum", "location": "-28.3333, -1.6667, 30", "hint": "support it, chamfer it to at least 45 deg from horizontal, or turn the part", "value": 0.0, "limit": 45.0, "op": "min"},
+            {"severity": "info", "code": "overhangs", "message": "6300 mm2 (41.2% of the surface) faces down at under 45 deg from horizontal, off the plate, 8 triangles: printing.overhang_angle judges each", "location": "-28.33, -1.67, 30", "hint": "support it, chamfer the undersides to the angle or steeper, or turn the part (--candidates ranks the orientations; turn it in the model)"},
+            {"severity": "info", "code": "families_not_measured", "message": "pins, details are not measured on this source", "location": "rules", "hint": "check the part's exact geometry (its STEP or its model) for them"},
+            {"severity": "info", "code": "rules_general", "message": "the verdicts are cad general rules (version 2026-11-10)", "location": "rules", "hint": "for a named shop, compare the measurements with its own published limits"}
+        ])
+    }
+
+    fn engraved_text() -> Value {
+        json!([
+            {"severity": "warning", "code": "printing.gap", "message": "gap between faces 0.2005 mm is under the 0.762 mm recommended minimum", "location": "-8.4893, -0.6064, 2.056", "hint": "open the gap to at least 0.762 mm or close it", "value": 0.200503194, "limit": 0.762, "op": "min"},
+            {"severity": "error", "code": "printing.wall_supported", "message": "supported wall thickness 0.2008 mm is under the 0.8 mm minimum (2 beads of the 0.4 mm nozzle given)", "location": "4.5242, 0.4946, 2.2528", "hint": "thicken it to at least 0.8 mm", "value": 0.200836039, "limit": 0.8, "op": "min"},
+            {"severity": "error", "code": "printing.wall_supported", "message": "12 more of the same (measurements.rules lists every one)", "location": "measurements.rules", "hint": "thicken it to at least 0.8 mm", "items": [{"location": "6.8169, -0.9584, 2.0933", "value": 0.230872336}], "op": "min"},
+            {"severity": "error", "code": "printing.wall_unsupported", "message": "unsupported wall thickness 0.1 mm is under the 0.8 mm minimum", "location": "1, 2, 3", "hint": "thicken it to at least 0.8 mm, or join it to the part on a second side", "value": 0.1, "limit": 0.8, "op": "min"}
+        ])
+    }
+
+    #[test]
+    fn an_overhang_is_said_once_and_names_the_supports_of_bambu_studio() {
+        for (language, text) in [
+            (
+                Language::Es,
+                "Voladizo de 0° respecto de la horizontal (cerca de X -28.33, Y -1.67, Z 30 mm): por debajo de 45° puede necesitar soportes. Actívalos en Bambu Studio antes de imprimir, o gira la pieza.",
+            ),
+            (
+                Language::En,
+                "Overhang at 0° from horizontal (near X -28.33, Y -1.67, Z 30 mm): below 45° it may need supports. Turn them on in Bambu Studio before printing, or rotate the part.",
+            ),
+        ] {
+            let _language = use_in_this_thread(language);
+            assert_eq!(report(0, overhang()), (true, vec![text.to_string()]));
+        }
+    }
+
+    #[test]
+    fn repeated_findings_are_one_with_the_worst_value_and_what_blocks_goes_first() {
+        let _language = use_in_this_thread(Language::Es);
+        let (passed, findings) = report(1, engraved_text());
+        assert!(!passed);
+        assert_eq!(
+            findings,
+            [
+                "Pared demasiado fina (cerca de X 1, Y 2, Z 3 mm y en 13 sitios más): mide 0.1 mm y necesita al menos 0.8 mm. Dale más grosor o únela a otra parte de la pieza.",
+                "Ranura demasiado estrecha (cerca de X -8.49, Y -0.61, Z 2.06 mm): mide 0.2 mm y se recomienda al menos 0.762 mm, o puede quedar cerrada. Ábrela más o ciérrala.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_finding_we_do_not_know_keeps_the_original_text_with_an_introduction() {
+        let unknown = json!([{"severity": "warning", "code": "printing.new_rule", "message": "the part is odd", "location": "mesh", "hint": "make it even", "value": 1.0, "limit": 2.0}]);
+        for (language, text) in [
+            (
+                Language::Es,
+                "Aviso de cad, en inglés: the part is odd (make it even)",
+            ),
+            (
+                Language::En,
+                "Notice from cad: the part is odd (make it even)",
+            ),
+        ] {
+            let _language = use_in_this_thread(language);
+            assert_eq!(report(0, unknown.clone()).1, [text]);
+        }
+    }
+
+    #[test]
+    fn every_known_finding_speaks_the_language_and_leaves_no_english_behind() {
+        let _language = use_in_this_thread(Language::Es);
+        for code in [
+            "printing.wall",
+            "printing.wall_supported",
+            "printing.wall_unsupported",
+            "printing.skin_layer",
+            "printing.skin_layers",
+            "printing.overhang_angle",
+            "printing.bridge_length",
+            "printing.cantilever_length",
+            "printing.hole_diameter",
+            "printing.horizontal_hole",
+            "printing.horizontal_hole_diameter",
+            "printing.pin_diameter",
+            "printing.pin_aspect",
+            "printing.clearance",
+            "printing.gap",
+            "printing.emboss_height",
+            "printing.engrave_depth",
+            "printing.engrave_width",
+            "printing.knife_edge",
+            "printing.warp_length",
+            "printing.build_volume",
+            "overhangs",
+            "several_solids",
+            "several_bodies",
+            "bodies_intersect",
+            "mesh_overlap",
+            "not_watertight",
+            "not_sound",
+            "mesh_repaired",
+            "no_bed_contact",
+            "elephant_foot",
+            "plate_edge_round",
+            "internal_void",
+            "units_suspect",
+        ] {
+            let finding = json!([{"severity": "warning", "code": code, "message": "2 english words", "location": "mesh", "hint": "do it", "value": 1.0, "limit": 2.0}]);
+            let (_, findings) = report(0, finding);
+            assert_eq!(findings.len(), 1, "{code}");
+            assert!(!findings[0].contains("english"), "{code}: {}", findings[0]);
+        }
+    }
+
+    #[test]
+    fn a_check_that_could_not_be_done_never_approves_and_says_so() {
+        let _language = use_in_this_thread(Language::Es);
+        let (passed, findings) = read_report(&output(
+            3,
+            r#"{"ok": false, "error": "the mesh is too big", "status": "not_checked"}"#,
+        ))
+        .unwrap();
+        assert!(!passed);
+        assert_eq!(
+            findings,
+            [
+                "cad no pudo revisar si la pieza se puede imprimir: the mesh is too big. Repite la operación; si vuelve a pasar, simplifica la pieza."
+            ]
+        );
+
+        for silent in [output(1, ""), output(0, ""), output(0, "listo")] {
+            let err = read_report(&silent).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ProcessFailed);
+            assert!(!err.message.contains("Some("), "{err}");
+            assert!(err.remedy.contains("Repite"), "{err}");
+        }
+    }
+}
