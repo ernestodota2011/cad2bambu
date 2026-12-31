@@ -36,7 +36,7 @@ enum Found {
     Foreign,
 }
 
-pub(crate) fn install(home: &Path, clients: &[AgentClientKind]) -> SkillChanges {
+fn places_of(clients: &[AgentClientKind]) -> Vec<&'static [&'static str]> {
     let mut places: Vec<&[&str]> = Vec::new();
     for client in clients {
         let place: &[&str] = match client {
@@ -48,8 +48,11 @@ pub(crate) fn install(home: &Path, clients: &[AgentClientKind]) -> SkillChanges 
             places.push(place);
         }
     }
+    places
+}
 
-    let (linked, real): (Vec<_>, Vec<_>) = places
+pub(crate) fn install(home: &Path, clients: &[AgentClientKind]) -> SkillChanges {
+    let (linked, real): (Vec<_>, Vec<_>) = places_of(clients)
         .into_iter()
         .map(|place| (folder(home, place), link_in(home, place)))
         .partition(|(_, link)| link.is_some());
@@ -63,9 +66,11 @@ pub(crate) fn install(home: &Path, clients: &[AgentClientKind]) -> SkillChanges 
         }
     }
     for (folder, link) in linked {
-        // Un enlace hacia otra de estas carpetas ya muestra la skill recién instalada.
+        // Un enlace hacia otra de estas carpetas ya muestra la skill, recién instalada o de antes.
+        let shows_the_skill = || matches!(inspect(&folder), Ok(Found::Ours { up_to_date: true }));
         if let Some(link) = link
             && !covered.contains(&resolved(&folder))
+            && !shows_the_skill()
         {
             changes.problems.push(is_a_link(&link));
         }
@@ -73,15 +78,27 @@ pub(crate) fn install(home: &Path, clients: &[AgentClientKind]) -> SkillChanges 
     changes
 }
 
+/// Borra la skill que usan `clients`, salvo la carpeta que también usa alguno de `still_used_by`.
 /// Lo que hay detrás de un enlace no se toca: o es otra de estas carpetas, que se revisa por su
 /// ruta real, o no lo escribió [`install`].
-pub(crate) fn remove(home: &Path) -> SkillChanges {
+pub(crate) fn remove(
+    home: &Path,
+    clients: &[AgentClientKind],
+    still_used_by: &[AgentClientKind],
+) -> SkillChanges {
+    let real_folders = |clients: &[AgentClientKind]| -> Vec<PathBuf> {
+        let places = places_of(clients).into_iter();
+        places.map(|place| resolved(&folder(home, place))).collect()
+    };
+    let (unused, used) = (real_folders(clients), real_folders(still_used_by));
+
     let mut changes = SkillChanges::default();
-    for place in [&CLAUDE[..], &CODEX, &ANTIGRAVITY] {
-        if link_in(home, place).is_some() {
+    for place in places_of(&AgentClientKind::ALL) {
+        let folder = folder(home, place);
+        let real = resolved(&folder);
+        if link_in(home, place).is_some() || !unused.contains(&real) || used.contains(&real) {
             continue;
         }
-        let folder = folder(home, place);
         match remove_from(&folder) {
             Ok(true) => changes.folders.push(folder),
             Ok(false) => {}

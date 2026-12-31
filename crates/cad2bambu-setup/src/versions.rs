@@ -83,8 +83,8 @@ impl StableManifest {
                     prerelease: false,
                     package_id: None,
                     note: Some(tr!(
-                        es: "text-to-cad CLI con telemetría y auto-update apagados",
-                        en: "text-to-cad CLI with telemetry and auto-update turned off",
+                        es: "Crea las piezas, con la telemetría y las actualizaciones automáticas apagadas",
+                        en: "Creates the parts, with telemetry and automatic updates turned off",
                     )),
                     official_url: "https://github.com/earthtojake/text-to-cad".into(),
                 },

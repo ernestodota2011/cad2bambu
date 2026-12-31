@@ -13,6 +13,7 @@ use cad2bambu_core::{
 };
 use cad2bambu_mcp::default_install_dir;
 use cad2bambu_setup::cad_tool::CAD_STEP_ID;
+use cad2bambu_setup::connections::{AppFamily, ConnectionState, app_connections};
 use cad2bambu_setup::installer::{
     CommandRunner, InstallPlan, ManualGuideEntry, StepFailures, WindowsCommandRunner, client_step,
     run_steps,
@@ -25,6 +26,7 @@ use cad2bambu_setup::preflight::{
     PreflightConfig, SystemProbe, WindowsSystemProbe, apply_cad_privacy_hardening,
     check_agent_clients, detect_agent_clients, run_preflight,
 };
+use cad2bambu_setup::process::with_technical_detail;
 use cad2bambu_setup::{AgentClientKind, CheckItem};
 use serde_json::json;
 
@@ -32,6 +34,8 @@ use crate::cli::{CliCommand, default_job_name, help_text, version_text};
 use crate::interrupt::interrupted;
 
 const CAD_SERVER_IN_USE: u8 = 3;
+const CAD_PRIVACY_ID: &str = "cad_privacy";
+const CAD_DOWNLOADS_ID: &str = "cad_environment";
 /// `setup` no falló, pero queda algo por hacer antes de poder usar cad2bambu.
 const SETUP_PENDING: u8 = 2;
 /// `cad doctor` contesta en menos de un segundo; `doctor` no espera más a uno que no responde.
@@ -57,12 +61,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
             let Some(pc) = SetupPc::this_one(&probe) else {
                 return ExitCode::FAILURE;
             };
-            let confirm = || {
-                yes || prompt_yes_no(&tr!(
-                    es: "¿Quieres instalar y descargar todo esto ahora? [s/N]: ",
-                    en: "Do you want to install and download all of this now? [y/N]: ",
-                ))
-            };
+            let confirm = || yes || prompt_yes_no(&install_question());
             let missing = set_up(&pc, &clients, confirm, is_cad_prepared, prepare_cad).await;
             finish_setup(&missing, select_notifier(no_notify))
                 .await
@@ -209,7 +208,7 @@ async fn check_cad_environment(cad_is_installed: bool) -> CheckItem {
         Ok(false)
     };
     CheckItem {
-        id: "cad_environment".into(),
+        id: CAD_DOWNLOADS_ID.into(),
         title: cad_components(),
         passed: answer == Ok(true),
         detail: match answer {
@@ -302,14 +301,12 @@ async fn set_up(
     };
     println!(
         "{}",
-        tr!(
-            es: "Revisando tu PC (carpeta de cad2bambu: {})",
-            en: "Checking your PC (cad2bambu folder: {})",
-            pc.install_dir.display(),
-        )
+        tr!(es: "Revisando tu PC...", en: "Checking your PC...")
     );
     let mut report = run_preflight(pc.probe, &config);
-    print_checks(&report.checks);
+    for item in &report.checks {
+        print_state(item);
+    }
 
     let plan = InstallPlan::from_preflight(&report, clients);
     let downloads_components = plan.steps.iter().any(|step| step.id == CAD_STEP_ID)
@@ -318,7 +315,7 @@ async fn set_up(
     let mut attempted: &[_] = &[];
     let mut failures = StepFailures::new();
     if !plan.steps.is_empty() || downloads_components {
-        print_offer(&plan, downloads_components);
+        println!("{}", offer(&plan, downloads_components));
         confirmed = confirm();
         if confirmed {
             attempted = &plan.steps;
@@ -332,7 +329,7 @@ async fn set_up(
     if let Some(cad) = &report.cad_exe_path {
         if let Err(err) = apply_cad_privacy_hardening(pc.probe, cad) {
             missing.push(ManualGuideEntry {
-                id: "cad_privacy".into(),
+                id: CAD_PRIVACY_ID.into(),
                 title: tr!(
                     es: "Apagar la telemetría y las actualizaciones automáticas de cad",
                     en: "Turn off cad telemetry and automatic updates",
@@ -347,7 +344,9 @@ async fn set_up(
         }
     }
 
-    let problems = register_in_apps(pc.probe, &report.detected_clients, &pc.cad2bambu_exe);
+    let registration = register_in_apps(pc.probe, &report.detected_clients, &pc.cad2bambu_exe);
+    print_connected(pc, &registration);
+    let problems = registration.problems;
     let connection = check_registered_apps(pc.probe, &report.detected_clients);
     let is_connected = connection.passed;
     let has_apps = !report.detected_clients.is_empty();
@@ -368,40 +367,39 @@ async fn set_up(
         });
     }
     let retry = pc.retry_command(&report.missing_selected_clients);
-    print_what_is_next(&missing, &retry, is_connected);
+    let next = next_step(&missing, &report.missing_selected_clients, &retry);
+    print_what_is_next(&missing, next.as_deref(), is_connected);
     missing
 }
 
-fn print_offer(plan: &InstallPlan, downloads_components: bool) {
-    println!(
-        "{}",
-        tr!(es: "\nEsto se puede instalar ahora:", en: "\nThis can be installed now:")
-    );
+/// Sin respuesta, o con cualquier otra cosa, no se instala nada.
+fn install_question() -> String {
+    tr!(
+        es: "¿Quieres instalar y descargar todo esto ahora? Escribe s para sí o n para no, y pulsa Enter: ",
+        en: "Do you want to install and download all of this now? Type y for yes or n for no, and press Enter: ",
+    )
+}
+
+fn offer(plan: &InstallPlan, downloads_components: bool) -> String {
+    let mut lines =
+        vec![tr!(es: "\nEsto se puede instalar ahora:", en: "\nThis can be installed now:")];
     for step in &plan.steps {
-        println!(
-            "- {}\n  {}\n  {}",
-            step.title, step.official_url, step.command
-        );
+        lines.push(format!("- {}\n  {}", step.title, step.official_url));
     }
     if downloads_components {
-        println!(
-            "{}",
-            tr!(
-                es: "- {}: unos {CAD_FIRST_USE_MB} MB, una sola vez. Puede tardar varios minutos según tu conexión.",
-                en: "- {}: about {CAD_FIRST_USE_MB} MB, only once. It can take several minutes depending on your connection.",
-                cad_components(),
-            )
-        );
+        lines.push(tr!(
+            es: "- {}: unos {CAD_FIRST_USE_MB} MB, una sola vez. Puede tardar varios minutos según tu conexión.",
+            en: "- {}: about {CAD_FIRST_USE_MB} MB, only once. It can take several minutes depending on your connection.",
+            cad_components(),
+        ));
     }
     if !plan.steps.is_empty() {
-        println!(
-            "{}",
-            tr!(
-                es: "Al confirmar, aceptas los acuerdos de licencia de esos programas y de winget.",
-                en: "By confirming, you accept the license agreements of those programs and of winget.",
-            )
-        );
+        lines.push(tr!(
+            es: "Al confirmar, aceptas los acuerdos de licencia de esos programas y de winget.",
+            en: "By confirming, you accept the license agreements of those programs and of winget.",
+        ));
     }
+    lines.join("\n")
 }
 
 /// Devuelve lo que queda por hacer, si cad sigue sin sus componentes.
@@ -428,7 +426,13 @@ async fn download_cad_components(
             return None;
         }
         failure_reason = Some(match result {
-            Err(err) => err.message,
+            Err(err) => with_technical_detail(
+                &tr!(
+                    es: "no se pudieron descargar. Vuelve a intentarlo; si no tienes internet, conéctate antes.",
+                    en: "they could not be downloaded. Try again; if you have no internet, connect first.",
+                ),
+                &err.message,
+            ),
             Ok(()) => tr!(
                 es: "la descarga terminó, pero cad responde que aún faltan",
                 en: "the download finished, but cad answers that they are still missing",
@@ -436,7 +440,7 @@ async fn download_cad_components(
         });
     }
     Some(ManualGuideEntry {
-        id: "cad_environment".into(),
+        id: CAD_DOWNLOADS_ID.into(),
         title: cad_components(),
         official_url: String::new(),
         manual_steps: cad_components_steps(),
@@ -444,7 +448,48 @@ async fn download_cad_components(
     })
 }
 
-fn print_what_is_next(missing: &[ManualGuideEntry], retry: &str, is_connected: bool) {
+/// Lo que la ventana resuelve se hace desde ella. Instalar las apps que se eligieron y apagar la
+/// telemetría de cad solo lo repite `setup`.
+fn next_step(
+    missing: &[ManualGuideEntry],
+    missing_clients: &[AgentClientKind],
+    retry: &str,
+) -> Option<String> {
+    let lacks = |ids: &[&str]| missing.iter().any(|guide| ids.contains(&guide.id.as_str()));
+    if !missing_clients.is_empty() || lacks(&[CAD_PRIVACY_ID]) {
+        return Some(tr!(
+            es: "\nDespués, repite la configuración: abre PowerShell desde el menú Inicio, pega esta línea y presiona Enter:\n  {retry}",
+            en: "\nThen, repeat the setup: open PowerShell from the Start menu, paste this line and press Enter:\n  {retry}",
+        ));
+    }
+    let in_status = lacks(&[
+        "system_disk",
+        "vcredist_x64",
+        "bambu_studio_p2s",
+        "bambu_firstguide",
+        CAD_STEP_ID,
+        CAD_DOWNLOADS_ID,
+    ]);
+    let apps = AgentClientKind::ALL.map(|client| client.option_name());
+    let in_connections = lacks(&apps) || lacks(&["registered_apps"]);
+    match (in_status, in_connections) {
+        (true, true) => Some(tr!(
+            es: "\nDespués, abre cad2bambu desde el menú Inicio: pulsa «Reparar» en Estado y «Conectar» en Conexiones.",
+            en: "\nThen open cad2bambu from the Start menu: press \"Repair\" under Status and \"Connect\" under Connections.",
+        )),
+        (true, false) => Some(tr!(
+            es: "\nDespués, abre cad2bambu desde el menú Inicio y pulsa «Reparar» en Estado.",
+            en: "\nThen open cad2bambu from the Start menu and press \"Repair\" under Status.",
+        )),
+        (false, true) => Some(tr!(
+            es: "\nDespués, abre cad2bambu desde el menú Inicio y pulsa «Conectar» en Conexiones.",
+            en: "\nThen open cad2bambu from the Start menu and press \"Connect\" under Connections.",
+        )),
+        (false, false) => None,
+    }
+}
+
+fn print_what_is_next(missing: &[ManualGuideEntry], next: Option<&str>, is_connected: bool) {
     if missing.is_empty() {
         println!("\n{}", first_steps());
         return;
@@ -457,13 +502,9 @@ fn print_what_is_next(missing: &[ManualGuideEntry], retry: &str, is_connected: b
         )
     );
     print_missing(missing);
-    println!(
-        "{}",
-        tr!(
-            es: "\nDespués, repite la configuración: abre PowerShell desde el menú Inicio, pega esta línea y presiona Enter:\n  {retry}",
-            en: "\nThen, repeat the setup: open PowerShell from the Start menu, paste this line and press Enter:\n  {retry}",
-        )
-    );
+    if let Some(next) = next {
+        println!("{next}");
+    }
     if is_connected {
         println!(
             "{}",
@@ -558,8 +599,8 @@ fn install_clients(
     println!(
         "{}",
         tr!(
-            es: "Para conectar cad2bambu a tus apps de IA, ejecuta cad2bambu setup.",
-            en: "To connect cad2bambu to your AI apps, run cad2bambu setup.",
+            es: "Para conectar cad2bambu a tus apps de IA, ábrelo desde el menú Inicio y pulsa «Conectar» en Conexiones.",
+            en: "To connect cad2bambu to your AI apps, open it from the Start menu and press \"Connect\" under Connections.",
         )
     );
     missing.is_empty()
@@ -571,8 +612,8 @@ fn cad_components() -> String {
 
 fn cad_components_steps() -> Vec<String> {
     vec![tr!(
-        es: "Vuelve a ejecutar cad2bambu setup con conexión a internet. Si no, se descargarán con la primera pieza que pidas, que tardará más.",
-        en: "Run cad2bambu setup again with an internet connection. Otherwise, they will be downloaded with the first part you ask for, which will take longer.",
+        es: "Abre cad2bambu desde el menú Inicio, con internet, y pulsa «Reparar» en Estado. Si no, se descargarán con la primera pieza que pidas, que tardará más.",
+        en: "Open cad2bambu from the Start menu, with internet, and press \"Repair\" under Status. Otherwise, they will be downloaded with the first part you ask for, which will take longer.",
     )]
 }
 
@@ -604,23 +645,30 @@ fn run_register_mcp(exe: Option<PathBuf>) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let problems = register_in_apps(&probe, &clients, &exe_path);
-    for problem in &problems {
+    let report = register_in_apps(&probe, &clients, &exe_path);
+    print_registered_files(&report);
+    for problem in &report.problems {
         eprintln!("\n{}\n{}", problem.message, problem.remedy);
     }
-    exit_code(problems.is_empty())
+    exit_code(report.problems.is_empty())
 }
 
-/// Devuelve los problemas de las configuraciones que no se pudieron cambiar.
 fn register_in_apps(
     probe: &dyn SystemProbe,
     clients: &[AgentClientKind],
     cad2bambu_exe: &Path,
-) -> Vec<CoreError> {
-    let report = match McpTargetPaths::from_probe(probe) {
+) -> McpRegistrationReport {
+    match McpTargetPaths::from_probe(probe) {
         Ok(targets) => register_mcp_for_clients(&targets, clients, cad2bambu_exe),
-        Err(err) => return vec![err],
-    };
+        Err(err) => McpRegistrationReport {
+            problems: vec![err],
+            ..Default::default()
+        },
+    }
+}
+
+/// `register-mcp` es una orden técnica: dice qué archivos cambió.
+fn print_registered_files(report: &McpRegistrationReport) {
     if !report.updated_files.is_empty() {
         println!(
             "{}",
@@ -634,11 +682,6 @@ fn register_in_apps(
             println!("  - {}", path.display());
         }
     }
-    print_skill_changes(&report);
-    report.problems
-}
-
-fn print_skill_changes(report: &McpRegistrationReport) {
     for folder in &report.skill_folders {
         println!(
             "{}",
@@ -649,6 +692,50 @@ fn print_skill_changes(report: &McpRegistrationReport) {
             )
         );
     }
+    print_skill_problems(report);
+}
+
+/// `setup` dice qué apps quedaron conectadas, no en qué archivos.
+fn print_connected(pc: &SetupPc<'_>, report: &McpRegistrationReport) {
+    if !report.updated_files.is_empty()
+        && let Ok(connections) = app_connections(pc.probe, &pc.cad2bambu_exe)
+    {
+        let connected: Vec<AppFamily> = connections
+            .into_iter()
+            .filter(|connection| connection.state == ConnectionState::Connected)
+            .map(|connection| connection.family)
+            .collect();
+        if !connected.is_empty() {
+            println!("{}", connected_apps_line(&connected));
+        }
+    }
+    if !report.skill_folders.is_empty() {
+        println!(
+            "{}",
+            tr!(
+                es: "También se instaló la guía para que tu IA sepa usar cad2bambu.",
+                en: "The guide that teaches your AI to use cad2bambu was installed too.",
+            )
+        );
+    }
+    print_skill_problems(report);
+}
+
+/// Los mismos nombres que la pestaña Conexiones de la ventana.
+fn connected_apps_line(families: &[AppFamily]) -> String {
+    let names: Vec<String> = families
+        .iter()
+        .map(|family| match family {
+            AppFamily::Claude => "Claude".into(),
+            AppFamily::OpenAi => tr!(es: "ChatGPT y Codex", en: "ChatGPT and Codex"),
+            AppFamily::Antigravity => "Antigravity".into(),
+        })
+        .collect();
+    let names = names.join(", ");
+    tr!(es: "\ncad2bambu quedó conectado con: {names}.", en: "\ncad2bambu is connected to: {names}.")
+}
+
+fn print_skill_problems(report: &McpRegistrationReport) {
     for problem in &report.skill_problems {
         eprintln!("{}\n{}", problem.message, problem.remedy);
     }
@@ -996,14 +1083,18 @@ fn run_unregister_mcp() -> ExitCode {
     exit_code(report.problems.is_empty())
 }
 
+fn print_state(item: &CheckItem) {
+    let state = if item.passed {
+        "OK".into()
+    } else {
+        tr!(es: "FALTA", en: "MISSING")
+    };
+    println!("- [{state}] {}: {}", item.title, item.detail);
+}
+
 fn print_checks(checks: &[CheckItem]) {
     for item in checks {
-        let state = if item.passed {
-            "OK".into()
-        } else {
-            tr!(es: "FALTA", en: "MISSING")
-        };
-        println!("- [{state}] {}: {}", item.title, item.detail);
+        print_state(item);
         if !item.passed {
             if let Some(ref url) = item.official_url {
                 println!(
@@ -1127,6 +1218,7 @@ mod tests {
     use crate::cli::parse_args;
     use cad2bambu_core::lang::use_in_this_thread;
     use cad2bambu_core::{ErrorCode, NoticeKind, SliceSummary};
+    use cad2bambu_setup::cad_tool::cad_exe;
     use cad2bambu_setup::preflight::{CommandOutput, MockSystemProbe};
     use std::future::pending;
     use std::path::Path;
@@ -1471,7 +1563,9 @@ mod tests {
             assert!(guide.failure_reason.as_ref().unwrap().contains("sin red"));
         }
         let download = missing[2].failure_reason.as_ref().unwrap();
-        assert!(download.contains("falla simulada"));
+        let (plain, detail) = download.split_once("Technical detail: ").unwrap();
+        assert!(!plain.contains("falla simulada"), "{download}");
+        assert!(detail.contains("falla simulada"), "{download}");
         assert_eq!(pc.commands().len(), 2);
         assert!(pc.is_connected_to_claude());
     }
@@ -1545,6 +1639,82 @@ mod tests {
         let exe = pc.dir.path().join("cad2bambu.exe");
         pc.probe.add_path_bin("cad2bambu", exe);
         assert_eq!(pc.as_setup().retry_command(&[]), "cad2bambu setup");
+    }
+
+    #[tokio::test]
+    async fn setup_tells_what_to_press_and_not_what_to_type() {
+        for (language, repair, connect, question) in [
+            (
+                Language::Es,
+                "«Reparar»",
+                "«Conectar»",
+                "Escribe s para sí o n para no, y pulsa Enter",
+            ),
+            (
+                Language::En,
+                "\"Repair\"",
+                "\"Connect\"",
+                "Type y for yes or n for no, and press Enter",
+            ),
+        ] {
+            let _language = use_in_this_thread(language);
+            let asked = install_question();
+            assert!(asked.contains(question) && !asked.contains('['), "{asked}");
+
+            let mut pc = FakePc::without_bambu_studio();
+            pc.probe.remove_file(&cad_exe(pc.dir.path()));
+            let report = run_preflight(
+                &pc.probe,
+                &PreflightConfig {
+                    target_install_dir: pc.dir.path().into(),
+                    selected_clients: Vec::new(),
+                },
+            );
+            let plan = InstallPlan::from_preflight(&report, &[]);
+            let offered = offer(&plan, true);
+            let (missing, _) = pc.set_up(&[], true, false).await;
+            let steps = missing.iter().flat_map(|guide| &guide.manual_steps);
+            for text in steps.chain([&offered, &asked]) {
+                for technical in ["PowerShell", "winget install", "cad2bambu setup", "$env:"] {
+                    assert!(!text.contains(technical), "{technical:?} en {text}");
+                }
+            }
+            for step in &plan.steps {
+                assert!(offered.contains(&step.title), "{offered}");
+            }
+
+            let next = next_step(&missing, &[], "cad2bambu setup").unwrap();
+            assert!(
+                next.contains(repair) && !next.contains("PowerShell"),
+                "{next}"
+            );
+            let only = |id: &str| {
+                vec![ManualGuideEntry {
+                    id: id.into(),
+                    title: String::new(),
+                    official_url: String::new(),
+                    manual_steps: Vec::new(),
+                    failure_reason: None,
+                }]
+            };
+            let next = next_step(&only("registered_apps"), &[], "x").unwrap();
+            assert!(next.contains(connect) && !next.contains(repair), "{next}");
+            // La ventana no instala las apps que se eligieron ni apaga la telemetría de cad.
+            let chosen = [AgentClientKind::CodexCli];
+            for (missing, clients) in [
+                (only("codex-cli"), &chosen[..]),
+                (only("cad_privacy"), &[][..]),
+            ] {
+                let next = next_step(&missing, clients, "cad2bambu setup --x").unwrap();
+                assert!(next.contains("cad2bambu setup --x"), "{next}");
+            }
+            // Lo que trae el instalador solo lo repone el instalador, y su guía ya lo dice.
+            assert_eq!(next_step(&only("packaged_tools"), &[], "x"), None);
+
+            let line = connected_apps_line(&[AppFamily::Claude, AppFamily::OpenAi]);
+            assert!(line.contains("Claude, ChatGPT"), "{line}");
+            assert!(!line.contains('\\') && !line.contains(".json"), "{line}");
+        }
     }
 
     #[test]

@@ -91,7 +91,8 @@ pub const REAL_TOOL_TESTS: &[&str] = &[
     "real_toast_is_recorded_by_windows",
 ];
 
-/// Instalan, actualizan y desinstalan en carpetas temporales, con otra identidad.
+/// Instalan, actualizan y desinstalan en carpetas temporales, con otra identidad, y cierran y vuelven
+/// a abrir apps de mentira.
 pub const INSTALLER_TESTS: &[&str] = &[
     "test",
     "--locked",
@@ -99,6 +100,8 @@ pub const INSTALLER_TESTS: &[&str] = &[
     "cad2bambu-setup",
     "--test",
     "windows_installer",
+    "--test",
+    "close_apps",
     "--",
     "--ignored",
 ];
@@ -283,6 +286,66 @@ mod tests {
             ISS.lines()
                 .any(|line| line.starts_with("Source:") && line.contains(&entry))
         );
+    }
+
+    fn writes_beyond_the_user(script: &str) -> Vec<&str> {
+        let own_folders = [
+            "{app}",
+            "{autoprograms}",
+            "{#DatosPanel}",
+            "{code:StateDir}",
+        ];
+        let mut section = "";
+        let mut beyond = Vec::new();
+        for line in script.lines().map(str::trim) {
+            if line.starts_with('[') {
+                section = line;
+            }
+            let target = match section {
+                "[Files]" => "DestDir: \"",
+                "[INI]" => "Filename: \"",
+                "[Dirs]" | "[Icons]" | "[InstallDelete]" | "[UninstallDelete]" => "Name: \"",
+                _ => "",
+            };
+            let is_entry = !line.is_empty() && !line.starts_with([';', '[', '#']);
+            let elsewhere = is_entry
+                && !target.is_empty()
+                && !line.split(target).nth(1).is_some_and(|path| {
+                    own_folders.iter().any(|own| path.starts_with(own)) && !path.contains("..")
+                });
+            let for_everyone =
+                is_entry && section == "[Registry]" && !line.starts_with("Root: HKCU");
+            let as_administrator = line.starts_with("PrivilegesRequiredOverridesAllowed")
+                || line.contains("Verb: ")
+                || (line.starts_with("PrivilegesRequired=") && line != "PrivilegesRequired=lowest");
+            if elsewhere || for_everyone || as_administrator {
+                beyond.push(line);
+            }
+        }
+        beyond
+    }
+
+    #[test]
+    fn script_without_redirection_guard_only_writes_in_the_users_own_folders() {
+        assert!(ISS.lines().any(|line| line == "PrivilegesRequired=lowest"));
+        assert_eq!(writes_beyond_the_user(ISS), Vec::<&str>::new());
+        for (section, line) in [
+            ("[Files]", r#"Source: "a"; DestDir: "{sys}""#),
+            ("[Files]", r#"Source: "a"; DestDir: "{app}\..\otra""#),
+            ("[Dirs]", r#"Name: "{commonappdata}\cad2bambu""#),
+            ("[INI]", r#"Filename: "{win}\a.ini"; Section: "a""#),
+            ("[InstallDelete]", r#"Type: files; Name: "{win}\a""#),
+            ("[Registry]", r#"Root: HKLM; Subkey: "a""#),
+            (
+                "[Run]",
+                r#"Filename: "{app}\a.exe"; Verb: runas; Flags: shellexec"#,
+            ),
+            ("[Setup]", "PrivilegesRequired=admin"),
+            ("[Setup]", "PrivilegesRequiredOverridesAllowed=dialog"),
+        ] {
+            let script = format!("{section}\n{line}\n");
+            assert_eq!(writes_beyond_the_user(&script), [line]);
+        }
     }
 
     #[test]

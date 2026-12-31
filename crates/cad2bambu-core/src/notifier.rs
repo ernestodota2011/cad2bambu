@@ -1,8 +1,9 @@
-use crate::{CoreError, ErrorCode, tr};
+use crate::config::config_path;
+use crate::{CoreError, ErrorCode, settings, tr};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -130,10 +131,39 @@ impl Notifier for WindowsToastNotifier {
 pub fn select_notifier(no_notify: bool) -> Arc<dyn Notifier> {
     let env_value = std::env::var_os(NO_NOTIFY_ENV);
     if notifications_enabled(no_notify, env_value.as_deref(), cfg!(windows)) {
-        Arc::new(WindowsToastNotifier)
+        Arc::new(WithSetting {
+            config: config_path(),
+            inner: WindowsToastNotifier,
+        })
     } else {
         Arc::new(NoopNotifier)
     }
+}
+
+/// Aplica el ajuste `notifications`, leído en cada aviso: el servidor MCP puede llevar horas abierto
+/// cuando la persona lo cambia. Los avisos del instalador no dependen de él.
+struct WithSetting<N> {
+    config: Option<PathBuf>,
+    inner: N,
+}
+
+impl<N: Notifier> Notifier for WithSetting<N> {
+    fn notify(&self, notice: &Notice) -> Result<(), CoreError> {
+        if notice.kind == NoticeKind::PieceReady
+            && !self.config.as_deref().is_none_or(wants_notifications)
+        {
+            return Ok(());
+        }
+        self.inner.notify(notice)
+    }
+}
+
+fn wants_notifications(config: &Path) -> bool {
+    settings::notifications(config).unwrap_or_else(|err| {
+        // `eprintln!` entra en pánico si el cliente MCP ya cerró stderr.
+        let _ = writeln!(std::io::stderr(), "cad2bambu: {err}");
+        true
+    })
 }
 
 /// El aviso es accesorio: un fallo se informa por stderr y nunca altera el resultado del trabajo.
@@ -324,6 +354,42 @@ mod tests {
         assert!(!on(true, None, true));
         assert!(!on(false, Some("1"), true));
         assert!(!on(false, None, false));
+    }
+
+    #[derive(Default)]
+    struct RecordingNotifier(std::sync::Mutex<Vec<NoticeKind>>);
+
+    impl Notifier for RecordingNotifier {
+        fn notify(&self, notice: &Notice) -> Result<(), CoreError> {
+            self.0.lock().unwrap().push(notice.kind.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_setting_silences_only_finished_parts_and_is_read_at_each_notice() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = dir.path().join("config.json");
+        let notifier = WithSetting {
+            config: Some(config.clone()),
+            inner: RecordingNotifier::default(),
+        };
+        let delivered = || {
+            for notice in [Notice::piece_ready("caja"), Notice::installer_failed(None)] {
+                notifier.notify(&notice).unwrap();
+            }
+            std::mem::take(&mut *notifier.inner.0.lock().unwrap())
+        };
+        let both = [NoticeKind::PieceReady, NoticeKind::InstallerBlocked];
+        assert_eq!(delivered(), both);
+        crate::settings::save_notifications(&config, false).unwrap();
+        assert_eq!(delivered(), [NoticeKind::InstallerBlocked]);
+        crate::settings::save_notifications(&config, true).unwrap();
+        assert_eq!(delivered(), both);
+        for unusable in [r#"{"notifications":"false"}"#, "{"] {
+            std::fs::write(&config, unusable).unwrap();
+            assert_eq!(delivered(), both, "{unusable}");
+        }
     }
 
     #[test]

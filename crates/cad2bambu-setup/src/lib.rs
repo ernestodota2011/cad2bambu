@@ -1,10 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 pub mod cad_tool;
+pub mod connections;
 pub mod installer;
 pub mod mcp_config;
 pub mod preflight;
 pub mod process;
+#[cfg(windows)]
+pub mod running_apps;
 mod skill;
 pub mod versions;
 

@@ -1,0 +1,1 @@
+Muestra firmada con la clave que firma los instaladores de cad2bambu.

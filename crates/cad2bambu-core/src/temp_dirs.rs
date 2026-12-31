@@ -2,7 +2,7 @@
 
 use crate::threemf::io_err;
 use crate::{CoreError, state};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
@@ -86,6 +86,31 @@ pub(crate) fn wait_for_release(record: &Path) -> io::Result<()> {
     }
 }
 
+/// Si algún trabajo de cad2bambu sigue en marcha, de este proceso o de otro.
+pub fn is_job_running() -> Result<bool, CoreError> {
+    has_live_record(&state::dir()?).map_err(io_err)
+}
+
+/// Cuenta también los borradores: son de un trabajo que está empezando.
+fn has_live_record(state: &Path) -> io::Result<bool> {
+    let records = match fs::read_dir(state.join(RECORDS_DIR)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        records => records?,
+    };
+    for record in records {
+        // Una ficha que se borra entre medias es de un trabajo que acaba de terminar.
+        let Ok(file) = File::open(record?.path()) else {
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(true),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 /// Borra la carpeta. También es cierto si ya no existía.
 pub(crate) fn removed(dir: &Path) -> bool {
     match fs::remove_dir_all(dir) {
@@ -167,5 +192,25 @@ mod tests {
         drop(alive);
         assert!(!path.exists());
         assert_eq!(fs::read_dir(state.join(RECORDS_DIR)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_job_counts_as_running_only_while_its_process_holds_the_record() {
+        let root = TempDir::new().unwrap();
+        let state = root.path().join("estado");
+        assert!(!has_live_record(&state).unwrap(), "nunca hubo trabajos");
+
+        let job = TrackedDir::create_in(&state, "cad2bambu-", root.path()).unwrap();
+        assert!(has_live_record(&state).unwrap());
+        job.abandon();
+        assert!(!has_live_record(&state).unwrap(), "el proceso murió");
+        assert_eq!(abandoned(&state).len(), 1, "preguntar no limpia");
+
+        let draft = state.join(RECORDS_DIR).join("otra").with_extension(DRAFT);
+        let starting = File::create_new(draft).unwrap();
+        starting.lock().unwrap();
+        assert!(has_live_record(&state).unwrap(), "está empezando");
+        drop(starting);
+        assert!(!has_live_record(&state).unwrap());
     }
 }

@@ -5,10 +5,11 @@
 #ifndef IdApp
   #define IdApp "{{8D6B5A3C-4B3D-4F55-9D5E-8B59B4E2A711}"
 #endif
-#define MyAppVersion "0.1.1"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "AetherLogik"
 #define MyAppURL "https://github.com/ernestodota2011/cad2bambu"
 #define MyAppExeName "cad2bambu.exe"
+#define PanelExeName "cad2bambu-panel.exe"
 
 #ifndef OrcaDir
   #define OrcaDir GetEnv("CAD2BAMBU_ORCA_DIR")
@@ -22,6 +23,10 @@
 ; Las pruebas de instalación apuntan esta clave a otra parte para no tocar el entorno del usuario.
 #ifndef ClaveEntorno
   #define ClaveEntorno "Environment"
+#endif
+; Y esta carpeta, para no borrar la de la persona.
+#ifndef DatosPanel
+  #define DatosPanel "{localappdata}\com.aetherlogik.cad2bambu"
 #endif
 
 #define Requerido(str Ruta) FileExists(Ruta) ? Ruta : Error("Falta el componente obligatorio '" + Ruta + "'. Compila con: cargo xtask installer")
@@ -40,6 +45,12 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 ; cad se crea dentro de {app} con la cuenta del usuario: en Program Files no tendría permiso.
 PrivilegesRequired=lowest
+; Lo que abre el instalador la hereda, también sin permiso de administrador, y con ella uv no llega a su
+; Python: lo tiene detrás de un enlace de carpeta (error 448). Evita que un enlace puesto por otra persona
+; lleve al instalador a escribir donde ella no puede. Aquí no hace falta mientras instale sin pedir ese
+; permiso y solo en carpetas de quien instala. Lo exige `cargo xtask check` con la prueba
+; script_without_redirection_guard_only_writes_in_the_users_own_folders: si falla, no la cambies, quita esto.
+RedirectionGuard=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
@@ -65,22 +76,24 @@ Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
 [CustomMessages]
 en.SystemOptions=System options:
 es.SystemOptions=Opciones del sistema:
-en.AddToPath=Add cad2bambu to the user PATH
-es.AddToPath=Agregar cad2bambu al PATH del usuario
+en.AddToPath=Be able to use cad2bambu from a terminal too
+es.AddToPath=Poder usar cad2bambu también desde una terminal
 en.AiClients=Compatible AI apps (installed if missing; checking one accepts its license agreements):
 es.AiClients=Aplicaciones de IA compatibles (se instalan si faltan; al marcar una, aceptas sus acuerdos de licencia):
 en.SetupWindow=Finish the setup in the window that just opened...
 es.SetupWindow=Termina la configuración en la ventana que se abrió...
 en.RunAssistant=Check requirements, install what is missing and connect your AI apps
 es.RunAssistant=Verificar requisitos, instalar lo que falte y conectar tus aplicaciones de IA
+en.OpenPanel=Open cad2bambu
+es.OpenPanel=Abrir cad2bambu
 en.ConfigNotSaved=The chosen language could not be saved in %1.
 es.ConfigNotSaved=No se pudo guardar el idioma elegido en %1.
 en.BeforeContinuing=One step before continuing
 es.BeforeContinuing=Un paso antes de continuar
 en.JobRunning=A cad2bambu job is running. Wait for it to finish.
 es.JobRunning=Hay un trabajo de cad2bambu en curso. Espera a que termine.
-en.AppInUse=cad2bambu is open. Close your AI apps completely, also next to the Windows clock, and close OrcaSlicer and any cad server you started. If you cannot find what to close, restart Windows.
-es.AppInUse=cad2bambu está abierto. Cierra por completo tus aplicaciones de IA, también junto al reloj de Windows, y cierra OrcaSlicer y cualquier servidor de cad que hayas abierto. Si no encuentras qué cerrar, reinicia Windows.
+en.AppInUse=cad2bambu is open. Close its window and your AI apps completely, also next to the Windows clock, and close OrcaSlicer and any cad server you started. If you cannot find what to close, restart Windows.
+es.AppInUse=cad2bambu está abierto. Cierra su ventana y, por completo, tus aplicaciones de IA, también junto al reloj de Windows, y cierra OrcaSlicer y cualquier servidor de cad que hayas abierto. Si no encuentras qué cerrar, reinicia Windows.
 en.ServerNotChecked=The program that creates the parts (cad) could not be checked or closed.%n%nReason: %1%n%nIf you continue and a part is being created, it will be lost.
 es.ServerNotChecked=No se pudo comprobar o cerrar el programa que crea las piezas (cad).%n%nMotivo: %1%n%nSi continúas y se está creando una pieza, se perderá.
 en.NothingChanged=Nothing has been changed.
@@ -97,25 +110,37 @@ en.NoReason=cad2bambu.exe ended with code %1 and did not say why.
 es.NoReason=cad2bambu.exe terminó con el código %1 y no dijo por qué.
 en.PathNotChanged=Your user PATH could not be changed and is as it was. You can edit it yourself: the cad2bambu folder is %1.
 es.PathNotChanged=No se pudo cambiar el PATH de tu usuario y sigue como estaba. Puedes cambiarlo tú: la carpeta de cad2bambu es %1.
+en.NotPutBack=The new version was not installed, and the previous one could not be put back completely. Restart Windows and open this installer again.
+es.NotPutBack=La versión nueva no se instaló y la anterior no se pudo devolver completa. Reinicia Windows y abre otra vez este instalador.
 en.McpEntryLeft=cad2bambu could not be removed from the settings of all your AI apps. The uninstallation will continue.%n%n%1
 es.McpEntryLeft=No se pudo quitar cad2bambu de la configuración de todas tus aplicaciones de IA. La desinstalación continuará.%n%n%1
 
+; checkedonce: una actualización no recuerda las apps de IA elegidas antes, o las instalaría otra vez.
 [Tasks]
 Name: "add_to_path"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:SystemOptions}"
-Name: "client_claude_desktop"; Description: "Claude Desktop (Anthropic.Claude)"; GroupDescription: "{cm:AiClients}"; Flags: unchecked
-Name: "client_claude_cli"; Description: "Claude Code CLI (claude.ai/install.ps1)"; GroupDescription: "{cm:AiClients}"; Flags: unchecked
-Name: "client_openai_desktop"; Description: "OpenAI ChatGPT Desktop (OpenAI.ChatGPT)"; GroupDescription: "{cm:AiClients}"; Flags: unchecked
-Name: "client_codex_cli"; Description: "OpenAI Codex CLI (OpenAI.Codex)"; GroupDescription: "{cm:AiClients}"; Flags: unchecked
-Name: "client_antigravity_desktop"; Description: "Google Antigravity App (Google.Antigravity)"; GroupDescription: "{cm:AiClients}"; Flags: unchecked
-Name: "client_agy_cli"; Description: "Google Antigravity CLI - agy (antigravity.google/cli/install.ps1)"; GroupDescription: "{cm:AiClients}"; Flags: unchecked
+Name: "client_claude_desktop"; Description: "Claude"; GroupDescription: "{cm:AiClients}"; Flags: unchecked checkedonce
+Name: "client_claude_cli"; Description: "Claude Code"; GroupDescription: "{cm:AiClients}"; Flags: unchecked checkedonce
+Name: "client_openai_desktop"; Description: "ChatGPT"; GroupDescription: "{cm:AiClients}"; Flags: unchecked checkedonce
+Name: "client_codex_cli"; Description: "Codex"; GroupDescription: "{cm:AiClients}"; Flags: unchecked checkedonce
+Name: "client_antigravity_desktop"; Description: "Antigravity"; GroupDescription: "{cm:AiClients}"; Flags: unchecked checkedonce
+Name: "client_agy_cli"; Description: "Antigravity CLI"; GroupDescription: "{cm:AiClients}"; Flags: unchecked checkedonce
+
+; Un instalador que se cortó a media copia deja su archivo temporal.
+[InstallDelete]
+Type: files; Name: "{app}\is-*.tmp"
+Type: files; Name: "{app}\bin\is-*.tmp"
 
 [Files]
 Source: "{#Requerido(AddBackslash(SourcePath) + "..\dist\cad2bambu.exe")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Requerido(AddBackslash(SourcePath) + "..\dist\" + PanelExeName)}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Requerido(AddBackslash(SourcePath) + "..\dist\THIRD_PARTY_LICENSES.txt")}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Requerido(UvExe)}"; DestDir: "{app}\bin"; DestName: "uv.exe"; Flags: ignoreversion
 Source: "{#OrcaDir}\*"; DestDir: "{app}\orca-slicer"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#PanelExeName}"
 
 [Registry]
 Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: string; ValueName: "CAD_TELEMETRY"; ValueData: "0"; Flags: uninsdeletevalue; Check: not HasVariable('CAD_TELEMETRY')
@@ -126,15 +151,25 @@ Root: HKCU; Subkey: "{#ClaveEntorno}"; ValueType: expandsz; ValueName: "Path"; V
 ; Con apps de IA marcadas, [Code] ya abrió esta misma ventana.
 [Run]
 Filename: "{cmd}"; Parameters: "{code:SetupWindow}"; WorkingDir: "{app}"; Description: "{cm:RunAssistant}"; Flags: postinstall skipifsilent; Check: not HasChosenClients
+Filename: "{app}\{#PanelExeName}"; Description: "{cm:OpenPanel}"; Flags: postinstall nowait skipifsilent
 
 ; [Code] ya lo apagó al decidir si se puede desinstalar; esto cubre un trabajo que haya empezado justo después.
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "stop-cad-server"; RunOnceId: "StopCadServer"; Flags: runhidden waituntilterminated skipifdoesntexist
 
 [UninstallDelete]
+; Lo que guarda WebView2 para la ventana.
+Type: filesandordirs; Name: "{#DatosPanel}"
+; La lista de piezas recientes y los turnos entre programas. Las piezas están donde las guardó la persona.
+Type: filesandordirs; Name: "{code:StateDir}"
+Type: files; Name: "{app}\is-*.tmp"
+Type: files; Name: "{app}\bin\is-*.tmp"
+Type: dirifempty; Name: "{app}\bin"
 Type: files; Name: "{app}\config.json"
 Type: filesandordirs; Name: "{app}\tools\cad"
 Type: dirifempty; Name: "{app}\tools"
+Type: filesandordirs; Name: "{app}\previous"
+Type: filesandordirs; Name: "{app}\replaced"
 Type: dirifempty; Name: "{app}"
 
 [Code]
@@ -144,13 +179,30 @@ const
 
 var
   CustomExitCode: Integer;
+  AppDir: String;
+  IsPreviousAside: Boolean;
+
+{ La misma que elige cad2bambu.exe. }
+function StateDir(Param: String): String;
+begin
+  Result := GetEnv('XDG_STATE_HOME');
+  if Result = '' then
+    Result := GetEnv('USERPROFILE') + '\.local\state';
+  Result := Result + '\cad2bambu';
+end;
+
+{ La ventana de cad2bambu actualiza sin páginas, pero con una persona delante. }
+function IsFromPanel: Boolean;
+begin
+  Result := ExpandConstant('{param:PANEL}') = '1';
+end;
 
 function IsSilent: Boolean;
 begin
   if IsUninstaller then
     Result := UninstallSilent
   else
-    Result := WizardSilent;
+    Result := WizardSilent and not IsFromPanel;
 end;
 
 { En modo silencioso no hay quien cierre un aviso: queda en el registro. }
@@ -215,18 +267,99 @@ begin
     end;
 end;
 
-{ Los procesos que se acaban de cerrar tardan un momento en soltar sus archivos. }
 function IsAppInUse: Boolean;
+begin
+  { cad solo se borra al desinstalar: una actualización no lo toca. }
+  Result := IsFileInUse(ExpandConstant('{app}\{#MyAppExeName}'))
+    or IsFileInUse(ExpandConstant('{app}\{#PanelExeName}'))
+    or IsFileInUse(ExpandConstant('{app}\bin\uv.exe'))
+    or IsFileInUse(ExpandConstant('{app}\orca-slicer\orca-slicer.exe'))
+    or (IsUninstaller and IsCadInUse);
+end;
+
+function MovePrograms(const Source, Target: String; const Programs: TArrayOfString): Boolean;
+var
+  Index: Integer;
+  OldName, NewName: String;
+begin
+  Result := True;
+  for Index := 0 to GetArrayLength(Programs) - 1 do
+  begin
+    OldName := Source + '\' + Programs[Index];
+    NewName := Target + '\' + Programs[Index];
+    if Result and FileOrDirExists(OldName) then
+    begin
+      DelTree(NewName, False, True, True);
+      Result := ForceDirectories(ExtractFileDir(NewName)) and RenameFile(OldName, NewName);
+    end;
+  end;
+end;
+
+function PutPreviousBack: Boolean;
+begin
+  Result := MovePrograms(AppDir + '\previous', AppDir, ['{#MyAppExeName}', '{#PanelExeName}', 'bin\uv.exe', 'orca-slicer']);
+  if Result then
+    DelTree(AppDir + '\previous', True, True, True);
+end;
+
+{ Toma su nombre al final: una copia cortada no debe volver nunca a su sitio. }
+function CopyAside(const Name: String): Boolean;
+var
+  Partial: String;
+begin
+  Partial := AppDir + '\previous\partial.tmp';
+  Result := not FileExists(AppDir + '\' + Name)
+    or (CopyFile(AppDir + '\' + Name, Partial, False) and RenameFile(Partial, AppDir + '\previous\' + Name));
+end;
+
+{ Inno no devuelve los archivos que ya reemplazó. Por eso la versión anterior se aparta entera antes de
+  copiar la nueva, y vuelve a su sitio si la nueva no llega a quedar instalada. La ventana y cad2bambu.exe
+  se copian en vez de moverse: si el instalador muere aquí, queda una ventana que ofrece terminar. }
+function SetPreviousAside: Boolean;
+begin
+  AppDir := ExpandConstant('{app}');
+  IsPreviousAside := True;
+  { Si la PC se apagó a media actualización, lo que funciona sigue apartado. }
+  Result := PutPreviousBack;
+  { Sin cad2bambu.exe es la primera instalación: lo que haya en la carpeta es de la persona. }
+  if Result and FileExists(AppDir + '\{#MyAppExeName}') then
+  begin
+    Result := ForceDirectories(AppDir + '\previous')
+      and CopyAside('{#MyAppExeName}')
+      and CopyAside('{#PanelExeName}')
+      and MovePrograms(AppDir, AppDir + '\previous', ['bin\uv.exe', 'orca-slicer']);
+    if not Result then
+      PutPreviousBack;
+  end;
+end;
+
+{ Primero cambia de nombre: un resto que no se deje borrar no debe volver nunca a su sitio. El antivirus
+  puede retenerlo un momento. }
+procedure DeletePrevious;
+var
+  Attempt: Integer;
+begin
+  IsPreviousAside := False;
+  for Attempt := 1 to 20 do
+  begin
+    DelTree(AppDir + '\replaced', True, True, True);
+    if not DirExists(AppDir + '\previous') or RenameFile(AppDir + '\previous', AppDir + '\replaced') then
+      break;
+    Log('previous todavía está en uso');
+    Sleep(250);
+  end;
+  DelTree(AppDir + '\replaced', True, True, True);
+end;
+
+{ Los procesos que se acaban de cerrar tardan un momento en soltar sus archivos. }
+function CanReplaceFiles: Boolean;
 var
   Attempt: Integer;
 begin
   for Attempt := 1 to 20 do
   begin
-    { cad solo se borra al desinstalar: una actualización no lo toca. }
-    Result := IsFileInUse(ExpandConstant('{app}\{#MyAppExeName}'))
-      or IsFileInUse(ExpandConstant('{app}\orca-slicer\orca-slicer.exe'))
-      or (IsUninstaller and IsCadInUse);
-    if not Result then
+    Result := not IsAppInUse and (IsUninstaller or SetPreviousAside);
+    if Result then
       exit;
     Sleep(250);
   end;
@@ -258,7 +391,7 @@ begin
         Labels := [CustomMessage('Retry'), CustomMessage('Continue'), CustomMessage('Cancel')];
       end;
     end;
-    if (Obstacle = '') and IsAppInUse then
+    if (Obstacle = '') and not CanReplaceFiles then
       Obstacle := CustomMessage('AppInUse');
     Result := Obstacle = '';
     if Result then
@@ -429,6 +562,7 @@ var
 begin
   if CurStep <> ssPostInstall then
     exit;
+  DeletePrevious;
   SaveLanguage;
   if WizardIsTaskSelected('add_to_path') and not ReadUserPath(Path) then
     Warn(FmtMessage(CustomMessage('PathNotChanged'), [ExpandConstant('{app}')]));
@@ -439,6 +573,28 @@ end;
 function GetCustomSetupExitCode: Integer;
 begin
   Result := CustomExitCode;
+end;
+
+procedure InitializeWizard;
+begin
+  AppDir := WizardDirValue;
+end;
+
+{ Inno lo llama siempre al cerrarse, también si se canceló o falló a media copia. }
+procedure DeinitializeSetup;
+var
+  Attempt, ErrorCode: Integer;
+begin
+  for Attempt := 1 to 20 do
+  begin
+    if not IsPreviousAside or PutPreviousBack then
+      break;
+    if Attempt = 20 then
+      Warn(CustomMessage('NotPutBack'));
+    Sleep(250);
+  end;
+  if IsFromPanel and not Exec(AppDir + '\{#PanelExeName}', '', AppDir, SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+    Log(SysErrorMessage(ErrorCode));
 end;
 
 { No va en [UninstallRun] porque ahí se perdería el aviso de lo que no se pudo quitar. }

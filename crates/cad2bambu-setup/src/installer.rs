@@ -5,8 +5,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::AgentClientKind;
-use crate::preflight::{CommandOutput, PreflightReport, client_install_spec, run_setup_again};
-use crate::process::{describe_exit, describe_limit, run_powershell};
+use crate::preflight::{
+    CommandOutput, PreflightReport, client_install_spec, connect_from_window, install_from_website,
+};
+use crate::process::{describe_exit, describe_limit, run_powershell, with_technical_detail};
 
 /// Bambu Studio y cad descargan cientos de MB: el margen cubre una conexión lenta.
 pub const INSTALL_STEP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -128,23 +130,14 @@ impl InstallPlan {
 
 pub fn client_step(client: &AgentClientKind) -> InstallStep {
     let spec = client_install_spec(client);
-    let mut manual_steps = vec![tr!(
-        es: "Ejecuta: {} (web oficial: {})",
-        en: "Run: {} (official website: {})",
-        spec.auto_install_cmd,
-        spec.official_url,
-    )];
-    if let Some(fallback) = spec.fallback_cmd {
-        manual_steps.push(tr!(
-            es: "Comando alternativo: {fallback}",
-            en: "Alternative command: {fallback}",
-        ));
-    }
-    manual_steps.push(tr!(
-        es: "Abre la app e inicia sesión con tu cuenta.",
-        en: "Open the app. Sign in with your account.",
-    ));
-    manual_steps.push(run_setup_again());
+    let manual_steps = vec![
+        install_from_website(&spec),
+        tr!(
+            es: "Abre la app e inicia sesión con tu cuenta.",
+            en: "Open the app. Sign in with your account.",
+        ),
+        connect_from_window(),
+    ];
     InstallStep {
         id: client.option_name().into(),
         title: spec.display_name.into(),
@@ -201,7 +194,13 @@ fn explain_failure(out: &CommandOutput) -> String {
     let exit = describe_exit(out.status_code);
     match out.status_code.and_then(winget_reason) {
         Some(reason) => format!("{reason} ({exit})"),
-        None => format!("{exit}. {}", first_non_empty(&out.stderr, &out.stdout)),
+        None => with_technical_detail(
+            &tr!(
+                es: "no se pudo terminar la instalación. Vuelve a intentarlo; si no tienes internet, conéctate antes.",
+                en: "the installation could not be finished. Try again; if you have no internet, connect first.",
+            ),
+            &format!("{exit}. {}", first_non_empty(&out.stderr, &out.stdout)),
+        ),
     }
 }
 

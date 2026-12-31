@@ -14,8 +14,8 @@ use toml_edit::{
     Array, Document, InlineTable, Item, Table, TableLike, TomlError, Value as TomlValue,
 };
 
-use crate::preflight::{SystemProbe, client_install_spec, run_setup_again};
-use crate::skill;
+use crate::preflight::{SystemProbe, client_install_spec, connect_from_window};
+use crate::skill::{self, SkillChanges};
 use crate::{AgentClientKind, CheckItem};
 
 const SERVER_NAME: &str = "cad2bambu";
@@ -42,8 +42,8 @@ impl McpTargetPaths {
                     en: "Windows does not say which your user folder is (USERPROFILE is missing), and without it there is no way to know where your AI apps keep their settings.",
                 ),
                 tr!(
-                    es: "Cierra la sesión de Windows, vuelve a entrar y ejecuta cad2bambu setup.",
-                    en: "Sign out of Windows, sign in again and run cad2bambu setup.",
+                    es: "Cierra la sesión de Windows, vuelve a entrar y abre cad2bambu otra vez.",
+                    en: "Sign out of Windows, sign in again and open cad2bambu again.",
                 ),
             )
         })?;
@@ -84,7 +84,7 @@ impl McpTargetPaths {
     }
 
     /// Los archivos donde `client` lee sus servidores MCP y cómo se escribe la entrada en cada uno.
-    fn files_of(&self, client: &AgentClientKind) -> Vec<(&Path, EntryWriter)> {
+    pub(crate) fn files_of(&self, client: &AgentClientKind) -> Vec<(&Path, EntryWriter)> {
         let claude_code = (&*self.claude_json, with_claude_code_entry as EntryWriter);
         match client {
             AgentClientKind::ClaudeDesktop => {
@@ -102,9 +102,25 @@ impl McpTargetPaths {
             }
         }
     }
+
+    /// El programa al que apunta la entrada de `path`, vacío si no dice ninguno, o `None` si no
+    /// hay entrada.
+    pub(crate) fn command_in(&self, path: &Path) -> Result<Option<String>, String> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let (_, body) = split_bom(&raw);
+        if path == self.codex_config_toml {
+            command_in_toml(body)
+        } else {
+            command_in_json(body)
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpRegistrationReport {
     pub updated_files: Vec<PathBuf>,
     /// Los archivos que no se pudieron cambiar. Las apps que los usan siguen sin el servidor.
@@ -234,8 +250,8 @@ fn not_registered(path: &Path, why: &str) -> CoreError {
             path.display(),
         ),
         tr!(
-            es: "Abre ese archivo, corrige lo que dice el motivo sin borrar lo demás y ejecuta cad2bambu setup.",
-            en: "Open that file, fix what the reason says without deleting the rest, and run cad2bambu setup.",
+            es: "Abre ese archivo, corrige lo que dice el motivo sin borrar lo demás y, en la ventana de cad2bambu, pulsa «Conectar» en Conexiones.",
+            en: "Open that file, fix what the reason says without deleting the rest and, in the cad2bambu window, press \"Connect\" under Connections.",
         ),
     )
 }
@@ -584,7 +600,7 @@ pub fn check_registered_apps(probe: &dyn SystemProbe, clients: &[AgentClientKind
         passed: !connected.is_empty() && problems.is_empty(),
         detail: detail.join(" "),
         official_url: None,
-        manual_steps: vec![run_setup_again()],
+        manual_steps: vec![connect_from_window()],
         auto_install_cmd: None,
     }
 }
@@ -597,17 +613,7 @@ fn is_registered(targets: &McpTargetPaths, client: &AgentClientKind) -> Result<b
             continue;
         }
         let shown = path.display();
-        let raw = match fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("{shown}: {e}")),
-        };
-        let (_, body) = split_bom(&raw);
-        let command = if path == targets.codex_config_toml {
-            command_in_toml(body)
-        } else {
-            command_in_json(body)
-        };
+        let command = targets.command_in(path);
         let Some(command) = command.map_err(|why| format!("{shown}: {why}"))? else {
             continue;
         };
@@ -652,35 +658,50 @@ pub struct McpRemovalReport {
     pub problems: Vec<CoreError>,
 }
 
+impl McpRemovalReport {
+    pub(crate) fn add_skills(&mut self, skills: SkillChanges) {
+        self.skill_folders.extend(skills.folders);
+        self.problems.extend(skills.problems);
+    }
+}
+
 /// Quita la entrada `cad2bambu` de todos los archivos que puede escribir
 /// [`register_mcp_for_clients`], solo si apunta a `cad2bambu_exe`. No crea archivos ni toca los que
 /// no la tienen, y un archivo con problemas no impide seguir con los demás. También borra la skill
 /// que instaló, si nadie la cambió.
 pub fn unregister_mcp(targets: &McpTargetPaths, cad2bambu_exe: &Path) -> McpRemovalReport {
-    let json_files = [
+    let files = [
         &targets.claude_json,
         &targets.claude_desktop_roaming_config,
         &targets.antigravity_mcp_json,
     ]
     .into_iter()
     .chain(&targets.claude_msix_configs)
-    .map(|path| (path, without_json_entry as EntryRemover));
-    let codex = (
-        &targets.codex_config_toml,
-        without_toml_entry as EntryRemover,
-    );
+    .chain([&targets.codex_config_toml]);
+    let mut report = remove_entries(targets, files.map(PathBuf::as_path), cad2bambu_exe);
+    let every_app = &AgentClientKind::ALL;
+    report.add_skills(skill::remove(&targets.user_home, every_app, &[]));
+    report
+}
 
+pub(crate) fn remove_entries<'a>(
+    targets: &McpTargetPaths,
+    files: impl IntoIterator<Item = &'a Path>,
+    cad2bambu_exe: &Path,
+) -> McpRemovalReport {
     let mut report = McpRemovalReport::default();
-    for (path, remover) in json_files.chain([codex]) {
+    for path in files {
+        let remover = if path == targets.codex_config_toml {
+            without_toml_entry
+        } else {
+            without_json_entry
+        };
         match remove_entry(path, cad2bambu_exe, remover) {
-            Ok(true) => report.updated_files.push(path.clone()),
+            Ok(true) => report.updated_files.push(path.to_path_buf()),
             Ok(false) => {}
             Err(problem) => report.problems.push(problem),
         }
     }
-    let skills = skill::remove(&targets.user_home);
-    report.skill_folders = skills.folders;
-    report.problems.extend(skills.problems);
     report
 }
 
@@ -719,7 +740,7 @@ fn not_checked(path: &Path, why: &str) -> CoreError {
 }
 
 /// Compara el archivo real y no el texto: la misma ruta puede estar escrita de varias formas.
-fn is_same_executable(command: Option<&str>, exe: &Path) -> bool {
+pub(crate) fn is_same_executable(command: Option<&str>, exe: &Path) -> bool {
     command
         .map(Path::new)
         .filter(|path| path.is_absolute())

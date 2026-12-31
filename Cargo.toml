@@ -3,13 +3,15 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [workspace.dependencies]
 base64 = "0.23.1"
+minisign = "0.11.0"
+minisign-verify = "0.3.2"
 quick-xml = "0.43.0"
 rmcp = { version = "3.17.1", features = ["server", "transport-io", "macros"] }
 schemars = "1.2.3"

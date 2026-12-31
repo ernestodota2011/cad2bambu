@@ -1,7 +1,5 @@
-use cad2bambu_core::{ToolchainPaths, tr};
+use cad2bambu_core::ToolchainPaths;
 use std::path::{Path, PathBuf};
-
-use crate::preflight::run_setup_again;
 
 pub const CAD_VERSION: &str = ToolchainPaths::CAD_VERSION;
 pub const CAD_STEP_ID: &str = "cad_tool";
@@ -33,26 +31,6 @@ pub fn install_command(uv_exe: &Path, base: &Path) -> String {
         "{dirs}& {} tool install 'cad=={CAD_VERSION}' --python {CAD_PYTHON} --managed-python --force --no-config --no-progress",
         quote(uv_exe)
     )
-}
-
-pub fn manual_steps(uv_exe: &Path, base: &Path) -> Vec<String> {
-    vec![
-        tr!(
-            es: "Abre PowerShell (menú Inicio, escribe PowerShell) con conexión a internet.",
-            en: "Open PowerShell (Start menu, type PowerShell) with an internet connection.",
-        ),
-        tr!(
-            es: "Copia y pega esta línea completa: {}",
-            en: "Copy and paste this whole line: {}",
-            install_command(uv_exe, base),
-        ),
-        tr!(
-            es: "Comprueba el resultado con: & {} --version (debe responder cad {CAD_VERSION}).",
-            en: "Check the result with: & {} --version (it must answer cad {CAD_VERSION}).",
-            quote(&cad_exe(base)),
-        ),
-        run_setup_again(),
-    ]
 }
 
 pub(crate) fn quote(path: &Path) -> String {

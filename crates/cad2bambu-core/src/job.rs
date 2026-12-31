@@ -2,7 +2,7 @@ use crate::manifest::relative_name;
 use crate::temp_dirs::{TrackedDir, for_each_abandoned, removed};
 use crate::threemf::io_err;
 use crate::validation::owns_script;
-use crate::{CoreError, ErrorCode, state, tr};
+use crate::{CoreError, ErrorCode, history, state, tr};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const EXTRA_VIEWS: [&str; 3] = ["front", "right", "top"];
 const LOCK_FILE: &str = ".cad2bambu.lock";
-const MANIFEST_FILE: &str = "manifest.json";
+pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 const VALIDATION_FILE: &str = "validation.json";
 const GCODE_SUFFIX: &str = ".gcode.3mf";
 const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -291,10 +291,16 @@ impl JobLease {
         // Quien cancela suelta este futuro en un punto de espera. Este es el último: desde aquí la
         // entrega ya no se interrumpe.
         tokio::task::yield_now().await;
-        match self.stage.take() {
-            Some(stage) => stage.publish(),
-            None => Ok(()),
+        let Some(stage) = self.stage.take() else {
+            return Ok(());
+        };
+        // El manifiesto es lo último que prepara una conversión: sin él no hay pieza que anotar.
+        let converted = stage.staged(&self.layout.manifest_json).is_file();
+        stage.publish()?;
+        if converted {
+            history::record_delivered(&self.layout.dir);
         }
+        Ok(())
     }
 }
 

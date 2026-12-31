@@ -14,6 +14,7 @@ pub mod engine;
 mod expected;
 pub mod extruders;
 pub mod filaments;
+pub mod history;
 pub mod job;
 pub mod lang;
 pub mod manifest;
@@ -23,11 +24,14 @@ mod placement;
 mod prepare;
 mod process;
 pub mod profiles;
+pub mod settings;
 mod slicer;
 mod state;
 mod temp_dirs;
 mod threemf;
 pub mod toolchain;
+#[cfg(windows)]
+pub mod update;
 mod validation;
 
 pub use cad::{GeometryInspection, build_and_validate_script, inspect_3mf_geometry};
@@ -50,6 +54,7 @@ pub use profiles::{
     FlattenedBambuProfiles, OrcaProfiles, build_orca_profiles, build_orca_profiles_from_template,
     flatten_bambu_profiles, validate_filament_colors,
 };
+pub use temp_dirs::is_job_running;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorCode {

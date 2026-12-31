@@ -188,7 +188,11 @@ fn everything_shown_when_all_checks_fail() -> Vec<String> {
     );
     assert!(report.checks.iter().all(|check| !check.passed));
     for check in report.checks.iter().chain(&report.bundled_repairs) {
-        let says_how_to_go_on = |step: &String| step.contains("cad2bambu setup");
+        let says_how_to_go_on = |step: &String| {
+            ["menú Inicio", "Start menu", "instalador", "installer"]
+                .iter()
+                .any(|way| step.contains(way))
+        };
         assert!(
             check.manual_steps.iter().any(says_how_to_go_on),
             "{check:?}"
@@ -503,7 +507,10 @@ fn every_step_is_tried_and_the_new_check_decides_what_is_missing() {
     assert_eq!(
         reasons,
         [
-            ("roto", "código 1603. detalle del instalador"),
+            (
+                "roto",
+                "no se pudo terminar la instalación. Vuelve a intentarlo; si no tienes internet, conéctate antes.\n  Detalle técnico: código 1603. detalle del instalador"
+            ),
             (
                 "sin-rastro",
                 "su instalador terminó sin error, pero todavía no aparece en tu PC"
@@ -728,4 +735,83 @@ fn windows_system_probe_reads_real_os_and_disk_space() {
     assert_eq!(os.arch, "x86_64");
     let free = probe.free_disk_bytes(&std::env::temp_dir()).unwrap();
     assert!(free > 0);
+}
+
+fn answered_with(stderr: &str) -> Result<CommandOutput, String> {
+    Ok(CommandOutput {
+        success: false,
+        status_code: Some(2),
+        stdout: String::new(),
+        stderr: stderr.into(),
+    })
+}
+
+/// Lo que dice un programa en inglés va entero, pero aparte de lo que se le explica a la persona.
+#[test]
+fn what_a_program_says_goes_apart_from_the_explanation() {
+    const RAW: &str = "error: Failed to create Python minor version link directory\n  cause: The path cannot be traversed because it contains an untrusted mount point. (os error 448)";
+    let check_shape = |shown: &str, label: &str| {
+        let (plain, detail) = shown
+            .split_once(label)
+            .unwrap_or_else(|| panic!("falta {label:?} en {shown}"));
+        for line in RAW.lines().map(str::trim) {
+            assert!(!plain.contains(line), "{shown}");
+            assert!(detail.contains(line), "{shown}");
+        }
+    };
+    let install_dir = Path::new(r"C:\cad2bambu");
+    let cfg = PreflightConfig {
+        target_install_dir: install_dir.to_path_buf(),
+        selected_clients: vec![],
+    };
+    let cad = cad_exe(install_dir);
+    let version = format!("{} --version", cad.display());
+
+    for (language, label) in [
+        (Language::Es, "Detalle técnico: "),
+        (Language::En, "Technical detail: "),
+    ] {
+        let _language = use_in_this_thread(language);
+
+        let mut probe = MockSystemProbe::healthy_windows_default(install_dir);
+        probe.remove_file(&cad);
+        let plan = InstallPlan::from_preflight(&run_preflight(&probe, &cfg), &[]);
+        let mut runner = MockCommandRunner::default();
+        runner
+            .responses
+            .insert(plan.steps[0].command.clone(), answered_with(RAW));
+        let failures = run_steps(&plan.steps, &runner);
+        check_shape(&failures["cad_tool"], label);
+
+        let mut probe = MockSystemProbe::healthy_windows_default(install_dir);
+        probe.set_command_response(&version, answered_with(RAW));
+        check_shape(&run_preflight(&probe, &cfg).checks[5].detail, label);
+
+        let mut probe = MockSystemProbe::healthy_windows_default(install_dir);
+        let telemetry = format!("{} telemetry off", cad.display());
+        probe.set_command_response(&telemetry, answered_with(RAW));
+        let err = apply_cad_privacy_hardening(&probe, &cad).unwrap_err();
+        check_shape(&err.message, label);
+    }
+}
+
+/// Quien instala cad2bambu no sabe de carpetas ni de órdenes. El inventario de versiones no cuenta:
+/// `setup` no lo enseña.
+#[test]
+fn a_failed_setup_shows_no_folders_nor_commands() {
+    for language in [Language::Es, Language::En] {
+        let _language = use_in_this_thread(language);
+        for text in everything_shown_when_all_checks_fail() {
+            for technical in [
+                r"C:\",
+                "PowerShell",
+                "winget install",
+                "cad2bambu setup",
+                "$env:",
+                "CAD2BAMBU_",
+            ] {
+                assert!(!text.contains(technical), "{technical:?} en {text}");
+            }
+        }
+    }
 }

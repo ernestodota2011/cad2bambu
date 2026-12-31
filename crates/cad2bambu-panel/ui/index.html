@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>cad2bambu</title>
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<div id="panel">
+  <header>
+    <span class="marca">cad<i>2</i>bambu</span>
+    <nav id="nav"></nav>
+    <button class="tema" id="tema" role="switch"><b data-t="light"></b><span class="pista"></span><b data-t="dark"></b></button>
+  </header>
+  <main id="main"></main>
+  <div id="aviso" role="status" aria-live="polite" hidden></div>
+  <footer>
+    <span id="version"></span>
+    <button class="enlace" id="buscar" data-do="search"></button>
+    <button class="enlace" id="ayuda" data-do="help"></button>
+    <div id="nueva"><span role="status"></span><div></div></div>
+  </footer>
+</div>
+<script src="texts.js"></script>
+<script src="drawings.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>

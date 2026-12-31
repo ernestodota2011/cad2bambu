@@ -1992,6 +1992,25 @@ mod tests {
     const JOB: &str = "Cajón pequeño ñ";
 
     #[tokio::test]
+    async fn only_a_finished_conversion_joins_the_recent_pieces() {
+        let mut studio = FakeStudio::new();
+        let source = studio.root.path().join("pieza.cad.3mf");
+        write_source(&source);
+        let out = studio.root.path().join("Diseños de prueba");
+        let recorded = || {
+            let pieces = crate::history::recent_pieces(50).unwrap();
+            let mine = pieces.into_iter().filter(|p| p.folder.starts_with(&out));
+            mine.map(|p| p.manifest.job_name).collect::<Vec<_>>()
+        };
+        studio.defect = Some(Defect::OffTheBed);
+        studio.convert(&source, "fallida").await.unwrap_err();
+        assert!(recorded().is_empty());
+        studio.defect = None;
+        studio.convert(&source, JOB).await.unwrap();
+        assert_eq!(recorded(), [JOB]);
+    }
+
+    #[tokio::test]
     async fn converting_onto_its_own_input_keeps_the_original_model() {
         let studio = FakeStudio::new();
         let dir = studio.root.path().join("Diseños de prueba").join(JOB);

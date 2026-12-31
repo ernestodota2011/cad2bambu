@@ -6,9 +6,9 @@
 
 Write something like "make me a box with a lid" to Claude, ChatGPT/Codex or Antigravity, and cad2bambu gives you a file that opens in Bambu Studio, ready for the Bambu Lab P2S printer. You do not need to know 3D design or programming.
 
-[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.1.1/cad2bambu-setup-0.1.1-x64.exe)
+[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.2.0/cad2bambu-setup-0.2.0-x64.exe)
 
-Version 0.1.1 · Windows 10 or 11, 64-bit · about 160 MB · free
+Version 0.2.0 · Windows 10 or 11, 64-bit · about 160 MB · free
 
 ![A blue box and its orange lid on the printer plate](docs/assets/box-with-lid.png)
 
@@ -23,9 +23,11 @@ If Bambu Studio is missing, the installation offers to add it.
 ## Install it
 
 1. **Download it** with the green button above. The file goes to your Downloads folder.
-2. **Open it** with a double click. If Windows shows "Windows protected your PC", press **More info** and then **Run anyway**. It appears because the program does not have a digital signature yet. Download it only from this page.
-3. **Follow the steps** and, on the last screen, keep the box checked to install what is missing and connect your AI apps.
-4. **A black window with text opens.** This is normal. It tells you what is missing and asks if you want to install it: type `y` and press Enter. It can take several minutes.
+2. **Open it** with a double click. If Windows shows "Windows protected your PC", press **More info** and then **Run anyway**. It appears because the installer does not have the signature Windows looks for yet. Download it only from this page.
+3. **Follow the steps.** On the last screen keep both boxes checked, **Check requirements, install what is missing and connect your AI apps** and **Open cad2bambu**, and press **Finish**.
+4. **A black window with text opens.** This is normal. It tells you what is missing and asks if you want to install it: type `y` and press Enter. It can take several minutes. When it is done, press any key to close it: the cad2bambu window opens.
+
+   If you checked an AI app to be installed in an earlier step, the black window shows up sooner, during the installation, and the last screen only has **Open cad2bambu**.
 5. **Close your AI app completely**, also the icon next to the Windows clock, and open it again.
 
 ## Ask for your first part
@@ -35,6 +37,22 @@ Copy this message into your AI app and change it as you like:
 > Use cad2bambu to make me an 80 × 60 × 30 mm box with a lid. Blue box, orange lid. Save it in my Documents folder, inside "3D parts".
 
 The first time takes longer. When it is done, Windows notifies you and your AI app tells you where it is.
+
+## The cad2bambu window
+
+Look for **cad2bambu** in the Start menu. There you connect your AI apps, see your latest parts, check that everything is in order and choose the language.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-connections-dark.png">
+  <img alt="cad2bambu window with Claude and ChatGPT connected, and a button to connect Antigravity" src="docs/assets/window-connections-light.png">
+</picture>
+
+Your latest parts, with their size and colors:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-parts-dark.png">
+  <img alt="cad2bambu window with a blue box and its orange lid, and buttons to open it in Bambu Studio or open its folder" src="docs/assets/window-parts-light.png">
+</picture>
 
 ## Print it
 
@@ -51,9 +69,9 @@ The first time takes longer. When it is done, Windows notifies you and your AI a
 
 **Is it free?** cad2bambu is. Your AI app may have its own limits or costs.
 
-**My AI app cannot find cad2bambu.** Close it completely and open it again. If nothing changes, run the installer again and keep the last box checked.
+**My AI app cannot find cad2bambu.** Open the cad2bambu window and, under **Connections**, press **Connect** on your app (or **Repair**, if that is the button shown). Then close your AI app completely, also the icon next to the clock, and open it again. If nothing changes, run the installer again and keep the boxes on the last screen checked.
 
-**How do I update it?** Download the new version from here and open it. You do not need to uninstall the old one.
+**How do I update it?** Open the cad2bambu window. If there is a new version, it tells you: press **Update** and then **Install now**. Before installing it, the window checks that it has our signature. Always update from there: if you download it from here and open it, that check is not done. If the window warns you that a version does not have our signature, do not download it from here either, and [tell us](https://github.com/ernestodota2011/cad2bambu/issues). You do not need to uninstall the old one.
 
 **How do I remove it?** In Windows: Settings → Apps → cad2bambu → Uninstall.
 

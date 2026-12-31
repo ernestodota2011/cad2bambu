@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-`cad2bambu` is licensed under the [MIT License](LICENSE). It runs the tools in entries 1 to 4 as separate command-line processes, without modifying them or linking their code into `cad2bambu.exe`. The libraries in entry 5 are linked into it.
+`cad2bambu` is licensed under the [MIT License](LICENSE). It runs the tools in entries 1 to 4 as separate command-line processes, without modifying them or linking their code into `cad2bambu.exe` or `cad2bambu-panel.exe`. The libraries in entry 5 are linked into them.
 
 1. **text-to-cad (`cad` `0.11.30`)**
    - **License:** MIT License
@@ -25,9 +25,9 @@
    - **Source:** `https://github.com/bambulab/BambuStudio`
    - **Integration:** Not bundled inside `cad2bambu`; detected from the user's official Windows installation (or installed from Bambu Lab's official distribution channel only after explicit user confirmation).
 
-5. **Rust libraries linked into `cad2bambu.exe`**
-   - The Rust standard library and the crates pinned in `Cargo.lock` that are compiled into the Windows x64 build are statically linked into the executable.
-   - Their license and notice texts, together with uv's, are in `THIRD_PARTY_LICENSES.txt`. `cargo xtask dist` generates it and the installer places it next to `cad2bambu.exe`.
+5. **Rust libraries linked into `cad2bambu.exe` and `cad2bambu-panel.exe`**
+   - The Rust standard library and the crates pinned in `Cargo.lock` that are compiled into the Windows x64 build are statically linked into the executables.
+   - Their license and notice texts, together with uv's, are in `THIRD_PARTY_LICENSES.txt`. `cargo xtask dist` generates it and the installer places it next to them.
    - Direct and transitive Rust crate dependencies declared in `Cargo.toml` and pinned in `Cargo.lock` remain under their respective open-source licenses.
    - `sys-locale` `0.3.2` (reads the Windows display language): MIT License or Apache License 2.0, Copyright (c) 2021 1Password, `https://github.com/1Password/sys-locale`.
 

@@ -31,7 +31,8 @@ fn main() -> ExitCode {
         ["dist"] => dist(),
         ["installer"] => build_installer(&[]),
         ["installer", "--fast"] => build_installer(&["/DCompresion=zip/1"]),
-        _ => Err("uso: cargo xtask check | dist | installer [--fast]".into()),
+        ["sign"] => sign(),
+        _ => Err("uso: cargo xtask check | dist | installer [--fast] | sign".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -108,22 +109,26 @@ fn dist() -> Outcome {
             "--release",
             "--package",
             "cad2bambu",
+            "--package",
+            "cad2bambu-panel",
             "--config",
             &rustflags::release(&local),
         ],
     )?;
     fs::create_dir_all("dist").map_err(|e| e.to_string())?;
-    let exe = workspace.target_dir.join("release").join("cad2bambu.exe");
-    let shown = exe.display();
-    let bytes = fs::read(&exe).map_err(|e| format!("{shown}: {e}"))?;
-    if installer::needs_vc_runtime(&bytes) {
-        return Err(format!(
-            "{shown} depende de VCRUNTIME140.dll y no arrancaría en un Windows limpio; revisa que RUSTFLAGS no esté definida"
-        ));
-    }
     let secrets = leaks::secrets(&home, &user, &workspace.root);
-    leaks::check("el ejecutable", &bytes, &secrets)?;
-    fs::copy(&exe, "dist/cad2bambu.exe").map_err(|e| format!("{shown}: {e}"))?;
+    for name in ["cad2bambu.exe", "cad2bambu-panel.exe"] {
+        let exe = workspace.target_dir.join("release").join(name);
+        let shown = exe.display();
+        let bytes = fs::read(&exe).map_err(|e| format!("{shown}: {e}"))?;
+        if installer::needs_vc_runtime(&bytes) {
+            return Err(format!(
+                "{shown} depende de VCRUNTIME140.dll y no arrancaría en un Windows limpio; revisa que RUSTFLAGS no esté definida"
+            ));
+        }
+        leaks::check(name, &bytes, &secrets)?;
+        fs::copy(&exe, Path::new("dist").join(name)).map_err(|e| format!("{shown}: {e}"))?;
+    }
     write_licenses(&workspace)
 }
 
@@ -135,6 +140,8 @@ fn write_licenses(workspace: &metadata::Metadata) -> Outcome {
             "--locked",
             "--package",
             "cad2bambu",
+            "--package",
+            "cad2bambu-panel",
             "--target",
             metadata::TARGET,
             "--edges",
@@ -190,6 +197,27 @@ fn build_installer(options: &[&str]) -> Outcome {
         Ok(())
     } else {
         Err(format!("ISCC no pudo compilar {}", installer::SCRIPT))
+    }
+}
+
+/// Firma el instalador ya compilado. El comentario firmado es su nombre, que lleva la versión: la ventana
+/// lo exige para que un instalador viejo no pase por uno nuevo.
+fn sign() -> Outcome {
+    let var = |name: &str| env::var(name).map_err(|e| format!("{name}: {e}"));
+    let minisign = var("CAD2BAMBU_MINISIGN_EXE")?;
+    let private = var("CAD2BAMBU_SIGNING_KEY")?;
+    let name = format!("cad2bambu-setup-{}-x64.exe", env!("CARGO_PKG_VERSION"));
+    let setup = format!("dist/installer/{name}");
+    output(
+        &minisign,
+        &["-S", "-W", "-s", &private, "-t", &name, "-m", &setup],
+    )?;
+    let public = "installer/cad2bambu.pub";
+    let signed = output(&minisign, &["-V", "-H", "-Q", "-p", public, "-m", &setup])?;
+    if signed.trim() == name {
+        Ok(())
+    } else {
+        Err(format!("la firma nombra otro archivo: {}", signed.trim()))
     }
 }
 

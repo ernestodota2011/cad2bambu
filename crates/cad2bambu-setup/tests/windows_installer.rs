@@ -5,7 +5,9 @@
 //! Con `CAD2BAMBU_0_1_0_EXE`, la actualización parte del ejecutable publicado en vez del actual.
 #![cfg(windows)]
 
+use cad2bambu_core::update::INSTALLER_ARGS;
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
@@ -21,11 +23,19 @@ const STOPPED_BEFORE_CHANGES: i32 = 1;
 const CLIENTS_NOT_INSTALLED: i32 = 20;
 
 /// Hace de cad2bambu.exe: apunta con qué lo llamaron y contesta lo que diga `<subcomando>.txt`,
-/// con el código en la primera línea y el error en las demás.
+/// con el código en la primera línea y el error en las demás. Sin argumentos hace de la ventana.
+/// Si está `python-de-uv`, apunta también si puede leer lo que hay detrás de ese enlace.
 const DOUBLE: &str = r#"
 fn main() {
     let dir = std::path::PathBuf::from(std::env::var_os("CAD2BAMBU_DOUBLE").unwrap());
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        args.push("panel".into());
+    }
+    let link = dir.join("python-de-uv");
+    if std::fs::symlink_metadata(&link).is_ok() && std::fs::read_dir(&link).is_err() {
+        args.push("(enlace bloqueado)".into());
+    }
     let calls = dir.join("calls.txt");
     let before = std::fs::read_to_string(&calls).unwrap_or_default();
     std::fs::write(&calls, before + &args.join(" ") + "\n").unwrap();
@@ -54,6 +64,7 @@ impl Trial {
             "LICENSE",
             "THIRD_PARTY_NOTICES.md",
             "dist/THIRD_PARTY_LICENSES.txt",
+            "dist/cad2bambu-panel.exe",
             "uv.exe",
             "orca/orca-slicer.exe",
             "orca/vcruntime140.dll",
@@ -73,6 +84,11 @@ impl Trial {
         self.path("app").to_str().unwrap().to_owned()
     }
 
+    fn shortcut(&self) -> PathBuf {
+        self.path(r"home\AppData\Roaming\Microsoft\Windows\Start Menu\Programs")
+            .join(format!("{}.lnk", self.id))
+    }
+
     fn registry_key(&self) -> String {
         format!(r"HKCU\Software\{}", self.id)
     }
@@ -83,6 +99,11 @@ impl Trial {
             assert!(script.contains(isolated), "{isolated}");
         }
         assert!(!script.contains("'Environment'"));
+        // Se cambia al compilar, o solo cuenta al elegir una app de IA, que aquí no se hace.
+        for line in script.lines().filter(|l| l.contains("{localappdata}")) {
+            let isolated = ["#define DatosPanel", "Tasks: client_"];
+            assert!(isolated.iter().any(|part| line.contains(part)), "{line}");
+        }
         for line in script.lines().filter(|line| line.starts_with("Root:")) {
             assert!(line.contains("{#ClaveEntorno}"), "{line}");
         }
@@ -103,6 +124,10 @@ impl Trial {
             .arg(format!("/DIdApp={}", self.id))
             .arg(format!("/DMyAppName={}", self.id))
             .arg(format!(r"/DClaveEntorno=Software\{}", self.id))
+            .arg(format!(
+                "/DDatosPanel={}",
+                self.path("datos-panel").display()
+            ))
             .arg(format!("/DOrcaDir={}", self.path("orca").display()))
             .arg(format!("/DUvExe={}", self.path("uv.exe").display()))
             .arg(self.path("installer/cad2bambu.iss"))
@@ -117,6 +142,10 @@ impl Trial {
     }
 
     fn compile_with_double(&self) -> PathBuf {
+        self.compile_script_with_double(SCRIPT, "doble")
+    }
+
+    fn compile_script_with_double(&self, script: &str, name: &str) -> PathBuf {
         assert!(!SCRIPT.contains("winget"), "instalaría apps en esta PC");
         let source = self.path("double/main.rs");
         let exe = self.path("double/double.exe");
@@ -127,7 +156,8 @@ impl Trial {
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", text(&out));
-        self.compile(SCRIPT, &exe, "doble")
+        fs::copy(&exe, self.path("dist/cad2bambu-panel.exe")).unwrap();
+        self.compile(script, &exe, name)
     }
 
     fn double_answers(&self, subcommand: &str, code: i32, error: &str) {
@@ -141,6 +171,19 @@ impl Trial {
         let calls = fs::read_to_string(&file).unwrap_or_default();
         let _ = fs::remove_file(file);
         calls.lines().map(str::to_owned).collect()
+    }
+
+    /// Las llamadas hasta que se abre la ventana, que el instalador no espera.
+    fn calls_until_the_window_opens(&self) -> Vec<String> {
+        let start = Instant::now();
+        while start.elapsed() < RUN_LIMIT / 9 {
+            let calls = fs::read_to_string(self.path("double/calls.txt")).unwrap_or_default();
+            if calls.lines().any(|call| call.starts_with("panel")) {
+                return self.double_calls();
+            }
+            sleep(Duration::from_millis(50));
+        }
+        panic!("la ventana no volvió a abrirse");
     }
 
     /// Las apps de IA, cad y los temporales del proceso quedan dentro de `home`.
@@ -167,11 +210,24 @@ impl Trial {
 
     /// Sin /SUPPRESSMSGBOXES: si algo pregunta en modo silencioso, vence el plazo.
     fn run(&self, exe: &Path, args: &[&str]) -> (i32, String) {
+        self.run_as(&SILENT, exe, args)
+    }
+
+    /// Como lo abre la ventana. Aquí nadie contesta a los avisos: cada uno se cierra con «Cancelar».
+    fn update_from_the_window(&self, installer: &Path) -> (i32, String) {
+        self.run_as(
+            &INSTALLER_ARGS,
+            installer,
+            &["/LANG=es", "/SUPPRESSMSGBOXES"],
+        )
+    }
+
+    fn run_as(&self, mode: &[&str], exe: &Path, args: &[&str]) -> (i32, String) {
         let log = self.path("registro.txt");
         let _ = fs::remove_file(&log);
         let mut child = self
             .command(exe)
-            .args(SILENT)
+            .args(mode)
             .args(args)
             .arg(format!("/LOG={}", log.display()))
             .spawn()
@@ -343,9 +399,13 @@ fn what_the_person_already_had_is_neither_changed_nor_deleted() {
         pc.set_value(name, "REG_SZ", "suya");
     }
     let before = pc.values();
+    let theirs = pc.path("app/orca-slicer/suyo.txt");
+    fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    fs::write(&theirs, "suyo").unwrap();
 
     let (code, log) = pc.install(&installer, "add_to_path");
     assert_eq!(code, 0);
+    assert!(theirs.is_file());
     assert_eq!(pc.values(), before);
     assert!(log.contains("No se pudo cambiar el PATH"), "{log}");
     assert_eq!(pc.uninstall().0, 0);
@@ -385,10 +445,24 @@ fn updating_from_0_1_0_and_uninstalling_leaves_nothing_behind() {
     assert_eq!(fs::read(&config).unwrap(), theirs);
     let installed = fs::read(pc.path("app/cad2bambu.exe")).unwrap();
     assert!(installed == fs::read(built_exe()).unwrap());
+    assert!(pc.path("app/cad2bambu-panel.exe").is_file());
+    let shortcut = pc.shortcut();
+    assert!(shortcut.is_file(), "{}", shortcut.display());
+    fs::create_dir(pc.path("datos-panel")).unwrap();
+    let state = pc.path("home/cad2bambu");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("pieces.json"), "[]").unwrap();
+    let neighbour = pc.path("home/otro-programa");
+    fs::create_dir(&neighbour).unwrap();
+    for cut in ["app/is-ABCDE.tmp", "app/bin/is-FGHIJ.tmp"] {
+        fs::write(pc.path(cut), "a medias").unwrap();
+    }
 
     assert_eq!(pc.uninstall().0, 0);
+    assert!(!state.exists() && neighbour.is_dir());
     assert_eq!(pc.values(), [expandable(THEIRS), None, None, None]);
-    assert!(!pc.path("app").exists());
+    assert!(!pc.path("app").exists() && !pc.path("datos-panel").exists());
+    assert!(!shortcut.exists());
 }
 
 #[test]
@@ -524,4 +598,219 @@ fn a_silent_install_asks_for_the_chosen_apps_and_says_if_one_is_missing() {
         assert_eq!(about_apps, call.iter().collect::<Vec<_>>());
     }
     assert_eq!(pc.uninstall().0, 0);
+}
+
+#[test]
+#[ignore = "instala de verdad en carpetas temporales; necesita Inno Setup 7"]
+fn a_silent_update_does_not_install_the_ai_apps_again() {
+    let pc = Trial::new();
+    let installer = pc.compile_with_double();
+    assert_eq!(pc.install(&installer, "client_codex_cli").0, 0);
+    let chosen = "install-clients codex-cli".to_owned();
+    assert!(pc.double_calls().contains(&chosen));
+
+    let dir = format!("/DIR={}", pc.app());
+    for time in ["primera", "segunda"] {
+        assert_eq!(pc.run(&installer, &[&dir]).0, 0);
+        let calls = pc.double_calls();
+        assert!(
+            !calls.iter().any(|call| call.contains("clients")),
+            "{time}: {calls:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "instala de verdad en carpetas temporales; necesita Inno Setup 7"]
+fn an_update_from_the_window_changes_everything_or_nothing_and_opens_it_again() {
+    let pc = Trial::new();
+    let installer = pc.compile_with_double();
+    assert_eq!(pc.install(&installer, "client_codex_cli").0, 0);
+    fs::write(pc.path("app/config.json"), "{\"suyo\": 1}").unwrap();
+    for old in ["app/bin/uv.exe", "app/orca-slicer/solo-antes.dll"] {
+        fs::write(pc.path(old), "versión anterior").unwrap();
+    }
+    pc.double_calls();
+    let files = pc.installed_files();
+
+    pc.double_answers("stop-cad-server", 3, "");
+    let (code, log) = pc.update_from_the_window(&installer);
+    assert_eq!(code, STOPPED_BEFORE_CHANGES);
+    assert!(
+        log.contains("Hay un trabajo de cad2bambu en curso"),
+        "{log}"
+    );
+    pc.calls_until_the_window_opens();
+    assert!(pc.installed_files() == files);
+    pc.double_answers("stop-cad-server", 0, "");
+
+    // El segundo solo se nota al apartar la carpeta, con otros programas ya apartados.
+    for open in ["app/cad2bambu.exe", "app/orca-slicer/LICENSE.txt"] {
+        let held = File::open(pc.path(open)).unwrap();
+        let (code, log) = pc.update_from_the_window(&installer);
+        assert_eq!(code, STOPPED_BEFORE_CHANGES, "{open}");
+        assert!(log.contains("cad2bambu está abierto"), "{log}");
+        pc.calls_until_the_window_opens();
+        assert!(pc.installed_files() == files, "{open}");
+        drop(held);
+    }
+
+    let (code, log) = pc.update_from_the_window(&installer);
+    assert_eq!(code, 0, "{log}");
+    let calls = pc.calls_until_the_window_opens();
+    assert!(
+        !calls.iter().any(|call| call.contains("clients")),
+        "{calls:?}"
+    );
+    assert_eq!(fs::read(pc.path("app/bin/uv.exe")).unwrap(), b"uv.exe");
+    assert_eq!(
+        fs::read(pc.path("app/config.json")).unwrap(),
+        b"{\"suyo\": 1}"
+    );
+    for gone in ["orca-slicer/solo-antes.dll", "previous", "replaced"] {
+        assert!(!pc.path("app").join(gone).exists(), "{gone}");
+    }
+    assert_eq!(pc.uninstall().0, 0);
+    assert!(!pc.path("app").exists());
+}
+
+#[test]
+#[ignore = "instala de verdad en carpetas temporales; necesita Inno Setup 7"]
+fn an_update_that_fails_halfway_leaves_the_previous_version_working() {
+    let pc = Trial::new();
+    let installer = pc.compile_with_double();
+    assert_eq!(pc.install(&installer, "").0, 0);
+    // Se copia después de los dos primeros programas, y una carpeta con ese nombre no deja.
+    let obstacle = pc.path("app/THIRD_PARTY_NOTICES.md");
+    fs::remove_file(&obstacle).unwrap();
+    fs::create_dir(&obstacle).unwrap();
+    fs::write(obstacle.join("algo.txt"), "").unwrap();
+    for old in [
+        "app/cad2bambu.exe",
+        "app/cad2bambu-panel.exe",
+        "app/bin/uv.exe",
+        "app/orca-slicer/orca-slicer.exe",
+    ] {
+        // Un programa sigue funcionando con algo añadido al final.
+        let mut file = File::options().append(true).open(pc.path(old)).unwrap();
+        file.write_all("versión anterior".as_bytes()).unwrap();
+    }
+    pc.double_calls();
+    let without_uninstaller = || {
+        let mut files = pc.installed_files();
+        files
+            .retain(|(path, _)| !path.ends_with("unins000.exe") && !path.ends_with("unins000.dat"));
+        files
+    };
+    let files = without_uninstaller();
+
+    let (code, log) = pc.update_from_the_window(&installer);
+    assert_ne!(code, 0);
+    assert_ne!(code, STOPPED_BEFORE_CHANGES, "{log}");
+    pc.calls_until_the_window_opens();
+    assert!(without_uninstaller() == files);
+
+    // Como si la PC se hubiera apagado con la versión anterior apartada.
+    fs::create_dir(pc.path("app/previous")).unwrap();
+    fs::rename(pc.path("app/bin"), pc.path("app/previous/bin")).unwrap();
+    let (code, _) = pc.update_from_the_window(&installer);
+    assert_ne!(code, 0);
+    pc.calls_until_the_window_opens();
+    assert!(without_uninstaller() == files);
+
+    fs::remove_dir_all(&obstacle).unwrap();
+    assert_eq!(pc.update_from_the_window(&installer).0, 0);
+    pc.calls_until_the_window_opens();
+    assert_eq!(fs::read(pc.path("app/bin/uv.exe")).unwrap(), b"uv.exe");
+    assert_eq!(pc.uninstall().0, 0);
+    assert!(!pc.path("app").exists());
+}
+
+/// Matar el instalador es lo único que no le deja devolver la versión anterior.
+#[test]
+#[ignore = "instala de verdad en carpetas temporales; necesita Inno Setup 7"]
+fn an_update_killed_before_copying_anything_still_leaves_a_window_to_open() {
+    let pc = Trial::new();
+    // Con programas tan pequeños, ese instante no dura lo bastante para acertarle.
+    let step = "if CurStep <> ssPostInstall then";
+    assert_eq!(SCRIPT.matches(step).count(), 1);
+    let pause = format!("if CurStep = ssInstall then Sleep(20000);\n  {step}");
+    let slow = pc.compile_script_with_double(&SCRIPT.replace(step, &pause), "lento");
+    let installer = pc.compile_with_double();
+    assert_eq!(pc.install(&installer, "").0, 0);
+    let programs = ["app/cad2bambu.exe", "app/cad2bambu-panel.exe"];
+    for old in programs {
+        let mut file = File::options().append(true).open(pc.path(old)).unwrap();
+        file.write_all("versión anterior".as_bytes()).unwrap();
+    }
+    let before = programs.map(|program| fs::read(pc.path(program)).unwrap());
+
+    let mut child = pc
+        .command(&slow)
+        .args(INSTALLER_ARGS)
+        .args(["/LANG=es", "/SUPPRESSMSGBOXES"])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !pc.path("app/previous/orca-slicer").exists() {
+        assert!(start.elapsed() < RUN_LIMIT, "no apartó la versión anterior");
+        sleep(Duration::from_millis(1));
+    }
+    let out = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .output()
+        .unwrap();
+    // El de fuera se cierra solo en cuanto muere el de dentro, a veces antes de que le toque.
+    let is_gone = child.try_wait().unwrap().is_some();
+    assert!(out.status.success() || is_gone, "{}", text(&out));
+    child.wait().unwrap();
+    assert!(
+        !pc.path("app/orca-slicer").exists(),
+        "ya había empezado a copiar"
+    );
+
+    for (program, content) in programs.iter().zip(&before) {
+        assert!(
+            fs::read(pc.path(program)).is_ok_and(|now| now == *content),
+            "{program}"
+        );
+    }
+    assert!(pc.path("app/previous").is_dir());
+
+    assert_eq!(pc.update_from_the_window(&installer).0, 0);
+    pc.calls_until_the_window_opens();
+    assert!(!pc.path("app/previous").exists());
+    assert!(pc.path("app/orca-slicer/orca-slicer.exe").is_file());
+    assert_eq!(pc.uninstall().0, 0);
+    assert!(!pc.path("app").exists());
+}
+
+/// uv llega a su Python por un enlace de carpeta que crea la persona, sin permisos de administrador.
+#[test]
+#[ignore = "instala de verdad en carpetas temporales; necesita Inno Setup 7"]
+fn what_the_installer_opens_can_follow_the_links_that_uv_creates() {
+    let pc = Trial::new();
+    let installer = pc.compile_with_double();
+    fs::create_dir(pc.path("python-real")).unwrap();
+    let out = Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .args([pc.path(r"double\python-de-uv"), pc.path("python-real")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+
+    assert_eq!(pc.install(&installer, "client_codex_cli").0, 0);
+    let mut calls = pc.double_calls();
+    assert_eq!(pc.update_from_the_window(&installer).0, 0);
+    calls.extend(pc.calls_until_the_window_opens());
+    assert_eq!(pc.uninstall().0, 0);
+    calls.extend(pc.double_calls());
+    for expected in ["language", "install-clients", "panel", "unregister-mcp"] {
+        assert!(
+            calls.iter().any(|call| call.starts_with(expected)),
+            "{expected}: {calls:?}"
+        );
+    }
+    let blocked: Vec<_> = calls.iter().filter(|c| c.contains("bloqueado")).collect();
+    assert!(blocked.is_empty(), "{blocked:?}");
 }

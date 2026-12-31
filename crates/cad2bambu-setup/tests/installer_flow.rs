@@ -207,7 +207,10 @@ fn missing_cad_becomes_an_automatic_step_with_the_packaged_uv() {
         step.command,
         install_command(&base.join("bin").join("uv.exe"), base)
     );
-    assert!(step.manual_steps.iter().any(|s| s.contains(&step.command)));
+    assert!(
+        step.manual_steps.iter().any(|s| s.contains("\"Repair\"")),
+        "{step:?}"
+    );
 }
 
 #[test]

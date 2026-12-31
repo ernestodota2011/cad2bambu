@@ -16,6 +16,7 @@ cad2bambu is a local tool for Windows. It connects Claude, ChatGPT/Codex and Goo
 - [Requirements](#requirements)
 - [Install](#install)
 - [Language](#language)
+- [The cad2bambu window](#the-cad2bambu-window)
 - [Using it](#using-it)
 - [How to print](#how-to-print)
 - [Protection against incomplete parts](#protection-against-incomplete-parts)
@@ -34,6 +35,7 @@ cad2bambu is a local tool for Windows. It connects Claude, ChatGPT/Codex and Goo
 2. Packs the model into a P2S project with the flattened Bambu Lab P2S profile: 0.4 mm nozzle, Textured PEI Plate, `0.20mm Standard @BBL P2S` process and `Bambu PLA Basic @BBL P2S` filament.
 3. Slices it. With 1 color, Bambu Studio's command-line slicer makes the file. With 2 or more colors, Bambu Studio places the whole design on the bed with a purge tower and OrcaSlicer 2.5.5 slices it headless.
 4. Offers the same work as a CLI and as a stdio MCP server with four tools.
+5. Has a window to connect your AI apps, see your latest parts, check this PC and change the settings.
 
 ```mermaid
 flowchart LR
@@ -61,24 +63,24 @@ Windows 10 or 11 x64, with at least 2.5 GiB free on the drive where cad2bambu is
 
 ## Install
 
-Download `cad2bambu-setup-0.1.1-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Download `cad2bambu-setup-0.2.0-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
-The installer has no digital signature, so Windows SmartScreen may warn you. First compare the file with the SHA-256 published on the release page. In PowerShell, from the folder where you saved it:
+The installer does not have the signature Windows looks for, so SmartScreen may warn you. First compare the file with the SHA-256 published on the release page. In PowerShell, from the folder where you saved it:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.1.1-x64.exe
+Get-FileHash .\cad2bambu-setup-0.2.0-x64.exe
 ```
 
 If the two values match, choose **More info** and then **Run anyway**. If they do not match, do not run the file.
 
 ### What the installer contains
 
-- `cad2bambu.exe`.
+- `cad2bambu.exe` and `cad2bambu-panel.exe`, the window, with a shortcut in the Start menu.
 - OrcaSlicer 2.5.5 portable, in `orca-slicer\`, unmodified, with its `LICENSE.txt` (AGPLv3).
 - uv 0.14.0, in `bin\uv.exe`.
-- `LICENSE`, `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY_LICENSES.txt` (license texts of uv and of the Rust libraries in `cad2bambu.exe`).
+- `LICENSE`, `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY_LICENSES.txt` (license texts of uv and of the Rust libraries in both programs).
 
-It does not contain Bambu Studio or the AI apps. The installer asks for the language, can add cad2bambu to your user PATH, and offers the AI apps (unchecked by default). If you check any app, a console window opens during the installation, runs `cad2bambu setup` and installs those apps there. If you check none, the last screen offers to run `cad2bambu setup` (checked by default).
+It does not contain Bambu Studio or the AI apps. The installer asks for the language, can make cad2bambu available from a terminal (it adds it to your user PATH), and offers the AI apps (unchecked by default). If you check any app, a console window opens during the installation, runs `cad2bambu setup` and installs those apps there. If you check none, the last screen offers **Check requirements, install what is missing and connect your AI apps**, which runs `cad2bambu setup`, and **Open cad2bambu**, which opens the window. Both are checked by default.
 
 The installer runs without administrator rights.
 
@@ -114,13 +116,23 @@ The reason is written in the installer's log, in your temporary folder.
 
 ### Update
 
-Run the new installer over the old one; you do not need to uninstall first. Your settings stay. Before you start, let any job finish and close your AI apps completely, also the icon next to the Windows clock. If a job is running or cad2bambu is open, the installer says so before changing anything.
+**From the window.** When there is a new version, the window says so at the bottom. Press **Update** to download it and then **Install now**. The window closes and opens again when it is done. If the update is canceled or fails, the version you had is put back. If it is cut off, for example because the PC turned off, open cad2bambu and press **Finish installing**, or open the installer again.
+
+- **What it asks.** Which is the latest version, at `api.github.com`. If you press **Update**, it downloads the installer from `github.com`.
+- **When.** When you open the window, at most once every 24 hours, and when you press **Check for updates**. Nothing is downloaded or installed until you press the button.
+- **What it sends.** Nothing about you, your PC or your parts. As with any website, GitHub sees your IP address.
+- **What it checks.** That the installer has AetherLogik's signature for that same version, and the size and SHA-256 that GitHub publishes. The signing key is not on GitHub: with access to that page alone, nobody can pass off a fake installer as ours. If the signature is missing or does not match, it is not opened and the window tells you. This signature is not the one Windows looks for when you open a program.
+- **What it closes.** The AI apps that are using cad2bambu, and only if you press **Close and update**: the window tells you which ones. It opens them again when it is done, also if the update fails or is canceled. If one only hides next to the Windows clock, it is ended; if it asks you something, it is not forced. Terminal or editor sessions are not closed, but you have to open them again to use cad2bambu in them.
+
+**By hand.** Download the installer from the [releases page](https://github.com/ernestodota2011/cad2bambu/releases) and run it over the old version; you do not need to uninstall first. This way the signature is not checked for you, so updating from the window is better. Nothing is closed for you this way: before you start, close your AI apps completely, also the icon next to the Windows clock. If something is still open, the installer says so before changing anything.
+
+Your settings stay either way. If a job is running, nothing is closed or changed: wait for it to finish.
 
 ### Uninstall
 
 The uninstaller removes the program folder, `tools\cad\`, the PATH entry and the three variables that the installer created. It also removes the `cad2bambu` entries and the skill. It leaves a skill you changed, and any file it could not read, and tells you which. If a job is running or cad2bambu is open, it first asks you to wait or to close it.
 
-It does not remove `~/.cache/cad`, cad's cache folder. The uninstaller leaves it because another cad installation may use it.
+It does not remove your parts. It does remove the list of latest parts that the window shows. It leaves `~/.cache/cad`, cad's download folder (up to about 1 GB), because another cad installation may use it; if you do not use cad for anything else, you can delete it.
 
 ### Get help
 
@@ -128,7 +140,18 @@ Open an issue at [github.com/ernestodota2011/cad2bambu/issues](https://github.co
 
 ## Language
 
-The installer asks for English or Spanish and saves the choice in `config.json`, next to `cad2bambu.exe`. To change it later, run `cad2bambu language es` or `cad2bambu language en`. Without a value, `cad2bambu language` shows the active language and where it comes from. The variable `CAD2BAMBU_LANG=es` or `CAD2BAMBU_LANG=en` takes priority over the saved choice. If there is no choice, cad2bambu uses Spanish when Windows is set to Spanish and English otherwise. After changing the language, restart your AI app so that the MCP server picks it up.
+The installer asks for English or Spanish and saves the choice in `config.json`, next to `cad2bambu.exe`. To change it later, use the settings in the window or run `cad2bambu language es` or `cad2bambu language en`. Without a value, `cad2bambu language` shows the active language and where it comes from. The variable `CAD2BAMBU_LANG=es` or `CAD2BAMBU_LANG=en` takes priority over the saved choice. If there is no choice, cad2bambu uses Spanish when Windows is set to Spanish and English otherwise. After changing the language, restart your AI app so that the MCP server picks it up.
+
+## The cad2bambu window
+
+Open it from the Start menu with **cad2bambu**. It has four parts:
+
+- **Connections.** Connects, repairs or disconnects Claude, ChatGPT/Codex and Antigravity. **Copy connection details** copies what another MCP app needs. There is no key or password: your AI app runs cad2bambu on this PC. After a change, close the AI app completely and open it again.
+- **Parts.** Shows the latest parts, with their size and colors, and buttons to open each one in Bambu Studio or open its folder. Only parts created since version 0.2.0 are listed.
+- **Status.** Checks what cad2bambu needs on this PC and offers **Repair** on anything missing.
+- **Settings.** Filaments you can load, language, appearance (light, dark or same as Windows) and Windows notifications.
+
+Your AI apps and the commands work the same with the window closed. The window uses Microsoft Edge WebView2, which Windows 11 already includes.
 
 ## Using it
 
@@ -142,7 +165,7 @@ The installer asks for English or Spanish and saves the choice in `config.json`,
 | OpenAI | Codex CLI | `%USERPROFILE%\.codex\config.toml` |
 | Google | Antigravity App and `agy` CLI | `%USERPROFILE%\.gemini\config\mcp_config.json` |
 
-After you install a new AI app, run `cad2bambu setup`. `cad2bambu register-mcp` also works: it only connects cad2bambu to the apps it finds.
+After you install a new AI app, open the cad2bambu window and press **Connect** under **Connections**. From a terminal you can also run `cad2bambu setup` or `cad2bambu register-mcp`, which only connects cad2bambu to the apps it finds.
 
 ### Commands
 
@@ -323,10 +346,11 @@ The notice comes from "Windows PowerShell", because cad2bambu uses the system Po
 
 To turn notifications off:
 
+- Clear **Notifications** in the settings of the window: it turns off the one for a finished part.
 - Add `--no-notify` to `install`, `setup`, `convert` or `mcp`.
-- Or set `CAD2BAMBU_NO_NOTIFY=1` (only the value `1` counts) for every command.
+- Set `CAD2BAMBU_NO_NOTIFY=1` (only the value `1` counts) for every command.
 
-The MCP entry that `register-mcp` writes runs `cad2bambu mcp` without flags. To silence the MCP server, set `CAD2BAMBU_NO_NOTIFY=1` in the environment of the AI app.
+The MCP entry that `register-mcp` writes runs `cad2bambu mcp` without flags. To silence the MCP server, use the settings in the window or set `CAD2BAMBU_NO_NOTIFY=1` in the environment of the AI app.
 
 ## Environment variables
 
@@ -358,8 +382,9 @@ The installer and setup also set `CAD_TELEMETRY`, `CAD_UPDATE_CHECK` and `DO_NOT
 Requirements: the Rust toolchain pinned in `rust-toolchain.toml`, and for the installer, Inno Setup 7 and Bambu Studio installed.
 
 - `cargo xtask check`: checks the repository rules (required files, dependency versions and comments), then runs `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
-- `cargo xtask dist`: runs `check`, then builds the release `cad2bambu.exe` with the static C runtime into `dist\cad2bambu.exe`, replacing local paths with fixed names, and writes `dist\THIRD_PARTY_LICENSES.txt`. It fails if the binary still needs `VCRUNTIME140.dll`, if it holds your user folder, user name or repository path, or if a linked crate ships no license text.
-- `cargo xtask installer`: runs `dist`, then the tests with the real `cad`, Bambu Studio and OrcaSlicer, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.1.1-x64.exe`. `cargo xtask installer --fast` uses faster compression.
+- `cargo xtask dist`: runs `check`, then builds the release `cad2bambu.exe` and `cad2bambu-panel.exe` with the static C runtime into `dist\`, replacing local paths with fixed names, and writes `dist\THIRD_PARTY_LICENSES.txt`. It fails if a binary still needs `VCRUNTIME140.dll`, if it holds your user folder, user name or repository path, or if a linked crate ships no license text.
+- `cargo xtask installer`: runs `dist`, then the tests with the real `cad`, Bambu Studio and OrcaSlicer, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.2.0-x64.exe`. `cargo xtask installer --fast` uses faster compression.
+- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.2.0-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
 
 `cargo xtask installer` needs these variables:
 
@@ -376,7 +401,7 @@ Build output goes to cargo's usual `target/` folder. Set `CARGO_TARGET_DIR` to u
 - **text-to-cad (`cad` 0.11.30):** MIT, by Thompson Labs LLC. It runs as an external command-line program.
 - **OrcaSlicer 2.5.5:** AGPLv3. It is included unmodified in its own folder, with its `LICENSE.txt`. It runs as an external program. Source code: [OrcaSlicer 2.5.5](https://github.com/OrcaSlicer/OrcaSlicer/tree/v2.5.5).
 - **uv 0.14.0:** MIT or Apache-2.0, by Astral Software Inc. and OpenAI. It is included unmodified in `bin\`.
-- **Rust libraries:** linked into `cad2bambu.exe`. Their license texts are in `THIRD_PARTY_LICENSES.txt`, next to it.
+- **Rust libraries:** linked into `cad2bambu.exe` and `cad2bambu-panel.exe`. Their license texts are in `THIRD_PARTY_LICENSES.txt`, next to them.
 - **Bambu Studio:** not included. Install it yourself, or let setup install it with winget after you confirm.
 
 See [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for the full notices.
