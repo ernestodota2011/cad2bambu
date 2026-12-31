@@ -175,20 +175,23 @@ fn tool<T: JsonSchema + 'static>(
 /// primer párrafo se basta solo: hay clientes que recortan o resumen lo que viene después.
 const DESIGN_RULES: &str = "\
 Decide expected_size_mm and expected_bodies from the request before writing any code, never from the output of the script. \
-Pass them on every build. \
-Point the axis of every sphere out of the surface it joins or cuts. \
-When a check fails, fix the operation it names. \
-Never hide a failure with try/except, remove a requested part, or change the expected values to match the output. \
-Before slicing, look at the four views in the result and find every part the person asked for.
+Ask for missing fit-critical dimensions before building. \
+Before slicing, look at the four views in the result and find every part the person asked for. \
+Pass every requested color in filament_colors. \
+Verify every requested color in the sliced filament usage before delivery. \
+Never convert or slice a model that did not pass the check.
 
-Never convert or slice a model that did not pass the check. \
+Pass both geometry expectations on every build. \
 expected_size_mm is the finished size as [x, y, z] in millimetres. \
-If the person gave only some dimensions (\"48 mm tall\"), choose the others now as a design decision and tell them. \
+If only noncritical dimensions are missing, choose them as design decisions and tell the person. \
 expected_bodies is the number of separate solids in the finished model. \
 A figure in one color is 1; each zone of another color adds 1. \
-Separate pieces count one by one, and so does each raised letter that touches nothing.
+Separate pieces count one by one, and so does each raised letter that touches nothing. \
+Check the critical dimensions on the finished geometry before slicing. \
+If you cannot measure the geometry, say which dimensions still need checking and leave the model as a draft.
 
 Do one join or cut per line, so an error points to one operation. \
+Point the axis of every sphere out of the surface it joins or cuts. \
 A bd.Sphere has its poles on its own Z axis. \
 With that axis lying along the surface, the CAD kernel can lose most of the model without raising an error. \
 Within 45 degrees of the true outward direction is enough. \
@@ -196,14 +199,21 @@ On a round host, outward is the point minus the center of the host. \
 Write it as bd.Plane(origin=point, z_dir=outward).location * bd.Sphere(radius). \
 Cut the flat base of a torus or closed ring before adding small details to it. \
 Parts become one body when they overlap or share a face. \
-Touching along an edge or at a point, or a gap of 0.001 mm, leaves separate bodies.
+Touching along an edge or at a point, or a gap of 0.001 mm, leaves separate bodies. \
+When a check fails, fix the operation it names. \
+Never hide a failure with try/except, remove a requested part, or change the expected values to match the output.
 
 Color belongs to a body, not to a face or a painted area. \
 Make each zone of another color its own body, with a label and a color, and return bd.Compound(children=[...]). \
 Bodies of different colors share faces and never overlap: subtract the insert from the part around it. \
 Give each filament color once; a repeated color is rejected. \
 The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. \
-If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own.
+If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own. \
+Compare the requested #RRGGBB values with the used filaments in the tool result or manifest.json (summary.filaments). \
+Count a filament as used only when its grams or metres are positive. \
+If a color is missing, unused, unexpected or assigned by order, inspect the body colors and filament list. \
+Correct mismatches at the source and slice again. \
+If you cannot resolve the issue, say which colors are unverified and leave the files as drafts.
 
 Rest the part on a flat face at z = 0; cut round bottoms with a box. \
 Every body is printed exactly where the script puts it. Lay loose parts side by side at z = 0 with a gap between them. \
@@ -1681,6 +1691,13 @@ mod tests {
         let essentials = DESIGN_RULES.split("\n\n").next().unwrap();
         assert!(essentials.len() <= 512, "{}", essentials.len());
         assert!(instructions.len() <= 4096, "{}", instructions.len());
+        for rule in [
+            "Ask for missing fit-critical dimensions before building.",
+            "Pass every requested color in filament_colors.",
+            "Verify every requested color in the sliced filament usage before delivery.",
+        ] {
+            assert!(essentials.contains(rule), "{rule}");
+        }
         for tool in Cad2BambuMcpServer::tools() {
             assert!(tool.description.unwrap().len() <= 4096, "{}", tool.name);
         }

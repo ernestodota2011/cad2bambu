@@ -1,6 +1,6 @@
 ---
 name: cad2bambu
-description: Design 3D models and printable parts for the Bambu Lab P2S with the cad2bambu tools. Use when the person asks for a 3D model, figure, toy, box, bracket, holder, sign, replacement part or multicolor print, wants a .3mf or .gcode.3mf for the P2S, or when a cad2bambu build reports wrong measurements, missing parts or a broken solid.
+description: Design 3D models and printable parts for the Bambu Lab P2S with the cad2bambu tools. Use for a 3D model, toy, spinner, bearing seat, box, bracket, holder, sign, replacement part, part that must fit another object, or multicolor print. Also use for P2S .3mf and .gcode.3mf files, wrong measurements, missing colors or parts, or a broken solid.
 ---
 
 # Parts for the Bambu Lab P2S with cad2bambu
@@ -9,11 +9,15 @@ You write a build123d script. cad2bambu runs it on the person's PC, checks the r
 
 ## 1. Before any code, write down what was asked
 
-Decide `expected_size_mm` and `expected_bodies` from the request before writing any code, never from the output of the script. Pass them on every build. They are how a model that silently lost a piece gets caught.
+Decide `expected_size_mm` and `expected_bodies` from the request before writing any code, never from the output of the script. Pass both geometry expectations on every build. They are how a model that silently lost a piece gets caught.
 
-- `expected_size_mm` is the finished size as [x, y, z] in millimetres. If the person gave only some dimensions ("48 mm tall"), choose the others now as a design decision and tell them.
+- `expected_size_mm` is the finished size as [x, y, z] in millimetres. If only noncritical dimensions are missing, choose them as design decisions and tell the person.
 - `expected_bodies` is the number of separate solids in the finished model. A figure in one color is 1; each zone of another color adds 1. Separate pieces count one by one, and so does each raised letter that touches nothing.
 - List the parts asked for: ears, sunken eyes, screw holes, text.
+
+**Parts that must fit.** Ask for missing fit-critical dimensions before building. Ask for measured dimensions in millimetres or a dimensioned drawing of the mating part and the intended fit (press, sliding, or free rotation). For a spinner with a bearing, ask for its outside diameter and width, and for the shaft diameter if the design fits the inner race. Confirm the seat diameter and depth, and record any allowance as diametral or per side. Do not guess a fit-critical dimension.
+
+**Colors.** For a multicolor request, confirm which color belongs to each region if that is unclear. Write down the agreed region-to-color mapping and use the same `#RRGGBB` values for the bodies and filaments.
 
 ## 2. Shape of the script
 
@@ -68,7 +72,7 @@ if __name__ == "__main__":
 
 - Color belongs to a body, not to a face or a painted area. Make each zone of another color its own body, with a label and a color, and return `bd.Compound(children=[...])`.
 - Bodies of different colors share faces and never overlap: subtract the insert from the part around it. The notes "the mesh is N separate bodies", "pass through each other" and "clearance between parts 0 mm" also appear when this is right, so they do not reveal a real overlap. A finding that compares expected and found bodies is a real failure.
-- Give each filament color once; a repeated color is rejected. The colors go to the filaments in the order you give them: tell the person which one is 1, 2 and so on.
+- Pass every requested color in `filament_colors`. Give each filament color once; a repeated color is rejected. The colors go to the filaments in the order you give them: tell the person which one is 1, 2 and so on.
 - The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own.
 - More colors in the same layer mean more filament changes and more purged material.
 
@@ -118,11 +122,19 @@ Never hide a failure with `try`/`except`, remove a requested part, or change the
 
 ## 5. Look before slicing
 
-Before slicing, look at the four views in the result and find every part the person asked for. If a view did not arrive as an image, open its PNG file. If you cannot see images, ask the person to look at them. The front view looks from -Y, so faces and text go on the -Y side. If a part is missing, buried or floating, fix the script and build again. After slicing, tell the person the real size, the colors and any warning.
+Before slicing, look at the four views in the result and find every part the person asked for. If a view did not arrive as an image, open its PNG file. If you cannot see images, ask the person to look at them. The front view looks from -Y, so faces and text go on the -Y side. If a part is missing, buried or floating, fix the script and build again.
 
-Then tell them which file to use. To print, open the `.3mf` project in Bambu Studio, check the plate, the material and whether it needs supports, slice there and print. Give that same `.3mf` to someone who prints for them. The `.gcode.3mf` is already sliced: it shows the time and the filament, and it should not be sliced again.
+Check the critical dimensions on the finished geometry before slicing. Measure the actual hole or seat against the agreed dimensions, including depth where it matters. The exterior size, the views and the script's parameter values do not measure the finished hole. If you cannot measure the geometry, say which dimensions still need checking and leave the model as a draft.
 
-## 6. Printable shapes
+## 6. Verify the colors after slicing
+
+Verify every requested color in the sliced filament usage before delivery. Compare the requested `#RRGGBB` values with the used filaments in the tool result or `manifest.json` (`summary.filaments`). Match the hex values regardless of letter case. Count a filament as used only when its grams or metres are positive. Missing or unreadable usage is unverified. If a color is missing, unused, unexpected or assigned by order, inspect the body colors and filament list. Correct mismatches at the source and slice again. If you cannot resolve the issue, say which colors are unverified and leave the files as drafts.
+
+Check the intended regions in Bambu Studio's sliced Preview using the Filament color scheme. Usage alone can include purging and does not confirm where a color appears. If you cannot see the preview, say the placement still needs review. Before printing, have the person check the mapping of project filaments to the loaded AMS slots.
+
+Report the measured size, the verified filaments, and any remaining checks or warnings. To print, open the `.3mf` project in Bambu Studio, check the plate, the material and whether it needs supports, slice there and print. Give that same `.3mf` to someone who prints for them. The `.gcode.3mf` is already sliced: it shows the time and the filament, and it should not be sliced again.
+
+## 7. Printable shapes
 
 - The build volume is 256 x 256 x 256 mm. Rest the part on a flat face at z = 0; cut round bottoms with a box.
 - Every body is printed exactly where the script puts it. Lay loose parts side by side at z = 0 with a gap between them. A lid left above its box is rejected, because it would be printed in the air.
