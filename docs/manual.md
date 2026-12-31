@@ -63,12 +63,12 @@ Windows 10 or 11 x64, with at least 2.5 GiB free on the drive where cad2bambu is
 
 ## Install
 
-Download `cad2bambu-setup-0.2.1-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Download `cad2bambu-setup-0.2.2-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 The installer does not have the signature Windows looks for, so SmartScreen may warn you. First compare the file with the SHA-256 published on the release page. In PowerShell, from the folder where you saved it:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.2.1-x64.exe
+Get-FileHash .\cad2bambu-setup-0.2.2-x64.exe
 ```
 
 If the two values match, choose **More info** and then **Run anyway**. If they do not match, do not run the file.
@@ -176,7 +176,7 @@ After you install a new AI app, open the cad2bambu window and press **Connect** 
 | `cad2bambu setup [--yes] [--clients <apps>] [--no-notify]` | Same as `install`. The installer runs it. |
 | `cad2bambu install-clients <apps>` | Only installs the listed AI apps that are missing, without asking. It does not connect them. The silent installer uses it; `help` does not list it. |
 | `cad2bambu register-mcp [--exe <path>]` | Registers the MCP server in the AI apps it detects. |
-| `cad2bambu build --script <file.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--json]` | Runs a build123d/cad script, writes the PNG views and checks the bed. With the size in millimeters and the number of separate bodies you want, it also rejects a part that came out different. It writes the result to `validation.json`. |
+| `cad2bambu build --script <file.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]` | Runs a build123d/cad script, writes the PNG views and checks the bed. With the size in millimeters and the number of separate bodies you want, it also rejects a part that came out different. `--expected-fit 22.2,7` asks for a hole 22.2 mm in diameter and 7 mm deep that another part goes into; repeat it for each hole. It writes the result to `validation.json`. |
 | `cad2bambu convert --input <file.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--json] [--no-notify]` | Packs the `.3mf` as a P2S project and slices it. It refuses a model whose `validation.json` says it did not pass. |
 | `cad2bambu filaments [N]` | Shows how many filaments you can load, or saves it (1 to 20) as `filament_slots` in `config.json`; 8 by default. A conversion that asks for more colors is delivered with a warning, and one with more than 20 is rejected. |
 | `cad2bambu mcp [--no-notify]` | Starts the stdio MCP server. |
@@ -216,22 +216,30 @@ Filaments are numbered in the order of your colors. Before you print, check that
 
 ## Protection against incomplete parts
 
-cad2bambu checks a part in two ways while it builds it.
+cad2bambu checks a part in three ways while it builds it.
 
 First, it watches every union and cut of the build123d script (the `+` and `-` operations). If an operation leaves an impossible volume, for example material that disappeared, or a broken surface, the build stops. The error gives the line of the script that made the operation.
 
 Second, it compares the mesh with the size and the number of bodies you asked for. The size is in millimeters. In the CLI, use `--expected-size` and `--expected-bodies` with `build`; they are optional there. In the MCP tools `build_parametric_model` and `design_and_convert_p2s`, they are required. The size tolerance is set for each side: 0.5 mm plus 0.5 % of the average side, and never more than 20 % of that side. Each expected side must be above 0 and at most 1000 mm.
+
+Third, it measures the round holes that another part goes into, such as the seat of a bearing, a magnet or a shaft. It compares their diameter and depth with the ones you asked for and rejects the part if one is off by more than 0.02 mm. The depth is that of the straight wall, without chamfers. In the CLI, use `--expected-fit`. In the MCP tools `expected_fits` is required, with an empty list if there are no fits.
 
 When the file is converted, cad2bambu also checks this:
 
 - **Parts in the air.** A loose part that neither rests on the bed nor touches a part that does, directly or through others, would be printed with nothing under it. The conversion fails and names it. The check compares the boxes around the parts.
 - **The recorded result.** `convert` reads the `validation.json` next to the `.3mf`. If it says that this same file did not pass, it does not slice it. If it passed, its findings are added to the warnings. A `.3mf` without that record is converted too, with a warning. If the record is damaged, the file is converted and a warning says so.
 
+- **Missing colors.** If nothing is printed in one of the colors you asked for, nothing is delivered: the error says which one is missing.
+- **Holes with a fit.** In a part with measured fits, the `.3mf` project has Bambu Studio's automatic circle compensation turned on, which corrects round vertical holes up to 50 mm. OrcaSlicer does not have it, so the multicolor `.gcode.3mf` comes without it and a warning says so. To print, slice the `.3mf` in Bambu Studio.
+
 Limits:
 
 - Intersections, cuts by plane (split) and direct use of OCP are covered only by the size and body comparison.
 - Bodies that only touch may be counted as one.
-- `convert` does not repeat the size and body comparison. That happens when the model is built.
+- Only round holes are measured. Pegs, slots, hexagonal seats and the distance between holes are not.
+- The model is measured, not the printed part. The real fit also depends on the material and the printer.
+- A script that saves its own `.3mf` leaves no exact geometry: with requested fits, the part is rejected. It does not get the fine 0.02 mm mesh that the rest is exported with either.
+- `convert` does not repeat the comparison of size, bodies and fits. That happens when the model is built.
 - Always look at the views.
 
 ## Output folder for each job
@@ -383,8 +391,8 @@ Requirements: the Rust toolchain pinned in `rust-toolchain.toml`, and for the in
 
 - `cargo xtask check`: checks the repository rules (required files, dependency versions and comments), then runs `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
 - `cargo xtask dist`: runs `check`, then builds the release `cad2bambu.exe` and `cad2bambu-panel.exe` with the static C runtime into `dist\`, replacing local paths with fixed names, and writes `dist\THIRD_PARTY_LICENSES.txt`. It fails if a binary still needs `VCRUNTIME140.dll`, if it holds your user folder, user name or repository path, or if a linked crate ships no license text.
-- `cargo xtask installer`: runs `dist`, then the tests with the real `cad`, Bambu Studio and OrcaSlicer, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.2.1-x64.exe`. `cargo xtask installer --fast` uses faster compression.
-- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.2.1-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
+- `cargo xtask installer`: runs `dist`, then the tests with the real `cad`, Bambu Studio and OrcaSlicer, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.2.2-x64.exe`. `cargo xtask installer --fast` uses faster compression.
+- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.2.2-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
 
 `cargo xtask installer` needs these variables:
 

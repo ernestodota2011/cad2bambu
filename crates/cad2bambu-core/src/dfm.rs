@@ -8,13 +8,18 @@ use serde_json::Value;
 const FAILED: i32 = 1;
 const NOT_CHECKED: i32 = 3;
 
-/// Si la pieza se puede imprimir y qué se encontró. Solo aprueba con un informe leído.
-pub(crate) fn read_report(output: &CadOutput) -> Result<(bool, Vec<String>), CoreError> {
-    let report = output.stdout.lines().find_map(|line| {
+/// El informe que `cad` imprime con `--json`, que puede llegar tras otras líneas.
+pub(crate) fn report_json(output: &CadOutput) -> Option<Value> {
+    output.stdout.lines().find_map(|line| {
         serde_json::from_str::<Value>(line)
             .ok()
             .filter(Value::is_object)
-    });
+    })
+}
+
+/// Si la pieza se puede imprimir y qué se encontró. Solo aprueba con un informe leído.
+pub(crate) fn read_report(output: &CadOutput) -> Result<(bool, Vec<String>), CoreError> {
+    let report = report_json(output);
     let (Some(report), Some(0 | FAILED | NOT_CHECKED), false) = (
         report,
         output.code,

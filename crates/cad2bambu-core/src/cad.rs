@@ -3,6 +3,7 @@ use crate::cad_server::CadServerSession;
 use crate::cad_watch::{CadWatch, PartBuilder, not_watched};
 use crate::dfm;
 use crate::expected::{expected_geometry_findings, validate_expected_geometry};
+use crate::fits::fit_findings;
 use crate::job::{EXTRA_VIEWS, JobLease, absolute, is_same_file};
 use crate::manifest::relative_name;
 use crate::mesh::count_bodies;
@@ -143,7 +144,11 @@ pub(crate) async fn build_in_job(
     job: &mut JobLease,
     req: &ModelBuildRequest,
 ) -> Result<ModelValidationReport, CoreError> {
-    validate_expected_geometry(req.expected_size_mm, req.expected_bodies)?;
+    validate_expected_geometry(
+        req.expected_size_mm,
+        req.expected_bodies,
+        &req.expected_fits,
+    )?;
     let script = absolute(&req.script_path)?;
     if !script.is_file() {
         return Err(CoreError::new(
@@ -191,6 +196,11 @@ pub(crate) async fn build_in_job(
     }
 }
 
+/// Las caras planas de la malla recortan los agujeros. Con la finura que `cad` elige por su cuenta, un
+/// alojamiento de 22,2 mm queda en 22,09; con esta, en 22,18. Con 0,01 una esfera grande tarda el doble en
+/// revisarse y se gana una centésima.
+const MESH_TOLERANCE_MM: &str = "0.02";
+
 async fn build_with_server(
     toolchain: &ToolchainPaths,
     job: &mut JobLease,
@@ -229,6 +239,8 @@ async fn build_with_server(
     }
 
     let models = parse_cad_models(&run.stdout);
+    // Sin él no hay geometría exacta que medir, solo una malla.
+    let mut model_id = None;
     if models.is_empty() {
         let printed = run
             .stdout
@@ -261,7 +273,14 @@ async fn build_with_server(
         }
         let export = run_cad(
             toolchain,
-            &["model", "export", &model.id, &source_arg],
+            &[
+                "model",
+                "export",
+                &model.id,
+                &source_arg,
+                "--tolerance",
+                MESH_TOLERANCE_MM,
+            ],
             &run_dir,
             CAD_TIMEOUT,
         )
@@ -280,6 +299,7 @@ async fn build_with_server(
                 ),
             ));
         }
+        model_id = Some(model.id.clone());
     }
 
     let build_volume = [
@@ -290,20 +310,36 @@ async fn build_with_server(
     .map(format_dim)
     .join("x");
     let nozzle = format_dim(printer.nozzle_mm);
-    let dfm_args = [
-        "threemf",
-        "dfm",
-        &source_arg,
-        "--process",
-        "printing",
-        "--technology",
-        "fdm",
-        "--build-volume",
-        &build_volume,
-        "--nozzle",
-        &nozzle,
-        "--json",
-    ];
+    let dfm_args = |kind, source| {
+        [
+            kind,
+            "dfm",
+            source,
+            "--process",
+            "printing",
+            "--technology",
+            "fdm",
+            "--build-volume",
+            &build_volume,
+            "--nozzle",
+            &nozzle,
+            "--json",
+        ]
+    };
+    let mesh_args = dfm_args("threemf", source_arg.as_str());
+    let exact_args = model_id
+        .as_deref()
+        .filter(|_| !req.expected_fits.is_empty())
+        .map(|id| dfm_args("model", id));
+    // La malla no dice qué es un agujero: los encajes se miden en el modelo del que sale.
+    let measure_fits = async {
+        match &exact_args {
+            Some(args) => run_cad(toolchain, args, &run_dir, CAD_FIRST_USE_TIMEOUT)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    };
     let mut views = vec![("iso", layout.preview_png.clone())];
     views.extend(
         EXTRA_VIEWS
@@ -320,8 +356,9 @@ async fn build_with_server(
             stage.staged(target),
         )
     });
-    let (dfm, ..) = tokio::try_join!(
-        run_cad(toolchain, &dfm_args, &run_dir, CAD_FIRST_USE_TIMEOUT),
+    let (dfm, exact, ..) = tokio::try_join!(
+        run_cad(toolchain, &mesh_args, &run_dir, CAD_FIRST_USE_TIMEOUT),
+        measure_fits,
         iso,
         front,
         right,
@@ -332,12 +369,13 @@ async fn build_with_server(
     let geom = inspect_3mf_geometry(&staged_3mf, printer)?;
     let mut findings = geom.findings;
     findings.extend(dfm_findings);
-    let missing = expected_geometry_findings(
+    let mut missing = expected_geometry_findings(
         req.expected_size_mm,
         req.expected_bodies,
         geom.bounds_mm,
         geom.body_count,
     );
+    missing.extend(fit_findings(&req.expected_fits, exact.as_ref()));
     let passed = geom.fits_bed
         && geom.has_closed_mesh
         && geom.object_count > 0
@@ -354,6 +392,7 @@ async fn build_with_server(
         .transpose()
         .map_err(io_err)?;
     ModelVerdict::new(&staged_3mf, passed, &findings, script_sha256)?
+        .with_fits(!req.expected_fits.is_empty())
         .save(&stage.staged(&layout.validation_json))?;
     stage.adopt_run_files(layout)?;
 
@@ -1298,6 +1337,7 @@ mod tests {
     use crate::cad_server::tests::{FakeCad, Worker, turn_on_with};
     use crate::cad_watch::WATCH_PREFIX;
     use crate::cad_watch::tests::{ARMED, BROKEN};
+    use crate::fits::tests::{BEARING_SEAT, exact_report, hole};
     use crate::job::STAGE_PREFIX;
     use crate::lang::{Language, use_in_this_thread};
     use crate::prepare::CAD_FIRST_USE_MB;
@@ -1635,6 +1675,7 @@ mod tests {
             printer: PrinterSpec::bambu_p2s_default(),
             expected_size_mm: None,
             expected_bodies: None,
+            expected_fits: Vec::new(),
         }
     }
 
@@ -1819,6 +1860,56 @@ mod tests {
             assert!(!report.passed);
             assert!(report.findings[0].starts_with(finding), "{report:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_requested_fits_are_measured_on_the_model_that_is_delivered() {
+        let _language = use_in_this_thread(Language::Es);
+        let cad = FakeCad::new();
+        let verdict = || {
+            let path = cad.root.path().join("out/caja/validation.json");
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()
+        };
+        build(&cad, BUILT, ARMED, |_| {}).await.unwrap();
+        assert_eq!(cad.calls("model dfm"), 0, "sin encajes no hay qué medir");
+        assert_eq!(cad.calls("--tolerance 0.02"), 1, "la malla sale fina");
+        assert!(verdict().get("has_fits").is_none());
+
+        for (diameter, passes) in [(22.2, true), (21.0, false)] {
+            cad.prepare_exact_dfm(&exact_report(&[hole(diameter, 7.0, 0.0, true)]));
+            let report = build(&cad, BUILT, ARMED, |req| {
+                req.expected_fits = vec![BEARING_SEAT]
+            })
+            .await
+            .unwrap();
+            assert_eq!(report.passed, passes, "{report:?}");
+            assert_eq!(verdict()["passed"], passes);
+            assert_eq!(verdict()["has_fits"], true);
+            if !passes {
+                assert!(
+                    report.findings[0].starts_with("Encaje distinto"),
+                    "{report:?}"
+                );
+            }
+        }
+        assert_eq!(
+            cad.calls("model dfm d23f0824-128b-5f33-ac5c-7fd0a6a3a450"),
+            2
+        );
+
+        // Un script que guarda su propio .3mf no deja geometría exacta.
+        write_four_bodies(&cad.written_by_the_script().join("caja.3mf"));
+        cad.prepare_exact_dfm(&exact_report(&[hole(22.2, 7.0, 0.0, true)]));
+        let report = build(&cad, "caja.3mf\n", ARMED, |req| {
+            req.expected_fits = vec![BEARING_SEAT];
+        })
+        .await
+        .unwrap();
+        assert!(!report.passed);
+        assert!(
+            report.findings[0].starts_with("No se pudieron medir"),
+            "{report:?}"
+        );
     }
 
     #[tokio::test]
@@ -2062,6 +2153,87 @@ note.write_text('{"event": "armed", "worker": true}\n', encoding="utf-8")
         let healthy = build("corregido", &advised, false).await.unwrap();
         assert!(healthy.passed, "{:?}", healthy.findings);
         assert_eq!(healthy.body_count, 1);
+    }
+
+    /// Un spinner con el asiento de un rodamiento repartido en dos colores.
+    const SPINNER: &str = r##"import math
+import build123d as bd
+from cad import model
+
+
+@model
+def spinner():
+    body = bd.Cylinder(15, 7)
+    for turn in range(3):
+        angle = math.radians(120 * turn)
+        body += bd.Pos(24 * math.cos(angle), 24 * math.sin(angle), 0) * bd.Cylinder(14, 7)
+    body -= bd.Pos(0, 0, (7 - DEPTH) / 2) * bd.Cylinder(DIAMETER / 2, DEPTH)
+    low = body & bd.Pos(0, 0, -1.5) * bd.Box(200, 200, 4)
+    high = body & bd.Pos(0, 0, 2) * bd.Box(200, 200, 3)
+    low.label, low.color = "abajo", bd.Color("#1F4E79")
+    high.label, high.color = "arriba", bd.Color("#FFFFFF")
+    return bd.Compound(children=[low, high])
+
+
+if __name__ == "__main__":
+    spinner()
+"##;
+
+    /// Uso: `CAD2BAMBU_CAD_EXE=<cad.exe>` y `--ignored`. Arranca y apaga el servidor de cad del usuario.
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real y tarda alrededor de un minuto"]
+    async fn a_real_bearing_seat_of_another_size_is_rejected() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = TempDir::new().unwrap();
+        let session = CadServerSession::open(&toolchain).await.unwrap();
+        for (name, diameter, depth, finding) in [
+            ("bien", "22.2", "7", None),
+            ("estrecho", "21.0", "7", Some("miden 21 x 7 mm")),
+            ("corto", "22.2", "5", Some("miden 22.2 x 5 mm")),
+        ] {
+            let script = root.path().join(format!("{name}.py"));
+            let source = SPINNER
+                .replace("DIAMETER", diameter)
+                .replace("DEPTH", depth);
+            fs::write(&script, source).unwrap();
+            let req = ModelBuildRequest {
+                job_name: name.into(),
+                expected_size_mm: Some([64.0, 69.6, 7.0]),
+                expected_bodies: Some(2),
+                expected_fits: vec![BEARING_SEAT],
+                ..request(&script, root.path())
+            };
+            let mut job = JobLease::open(&req.output_dir, &req.job_name).unwrap();
+            let report = build_with_server(&toolchain, &mut job, &script, &req, session.watch())
+                .await
+                .unwrap();
+            assert_eq!(report.passed, finding.is_none(), "{name}: {report:?}");
+            if let Some(finding) = finding {
+                assert!(report.findings[0].contains(finding), "{report:?}");
+                continue;
+            }
+
+            // Los vértices de la malla que tocan el agujero, vistos desde su eje.
+            let model = job.current(&job.layout().cad_3mf);
+            let mut angles: Vec<f64> = Vec::new();
+            for item in read_placed_items(&model).unwrap() {
+                for (_, mesh) in &item.meshes {
+                    for [x, y, _] in mesh.moved(&item.transform).vertices {
+                        if (x.hypot(y) - 11.1).abs() < 0.01 {
+                            angles.push(y.atan2(x));
+                        }
+                    }
+                }
+            }
+            angles.sort_by(f64::total_cmp);
+            angles.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+            let widest = angles.windows(2).map(|pair| pair[1] - pair[0]);
+            let widest = widest.fold(0.0, f64::max);
+            let free = 22.2 * (widest / 2.0).cos();
+            assert!(free > 22.17, "la malla deja {free} mm libres");
+        }
+        session.close().await.unwrap();
     }
 
     #[tokio::test]

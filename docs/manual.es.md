@@ -63,12 +63,12 @@ Windows 10 u 11 x64, con al menos 2,5 GiB libres en la unidad donde se instala c
 
 ## Instalación
 
-Descarga `cad2bambu-setup-0.2.1-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Descarga `cad2bambu-setup-0.2.2-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 El instalador no lleva la firma que busca Windows, así que SmartScreen puede mostrarte un aviso. Antes, compara el archivo con el SHA-256 publicado en la página de la versión. En PowerShell, desde la carpeta donde lo guardaste:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.2.1-x64.exe
+Get-FileHash .\cad2bambu-setup-0.2.2-x64.exe
 ```
 
 Si los dos valores coinciden, elige **Más información** y luego **Ejecutar de todas formas**. Si no coinciden, no ejecutes el archivo.
@@ -176,7 +176,7 @@ Después de instalar una app de IA nueva, abre la ventana de cad2bambu y pulsa *
 | `cad2bambu setup [--yes] [--clients <apps>] [--no-notify]` | Igual que `install`. El instalador lo ejecuta. |
 | `cad2bambu install-clients <apps>` | Solo instala las apps de IA de la lista que falten, sin preguntar. No las conecta. La usa el instalador silencioso; `help` no la muestra. |
 | `cad2bambu register-mcp [--exe <ruta>]` | Registra el servidor MCP en las apps de IA que detecta. |
-| `cad2bambu build --script <archivo.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--json]` | Ejecuta un script de build123d/cad, escribe las vistas PNG y revisa la cama. Con las medidas en milímetros y la cantidad de cuerpos separados que quieres, también rechaza una pieza que salió distinta. Escribe el resultado en `validation.json`. |
+| `cad2bambu build --script <archivo.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]` | Ejecuta un script de build123d/cad, escribe las vistas PNG y revisa la cama. Con las medidas en milímetros y la cantidad de cuerpos separados que quieres, también rechaza una pieza que salió distinta. `--expected-fit 22.2,7` pide un agujero de 22,2 mm de diámetro y 7 mm de profundidad donde entra otra pieza; repítela por cada agujero. Escribe el resultado en `validation.json`. |
 | `cad2bambu convert --input <archivo.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--json] [--no-notify]` | Empaqueta el `.3mf` como proyecto P2S y lo lamina. Rechaza un modelo cuyo `validation.json` dice que no pasó. |
 | `cad2bambu filaments [N]` | Muestra cuántos filamentos puedes cargar, o guarda ese número (de 1 a 20) como `filament_slots` en `config.json`; por defecto, 8. Una conversión que pide más colores se entrega con un aviso, y una con más de 20 se rechaza. |
 | `cad2bambu mcp [--no-notify]` | Inicia el servidor MCP por stdio. |
@@ -216,22 +216,30 @@ Los filamentos se numeran en el orden de tus colores. Antes de imprimir, comprue
 
 ## Protección contra piezas incompletas
 
-cad2bambu revisa una pieza de dos formas mientras la construye.
+cad2bambu revisa una pieza de tres formas mientras la construye.
 
 Primero, vigila cada unión y cada corte del script de build123d (las operaciones `+` y `-`). Si una operación deja un volumen imposible, por ejemplo material que desaparece, o una superficie rota, la construcción se detiene. El error indica la línea del script que hizo la operación.
 
 Segundo, compara la malla con el tamaño y la cantidad de cuerpos que pediste. El tamaño va en milímetros. En la CLI usa `--expected-size` y `--expected-bodies` con `build`; ahí son opcionales. En las herramientas MCP `build_parametric_model` y `design_and_convert_p2s` son obligatorios. La tolerancia se calcula para cada lado: 0,5 mm más 0,5 % del lado medio, y nunca más del 20 % de ese lado. Cada lado esperado debe ser mayor que 0 y de 1000 mm como máximo.
+
+Tercero, mide los agujeros redondos donde entra otra pieza, como el alojamiento de un rodamiento, un imán o un eje. Compara su diámetro y su profundidad con los que pediste y rechaza la pieza si alguno se aparta más de 0,02 mm. La profundidad es la de la pared recta, sin chaflanes. En la CLI usa `--expected-fit`. En las herramientas MCP `expected_fits` es obligatorio, con una lista vacía si no hay encajes.
 
 Al convertir el archivo, cad2bambu también revisa esto:
 
 - **Piezas en el aire.** Una pieza suelta que no apoya en la cama ni toca otra que sí apoye, directamente o a través de otras, se imprimiría sin nada debajo. La conversión falla y la nombra. La revisión compara las cajas que rodean a cada pieza.
 - **El resultado registrado.** `convert` lee el `validation.json` que está junto al `.3mf`. Si dice que ese mismo archivo no pasó, no lo lamina. Si pasó, agrega sus hallazgos a los avisos. Un `.3mf` sin ese registro se convierte igual, con un aviso. Si el registro está dañado, el archivo se convierte y un aviso lo dice.
 
+- **Colores que faltan.** Si nada se imprime en uno de los colores que pediste, no hay entrega: el error dice cuál falta.
+- **Agujeros con encaje.** En una pieza con encajes medidos, el proyecto `.3mf` lleva activada la compensación automática de círculos de Bambu Studio, que corrige los agujeros redondos verticales de hasta 50 mm. OrcaSlicer no la tiene, así que el `.gcode.3mf` de varios colores sale sin ella y un aviso lo dice. Para imprimir, lamina el `.3mf` en Bambu Studio.
+
 Límites:
 
 - Las intersecciones, los cortes por plano (split) y el uso directo de OCP solo los cubre la comparación de medidas.
 - Los cuerpos que solo se tocan pueden contarse como uno.
-- `convert` no repite la comparación de medidas y cuerpos. Eso ocurre al construir el modelo.
+- Solo se miden agujeros redondos. Las clavijas, las ranuras, los asientos hexagonales y la distancia entre agujeros quedan sin medir.
+- Se mide el modelo, no la pieza impresa. El encaje real depende también del material y de la impresora.
+- Un script que guarda su propio `.3mf` no deja geometría exacta: con encajes pedidos, la pieza se rechaza. Tampoco recibe la malla fina, de 0,02 mm, con la que se exporta el resto.
+- `convert` no repite la comparación de medidas, cuerpos y encajes. Eso ocurre al construir el modelo.
 - Revisa siempre las vistas.
 
 ## Carpeta de salida de cada trabajo
@@ -383,8 +391,8 @@ Requisitos: el toolchain de Rust fijado en `rust-toolchain.toml`, y para el inst
 
 - `cargo xtask check`: revisa las reglas del repositorio (archivos obligatorios, versiones de dependencias y comentarios) y luego ejecuta `cargo fmt --check`, `cargo clippy --workspace --all-targets` y `cargo test --workspace`.
 - `cargo xtask dist`: ejecuta `check` y luego compila `cad2bambu.exe` y `cad2bambu-panel.exe` en modo release con el runtime de C estático, en `dist\`, sustituyendo las rutas locales por nombres fijos, y genera `dist\THIRD_PARTY_LICENSES.txt`. Falla si un binario aún necesita `VCRUNTIME140.dll`, si contiene tu carpeta de usuario, tu nombre de usuario o la ruta del repositorio, o si una crate enlazada no trae el texto de su licencia.
-- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad`, Bambu Studio y OrcaSlicer de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.2.1-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
-- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.2.1-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
+- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad`, Bambu Studio y OrcaSlicer de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.2.2-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
+- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.2.2-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
 
 `cargo xtask installer` necesita estas variables:
 

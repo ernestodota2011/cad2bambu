@@ -6,9 +6,9 @@
 
 Le escribes a Claude, ChatGPT/Codex o Antigravity algo como «hazme una caja con tapa», y cad2bambu te entrega el archivo que se abre en Bambu Studio, preparado para la impresora Bambu Lab P2S. No tienes que saber diseñar en 3D ni programar.
 
-[![Descargar para Windows](docs/assets/descargar.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.2.1/cad2bambu-setup-0.2.1-x64.exe)
+[![Descargar para Windows](docs/assets/descargar.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.2.2/cad2bambu-setup-0.2.2-x64.exe)
 
-Versión 0.2.1 · Windows 10 u 11 de 64 bits · unos 160 MB · gratis
+Versión 0.2.2 · Windows 10 u 11 de 64 bits · unos 160 MB · gratis
 
 ![Una caja azul y su tapa naranja sobre la placa de la impresora](docs/assets/box-with-lid.png)
 

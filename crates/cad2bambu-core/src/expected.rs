@@ -1,5 +1,5 @@
 use crate::profiles::format_dim;
-use crate::{CoreError, ErrorCode, tr};
+use crate::{CoreError, ErrorCode, ExpectedFit, tr};
 
 /// Medio milímetro es lo que se aparta una medida redondeada al milímetro. A eso se suma lo que recortan
 /// las caras planas de la malla en una forma curva: `cad` lo limita al 0,25 % del lado medio de la pieza en
@@ -16,9 +16,11 @@ const MAX_SIDE_MM: f64 = 1000.0;
 pub fn validate_expected_geometry(
     size_mm: Option<[f64; 3]>,
     bodies: Option<usize>,
+    fits: &[ExpectedFit],
 ) -> Result<(), CoreError> {
+    let is_possible = |side: &f64| *side > 0.0 && *side <= MAX_SIDE_MM;
     if let Some(size) = size_mm
-        && !size.iter().all(|side| *side > 0.0 && *side <= MAX_SIDE_MM)
+        && !size.iter().all(is_possible)
     {
         return Err(CoreError::new(
             ErrorCode::InvalidInput,
@@ -42,6 +44,24 @@ pub fn validate_expected_geometry(
             tr!(
                 es: "Indica cuántos cuerpos separados debe tener la pieza; cada parte de color cuenta como uno.",
                 en: "Give the number of separate bodies the part must have; each colored part counts as one.",
+            ),
+        ));
+    }
+    let impossible = |fit: &&ExpectedFit| ![fit.diameter_mm, fit.depth_mm].iter().all(is_possible);
+    if let Some(ExpectedFit {
+        diameter_mm,
+        depth_mm,
+    }) = fits.iter().find(impossible)
+    {
+        return Err(CoreError::new(
+            ErrorCode::InvalidInput,
+            tr!(
+                es: "expected_fits debe tener un diámetro y una profundidad en milímetros mayores que cero y de {MAX_SIDE_MM} como máximo: {diameter_mm} x {depth_mm}.",
+                en: "expected_fits must have a diameter and a depth in millimeters greater than zero and at most {MAX_SIDE_MM}: {diameter_mm} x {depth_mm}.",
+            ),
+            tr!(
+                es: "Indica el diámetro y la profundidad acordados para cada agujero donde entra otra pieza.",
+                en: "Give the agreed diameter and depth of each hole that another part goes into.",
             ),
         ));
     }
@@ -109,15 +129,28 @@ mod tests {
             [1e308; 3],
             [40.0, 31.0, 1000.1],
         ] {
-            let err = validate_expected_geometry(Some(size), Some(1)).unwrap_err();
+            let err = validate_expected_geometry(Some(size), Some(1), &[]).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidInput);
             assert!(err.message.contains("expected_size_mm"), "{err}");
         }
-        let err = validate_expected_geometry(Some([1.0; 3]), Some(0)).unwrap_err();
+        let err = validate_expected_geometry(Some([1.0; 3]), Some(0), &[]).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(err.message.contains("expected_bodies"), "{err}");
-        validate_expected_geometry(Some([0.4, 48.0, 256.0]), Some(1)).unwrap();
-        validate_expected_geometry(None, None).unwrap();
+        let bearing = ExpectedFit {
+            diameter_mm: 22.2,
+            depth_mm: 7.0,
+        };
+        for (diameter_mm, depth_mm) in [(0.0, 7.0), (22.2, -7.0), (f64::NAN, 7.0), (22.2, 1000.1)] {
+            let wrong = ExpectedFit {
+                diameter_mm,
+                depth_mm,
+            };
+            let err = validate_expected_geometry(None, None, &[bearing, wrong]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(err.message.contains("expected_fits"), "{err}");
+        }
+        validate_expected_geometry(Some([0.4, 48.0, 256.0]), Some(1), &[bearing]).unwrap();
+        validate_expected_geometry(None, None, &[]).unwrap();
     }
 
     #[test]

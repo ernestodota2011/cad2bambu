@@ -14,6 +14,7 @@ pub mod engine;
 mod expected;
 pub mod extruders;
 pub mod filaments;
+mod fits;
 pub mod history;
 pub mod job;
 pub mod lang;
@@ -42,6 +43,7 @@ pub use converter::{
 pub use engine::{ConversionEngine, LocalConversionEngine};
 pub use expected::validate_expected_geometry;
 pub use extruders::{ItemExtruders, plan_item_extruders};
+pub use fits::ExpectedFit;
 pub use job::{JobLease, unless_cancelled, validate_job_name};
 pub use lang::Language;
 pub use manifest::{JobManifest, MANIFEST_SCHEMA_VERSION, ManifestFiles, ManifestPrinter};
@@ -156,6 +158,9 @@ pub struct ModelBuildRequest {
     pub expected_size_mm: Option<[f64; 3]>,
     #[serde(default)]
     pub expected_bodies: Option<usize>,
+    /// Agujeros donde entra otra pieza, uno por cada uno; vacío no se comprueba.
+    #[serde(default)]
+    pub expected_fits: Vec<ExpectedFit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

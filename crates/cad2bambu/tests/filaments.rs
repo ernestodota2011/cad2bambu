@@ -171,6 +171,7 @@ fn design_and_convert_rejects_twenty_one_colors_before_writing_or_building_the_m
             "job_name": "pieza",
             "expected_size_mm": [40, 31, 48],
             "expected_bodies": 1,
+            "expected_fits": [],
             "filament_colors": vec!["#4A6FA5"; 21],
         },
     }});

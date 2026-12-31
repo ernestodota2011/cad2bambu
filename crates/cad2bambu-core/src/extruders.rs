@@ -48,20 +48,40 @@ impl ItemExtruders {
                 self.assigned_by_order,
             ));
         }
-        let unused: Vec<&str> = (1..)
-            .zip(&self.filament_colors)
-            .filter(|(extruder, _)| !self.extruders.contains(extruder))
-            .map(|(_, color)| color.as_str())
-            .collect();
-        if !unused.is_empty() {
-            warnings.push(tr!(
-                es: "Ninguna pieza usa {}: si esperabas verlo, da ese color a una pieza del diseño.",
-                en: "No part uses {}: if you expected to see it, give that color to a part of the design.",
-                unused.join(", "),
-            ));
-        }
         warnings
     }
+
+    pub(crate) fn require_every_color(&self) -> Result<(), CoreError> {
+        require_filaments_used(&self.filament_colors, &self.extruders)
+    }
+}
+
+/// Falla si alguno de los colores pedidos no está entre los filamentos en uso, numerados desde 1.
+pub(crate) fn require_filaments_used(
+    filament_colors: &[String],
+    used: &[usize],
+) -> Result<(), CoreError> {
+    let missing: Vec<&str> = (1..)
+        .zip(filament_colors)
+        .filter(|(filament, _)| !used.contains(filament))
+        .map(|(_, color)| color.as_str())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(CoreError::new(
+        ErrorCode::ValidationFailed,
+        tr!(
+            es: "Faltan colores: pediste {} y nada se imprime en {}.",
+            en: "Colors are missing: you asked for {} and nothing is printed in {}.",
+            filament_colors.len(),
+            missing.join(", "),
+        ),
+        tr!(
+            es: "Da ese color a su pieza en el script (por ejemplo pieza.color = \"#D9822B\") y vuelve a construir. Quítalo de la lista solo si la persona ya no lo quiere.",
+            en: "Give that color to its part in the script (for example part.color = \"#D9822B\") and build again. Remove it from the list only if the person no longer wants it.",
+        ),
+    ))
 }
 
 fn by_order(index: usize, filament_count: usize) -> usize {
@@ -220,13 +240,6 @@ mod tests {
         for (case, items, colors, es, en) in [
             ("cada una con el suyo", &both, &two[..], vec![], vec![]),
             (
-                "uno de más",
-                &both,
-                &["#4A6FA5", "#FF0000", "#D9822B", "#00FF00"][..],
-                vec!["Ninguna pieza usa #FF0000, #00FF00"],
-                vec!["No part uses #FF0000, #00FF00"],
-            ),
-            (
                 "ninguno de la pieza",
                 &format!("{blue}{orange}{bare}"),
                 &["#4A6FA5", "#FF0000"][..],
@@ -263,6 +276,37 @@ mod tests {
                     assert!(text.starts_with(start), "{case}: {text}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_requested_color_must_be_on_a_part() {
+        let resources = format!(
+            r#"{MATERIALS}<object id="3" pid="1" pindex="0"/><object id="4" pid="1" pindex="1"/>"#
+        );
+        let items = r#"<item objectid="3"/><item objectid="4"/>"#;
+        let two = ["#4a6fa5", "#D9822B"];
+        plan(&resources, items, &two).require_every_color().unwrap();
+        plan(&resources, items, &["#FF0000"])
+            .require_every_color()
+            .unwrap();
+
+        let four = ["#4A6FA5", "#FF0000", "#D9822B", "#00FF00"];
+        let plan = plan(&resources, items, &four);
+        for (language, message) in [
+            (
+                Language::Es,
+                "Faltan colores: pediste 4 y nada se imprime en #FF0000, #00FF00.",
+            ),
+            (
+                Language::En,
+                "Colors are missing: you asked for 4 and nothing is printed in #FF0000, #00FF00.",
+            ),
+        ] {
+            let _language = use_in_this_thread(language);
+            let err = plan.require_every_color().unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationFailed);
+            assert_eq!(err.message, message);
         }
     }
 }

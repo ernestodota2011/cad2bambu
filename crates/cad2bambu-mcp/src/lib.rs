@@ -7,8 +7,8 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD as BASE64;
 use cad2bambu_core::{
     ConversionDeliverable, ConversionEngine, ConvertRequest, CoreError, ErrorCode as CoreErrorCode,
-    JobLease, LocalConversionEngine, ModelBuildRequest, ModelValidationReport, Notice, Notifier,
-    PrinterSpec, ToolchainPaths, deliver_notice, slice_amount_text, tr, unless_cancelled,
+    ExpectedFit, JobLease, LocalConversionEngine, ModelBuildRequest, ModelValidationReport, Notice,
+    Notifier, PrinterSpec, ToolchainPaths, deliver_notice, slice_amount_text, tr, unless_cancelled,
     validate_expected_geometry, validate_filament_colors, validate_job_name, validate_layer_height,
 };
 use cad2bambu_setup::preflight::{
@@ -34,6 +34,25 @@ pub struct CheckEnvironmentParams {
     pub target_install_dir: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedFitParams {
+    /// Diameter of the hole in millimeters, with the allowance already added.
+    pub diameter_mm: f64,
+    /// Depth of the straight wall of the hole in millimeters, without chamfers or rounded edges. In a hole that goes through, the thickness it crosses.
+    pub depth_mm: f64,
+}
+
+fn expected_fits(params: &[ExpectedFitParams]) -> Vec<ExpectedFit> {
+    params
+        .iter()
+        .map(|fit| ExpectedFit {
+            diameter_mm: fit.diameter_mm,
+            depth_mm: fit.depth_mm,
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BuildParametricModelParams {
@@ -50,6 +69,8 @@ pub struct BuildParametricModelParams {
     /// Number of separate solid bodies the finished part must have: 1 if everything is joined, and one more for each part that is not. Each colored part counts as a body, even when it touches another. Take it from what the person asked for, never from a result.
     #[schemars(range(min = 1))]
     pub expected_bodies: usize,
+    /// Every round hole that another part goes into (bearing, magnet, shaft, screw), one entry per hole, with its agreed diameter and depth. They are measured on the finished model, and one that does not match rejects it. Take them from what the person asked for, never from a result. Use [] only when nothing has to fit.
+    pub expected_fits: Vec<ExpectedFitParams>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -83,6 +104,8 @@ pub struct DesignAndConvertP2sParams {
     /// Number of separate solid bodies the finished part must have: 1 if everything is joined, and one more for each part that is not. Each colored part counts as a body, even when it touches another. Take it from what the person asked for, never from a result.
     #[schemars(range(min = 1))]
     pub expected_bodies: usize,
+    /// Every round hole that another part goes into (bearing, magnet, shaft, screw), one entry per hole, with its agreed diameter and depth. They are measured on the finished model, and one that does not match rejects it. Take them from what the person asked for, never from a result. Use [] only when nothing has to fit.
+    pub expected_fits: Vec<ExpectedFitParams>,
     /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. One color is sliced with Bambu Studio and 2 or more with OrcaSlicer. Give each part of the script the color of its filament; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
     pub filament_colors: Vec<String>,
     /// Optional layer height in millimeters, from 0.08 to 0.28 for the 0.4 mm nozzle. Defaults to 0.20.
@@ -127,7 +150,7 @@ impl Cad2BambuMcpServer {
             tool::<BuildParametricModelParams>(
                 "build_parametric_model",
                 tr!(es: "Compilar y validar modelo CAD", en: "Build and validate a CAD model"),
-                "Runs a Python build123d/cad script on this PC, saves the model as <output_dir>/<job_name>/<job_name>.cad.3mf with PNG views (iso, front, right and top) to review, and checks that the mesh is closed, printable and fits the Bambu Lab P2S bed (256 x 256 x 256 mm). Give either script_path or script_code. The script must import model with `from cad import model`, declare a function with @model that returns the part and call it at the end. Take expected_size_mm and expected_bodies from what the person asked for, never from the output of the script. Returns the validation result, dimensions, findings, file paths and the four views as images. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
+                "Runs a Python build123d/cad script on this PC, saves the model as <output_dir>/<job_name>/<job_name>.cad.3mf with PNG views (iso, front, right and top) to review, and checks that the mesh is closed, printable and fits the Bambu Lab P2S bed (256 x 256 x 256 mm). Give either script_path or script_code. The script must import model with `from cad import model`, declare a function with @model that returns the part and call it at the end. Take expected_size_mm, expected_bodies and expected_fits from what the person asked for, never from the output of the script. Returns the validation result, dimensions, findings, file paths and the four views as images. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
                 false,
             ),
             tool::<ConvertToBambuP2sParams>(
@@ -174,20 +197,23 @@ fn tool<T: JsonSchema + 'static>(
 /// Frases tomadas tal cual de la skill `cad2bambu`, para las apps que no leen skills locales. El
 /// primer párrafo se basta solo: hay clientes que recortan o resumen lo que viene después.
 const DESIGN_RULES: &str = "\
-Decide expected_size_mm and expected_bodies from the request before writing any code, never from the output of the script. \
+Decide expected_size_mm, expected_bodies and expected_fits from the request before writing any code, never from the output of the script. \
 Ask for missing fit-critical dimensions before building. \
 Before slicing, look at the four views in the result and find every part the person asked for. \
 Pass every requested color in filament_colors. \
 Verify every requested color in the sliced filament usage before delivery. \
 Never convert or slice a model that did not pass the check.
 
-Pass both geometry expectations on every build. \
+Pass all three on every build. \
 expected_size_mm is the finished size as [x, y, z] in millimetres. \
 If only noncritical dimensions are missing, choose them as design decisions and tell the person. \
 expected_bodies is the number of separate solids in the finished model. \
 A figure in one color is 1; each zone of another color adds 1. \
 Separate pieces count one by one, and so does each raised letter that touches nothing. \
-Check the critical dimensions on the finished geometry before slicing. \
+expected_fits lists every round hole that another part goes into, one entry per hole. \
+The depth is that of the straight wall, without chamfers. \
+Only the round holes in expected_fits are measured. \
+Check the other critical dimensions on the finished geometry before slicing: pegs, slots, hexagonal seats and the distance between holes. \
 If you cannot measure the geometry, say which dimensions still need checking and leave the model as a draft.
 
 Do one join or cut per line, so an error points to one operation. \
@@ -210,9 +236,6 @@ Give each filament color once; a repeated color is rejected. \
 The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. \
 If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own. \
 Compare the requested #RRGGBB values with the used filaments in the tool result or manifest.json (summary.filaments). \
-Count a filament as used only when its grams or metres are positive. \
-If a color is missing, unused, unexpected or assigned by order, inspect the body colors and filament list. \
-Correct mismatches at the source and slice again. \
 If you cannot resolve the issue, say which colors are unverified and leave the files as drafts.
 
 Rest the part on a flat face at z = 0; cut round bottoms with a box. \
@@ -464,7 +487,8 @@ async fn handle_build_parametric_model<E: ConversionEngine>(
     }
     let expected_size_mm = Some(params.expected_size_mm);
     let expected_bodies = Some(params.expected_bodies);
-    if let Err(e) = validate_expected_geometry(expected_size_mm, expected_bodies) {
+    let expected_fits = expected_fits(&params.expected_fits);
+    if let Err(e) = validate_expected_geometry(expected_size_mm, expected_bodies, &expected_fits) {
         return err_result(e.to_string(), None);
     }
 
@@ -499,6 +523,7 @@ async fn handle_build_parametric_model<E: ConversionEngine>(
         printer: PrinterSpec::bambu_p2s_default(),
         expected_size_mm,
         expected_bodies,
+        expected_fits,
     };
 
     let built = async {
@@ -637,7 +662,8 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
     }
     let expected_size_mm = Some(params.expected_size_mm);
     let expected_bodies = Some(params.expected_bodies);
-    if let Err(e) = validate_expected_geometry(expected_size_mm, expected_bodies) {
+    let expected_fits = expected_fits(&params.expected_fits);
+    if let Err(e) = validate_expected_geometry(expected_size_mm, expected_bodies, &expected_fits) {
         return err_result(e.to_string(), None);
     }
 
@@ -683,6 +709,7 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         printer: printer.clone(),
         expected_size_mm,
         expected_bodies,
+        expected_fits,
     };
 
     let designed = async {
@@ -1147,6 +1174,7 @@ mod tests {
         bad_script_args.insert("job_name".into(), json!("pieza"));
         bad_script_args.insert("expected_size_mm".into(), json!([40, 31, 48]));
         bad_script_args.insert("expected_bodies".into(), json!(1));
+        bad_script_args.insert("expected_fits".into(), json!([]));
         let CallToolResponse::Complete(res_no_script) = harness
             .server
             .call_tool(
@@ -1186,6 +1214,7 @@ mod tests {
         bad_lh_args.insert("filament_colors".into(), json!(["#4A6FA5"]));
         bad_lh_args.insert("expected_size_mm".into(), json!([40, 31, 48]));
         bad_lh_args.insert("expected_bodies".into(), json!(1));
+        bad_lh_args.insert("expected_fits".into(), json!([]));
         bad_lh_args.insert("layer_height_mm".into(), json!(0.99));
         let CallToolResponse::Complete(res_bad_lh) = harness
             .server
@@ -1226,7 +1255,7 @@ mod tests {
         views: Vec<PathBuf>,
     }
 
-    type ExpectedGeometry = (Option<[f64; 3]>, Option<usize>);
+    type ExpectedGeometry = (Option<[f64; 3]>, Option<usize>, Vec<ExpectedFit>);
 
     impl FakeEngine {
         fn new(scenario: Scenario) -> Self {
@@ -1263,7 +1292,11 @@ mod tests {
             req: &ModelBuildRequest,
         ) -> Result<ModelValidationReport, CoreError> {
             self.builds.fetch_add(1, Ordering::SeqCst);
-            let expected = (req.expected_size_mm, req.expected_bodies);
+            let expected = (
+                req.expected_size_mm,
+                req.expected_bodies,
+                req.expected_fits.clone(),
+            );
             self.expected.lock().unwrap().push(expected);
             match self.scenario {
                 Scenario::BuildFails => return Err(fake_failure()),
@@ -1365,6 +1398,7 @@ mod tests {
             job_name: "pieza".into(),
             expected_size_mm: [40.0, 31.0, 48.0],
             expected_bodies: 1,
+            expected_fits: Vec::new(),
             filament_colors: vec!["#4A6FA5".into()],
             layer_height_mm: None,
         }
@@ -1465,8 +1499,14 @@ mod tests {
             job_name: "pieza".into(),
             expected_size_mm: [40.0, 31.0, 48.0],
             expected_bodies: 1,
+            expected_fits: Vec::new(),
         }
     }
+
+    const BEARING_SEAT: ExpectedFitParams = ExpectedFitParams {
+        diameter_mm: 22.2,
+        depth_mm: 7.0,
+    };
 
     #[tokio::test]
     async fn build_tool_goes_through_the_engine() {
@@ -1478,12 +1518,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_tools_send_the_requested_size_and_bodies_to_the_engine() {
+    async fn both_tools_send_the_requested_geometry_to_the_engine() {
         let engine = FakeEngine::new(Scenario::Succeeds);
         handle_build_parametric_model(build_params(), engine.discover(), pending()).await;
         let design = DesignAndConvertP2sParams {
             expected_size_mm: [80.0, 60.0, 12.5],
             expected_bodies: 2,
+            expected_fits: vec![BEARING_SEAT],
             ..design_params()
         };
         handle_design_and_convert_p2s(design, engine.discover(), Arc::new(NoopNotifier), pending())
@@ -1491,21 +1532,35 @@ mod tests {
         assert_eq!(
             *engine.expected.lock().unwrap(),
             [
-                (Some([40.0, 31.0, 48.0]), Some(1)),
-                (Some([80.0, 60.0, 12.5]), Some(2)),
+                (Some([40.0, 31.0, 48.0]), Some(1), vec![]),
+                (
+                    Some([80.0, 60.0, 12.5]),
+                    Some(2),
+                    expected_fits(&[BEARING_SEAT])
+                ),
             ]
         );
     }
 
     #[tokio::test]
-    async fn an_impossible_size_or_body_count_stops_before_writing_the_script() {
+    async fn an_impossible_size_body_count_or_fit_stops_before_writing_the_script() {
         let output = PathBuf::from(output_dir());
-        for (size, bodies, named) in [
-            ([40.0, 0.0, 48.0], 1, "expected_size_mm"),
-            ([40.0, 31.0, -48.0], 1, "expected_size_mm"),
-            ([f64::NAN, 31.0, 48.0], 1, "expected_size_mm"),
-            ([40.0, 31.0, f64::INFINITY], 1, "expected_size_mm"),
-            ([40.0, 31.0, 48.0], 0, "expected_bodies"),
+        let flat = ExpectedFitParams {
+            depth_mm: 0.0,
+            ..BEARING_SEAT
+        };
+        for (size, bodies, fits, named) in [
+            ([40.0, 0.0, 48.0], 1, &[][..], "expected_size_mm"),
+            ([40.0, 31.0, -48.0], 1, &[][..], "expected_size_mm"),
+            ([f64::NAN, 31.0, 48.0], 1, &[][..], "expected_size_mm"),
+            ([40.0, 31.0, f64::INFINITY], 1, &[][..], "expected_size_mm"),
+            ([40.0, 31.0, 48.0], 0, &[], "expected_bodies"),
+            (
+                [40.0, 31.0, 48.0],
+                1,
+                &[BEARING_SEAT, flat],
+                "expected_fits",
+            ),
         ] {
             let engine = FakeEngine::new(Scenario::Succeeds);
             let build = BuildParametricModelParams {
@@ -1514,6 +1569,7 @@ mod tests {
                 output_dir: output.display().to_string(),
                 expected_size_mm: size,
                 expected_bodies: bodies,
+                expected_fits: fits.to_vec(),
                 ..build_params()
             };
             let design = DesignAndConvertP2sParams {
@@ -1522,6 +1578,7 @@ mod tests {
                 output_dir: output.display().to_string(),
                 expected_size_mm: size,
                 expected_bodies: bodies,
+                expected_fits: fits.to_vec(),
                 ..design_params()
             };
             for result in [
@@ -1544,7 +1601,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_tools_that_model_require_the_requested_size_and_bodies() {
+    async fn the_tools_that_model_require_the_requested_geometry() {
         let harness = TestServerHarness::new();
         let tools = Cad2BambuMcpServer::tools();
         for name in ["build_parametric_model", "design_and_convert_p2s"] {
@@ -1555,7 +1612,7 @@ mod tests {
             assert_eq!(size["maxItems"], 3, "{size}");
             let bodies = &schema["properties"]["expected_bodies"];
             assert_eq!(bodies["minimum"], 1, "{bodies}");
-            for param in ["expected_size_mm", "expected_bodies"] {
+            for param in ["expected_size_mm", "expected_bodies", "expected_fits"] {
                 assert!(required.contains(&json!(param)), "{name}: {required:?}");
                 let description = schema["properties"][param]["description"].as_str().unwrap();
                 assert!(
@@ -1568,6 +1625,7 @@ mod tests {
                 "script_path": "no-existe.py", "output_dir": "x", "job_name": "pieza",
                 "filament_colors": ["#4A6FA5"],
                 "expected_size_mm": [40, 31, 48], "expected_bodies": 1,
+                "expected_fits": [{"diameter_mm": 22.2, "depth_mm": 7}],
             });
             for (param, wrong) in [
                 ("expected_size_mm", None),
@@ -1577,6 +1635,16 @@ mod tests {
                 ("expected_bodies", None),
                 ("expected_bodies", Some(json!(-1))),
                 ("expected_bodies", Some(json!(1.5))),
+                ("expected_fits", None),
+                ("expected_fits", Some(json!([{"diameter_mm": 22.2}]))),
+                (
+                    "expected_fits",
+                    Some(json!([{"diameter_mm": "22.2", "depth_mm": 7}])),
+                ),
+                (
+                    "expected_fits",
+                    Some(json!([{"diameter_mm": 22.2, "depth_mm": 7, "radius_mm": 11.1}])),
+                ),
             ] {
                 let mut args = complete.as_object().unwrap().clone();
                 match wrong {
@@ -1705,7 +1773,7 @@ mod tests {
         // El inicio y las descripciones nombran lo mismo que pide la skill, con los mismos nombres.
         let tools = Cad2BambuMcpServer::tools();
         let build = tools[1].description.as_deref().unwrap();
-        for name in ["expected_size_mm", "expected_bodies"] {
+        for name in ["expected_size_mm", "expected_bodies", "expected_fits"] {
             assert!(essentials.contains(name) && build.contains(name) && skill.contains(name));
         }
         for tool in &tools {
@@ -1747,11 +1815,11 @@ mod tests {
             assert_eq!(err.message, unknown_tool);
             for (args, expected) in [
                 (
-                    json!({"output_dir": " ", "job_name": "pieza", "expected_size_mm": [40, 31, 48], "expected_bodies": 1}),
+                    json!({"output_dir": " ", "job_name": "pieza", "expected_size_mm": [40, 31, 48], "expected_bodies": 1, "expected_fits": []}),
                     empty_folder,
                 ),
                 (
-                    json!({"output_dir": "x", "job_name": "pieza", "expected_size_mm": [40, 31, 48], "expected_bodies": 1}),
+                    json!({"output_dir": "x", "job_name": "pieza", "expected_size_mm": [40, 31, 48], "expected_bodies": 1, "expected_fits": []}),
                     no_script,
                 ),
                 (json!({}), invalid),

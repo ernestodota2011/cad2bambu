@@ -75,6 +75,7 @@ async fn prepare_with(
         printer: PrinterSpec::bambu_p2s_default(),
         expected_size_mm: None,
         expected_bodies: None,
+        expected_fits: Vec::new(),
     })
     .await?;
     if !report.passed {

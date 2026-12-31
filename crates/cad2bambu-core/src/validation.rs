@@ -19,6 +19,9 @@ pub(crate) struct ModelVerdict {
     schema_version: u32,
     pub passed: bool,
     pub findings: Vec<String>,
+    /// La pieza tiene agujeros donde entra otra, con la medida pedida.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_fits: bool,
     /// Archivo al que se refiere el veredicto, por su nombre y su huella.
     model: String,
     sha256: String,
@@ -38,10 +41,15 @@ impl ModelVerdict {
             schema_version: SCHEMA_VERSION,
             passed,
             findings: findings.to_vec(),
+            has_fits: false,
             model: relative_name(model),
             sha256: sha256_of(model).map_err(io_err)?,
             script_sha256,
         })
+    }
+
+    pub fn with_fits(self, has_fits: bool) -> Self {
+        Self { has_fits, ..self }
     }
 
     /// El mismo veredicto para una copia del modelo sin su script.

@@ -608,6 +608,11 @@ pub(crate) mod tests {
             fs::write(self.root.path().join("dfm.code"), code.to_string()).unwrap();
         }
 
+        /// Deja listo lo que responde `cad model dfm`; hasta entonces falla.
+        pub fn prepare_exact_dfm(&self, report: &str) {
+            fs::write(self.root.path().join("exact.json"), report).unwrap();
+        }
+
         /// Carpeta con lo que el script escribe por su cuenta donde corre.
         pub fn written_by_the_script(&self) -> PathBuf {
             let dir = self.root.path().join("writes");
@@ -630,9 +635,11 @@ pub(crate) mod tests {
         }
     }
 
+    // Windows no deja que dos `cmd` abran el registro a la vez: sin repetir, se pierden llamadas.
     #[cfg(windows)]
     const FAKE_CAD: &str = "@echo off\r\n\
-        echo %* [%CAD_ENGINE_BODIES%]>>\"%~dp0log\"\r\n\
+        :note\r\n\
+        (echo %* [%CAD_ENGINE_BODIES%]>>\"%~dp0log\") 2>nul || goto note\r\n\
         if \"%1 %2\"==\"server status\" (if exist \"%~dp0on\" (type \"%~dp0on\") else (echo null)) & exit /b 0\r\n\
         if \"%1 %2\"==\"server start\" if exist \"%~dp0late\" move /y \"%~dp0late\" \"%~dp0on\" >nul & echo the cad server is already running & exit /b 0\r\n\
         if \"%1 %2\"==\"server start\" (echo {\"pid\": 41}>\"%~dp0on\" & echo started the cad server) & exit /b 0\r\n\
@@ -644,6 +651,7 @@ pub(crate) mod tests {
         if \"%1 %2\"==\"threemf snapshot\" copy /y \"%~dp0pieza.3mf\" \"%~4\" >nul & exit /b 0\r\n\
         if \"%1 %2\"==\"threemf dfm\" if exist \"%~dp0dfm.json\" type \"%~dp0dfm.json\" & for /f %%c in ('type \"%~dp0dfm.code\"') do exit /b %%c\r\n\
         if \"%1 %2\"==\"threemf dfm\" echo {\"findings\": []}& exit /b 0\r\n\
+        if \"%1 %2\"==\"model dfm\" if exist \"%~dp0exact.json\" type \"%~dp0exact.json\" & exit /b 0\r\n\
         echo http://127.0.0.1/x?token=s3cr3t 1>&2\r\n\
         exit /b 1\r\n";
 
@@ -657,6 +665,7 @@ pub(crate) mod tests {
         'server stop') rm -f \"$here/on\"; exit 0;;\n\
         'model export'|'threemf snapshot') cp \"$here/pieza.3mf\" \"$4\"; exit 0;;\n\
         'threemf dfm') [ -f \"$here/dfm.json\" ] && cat \"$here/dfm.json\" && exit $(cat \"$here/dfm.code\"); echo '{\"findings\": []}'; exit 0;;\n\
+        'model dfm') [ -f \"$here/exact.json\" ] && cat \"$here/exact.json\" && exit 0;;\n\
         esac\n\
         if [ \"$1\" = run ]; then\n\
         [ -f \"$here/watch.jsonl\" ] && cp \"$here/watch.jsonl\" \"${PYTHONPATH%%:*}/77.jsonl\"\n\

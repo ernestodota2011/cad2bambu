@@ -78,6 +78,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
             name,
             expected_size_mm,
             expected_bodies,
+            expected_fits,
             json,
         } => {
             let req = ModelBuildRequest {
@@ -87,6 +88,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
                 printer: PrinterSpec::bambu_p2s_default(),
                 expected_size_mm,
                 expected_bodies,
+                expected_fits,
             };
             run_build(LocalConversionEngine::discover, req, json, interrupted()).await
         }
@@ -1389,6 +1391,7 @@ mod tests {
                     printer: PrinterSpec::bambu_p2s_default(),
                     expected_size_mm: None,
                     expected_bodies: None,
+                    expected_fits: Vec::new(),
                 };
                 let code = run_build(move || Ok(engine), req, json, pending()).await;
                 assert_eq!(code, expected, "{fails} {approves} {json}");
@@ -1413,6 +1416,7 @@ mod tests {
             printer: PrinterSpec::bambu_p2s_default(),
             expected_size_mm: None,
             expected_bodies: None,
+            expected_fits: Vec::new(),
         };
         let code = run_build(|| Ok(hangs()), build, false, stop()).await;
         assert_eq!(code, ExitCode::FAILURE);

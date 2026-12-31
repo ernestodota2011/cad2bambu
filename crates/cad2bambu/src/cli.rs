@@ -1,6 +1,6 @@
 use cad2bambu_core::cad_guard::{GUARD_COMMAND, GUARD_WAIT};
 use cad2bambu_core::filaments::{MAX_FILAMENTS, slots_from_text};
-use cad2bambu_core::{Language, tr, validate_expected_geometry};
+use cad2bambu_core::{ExpectedFit, Language, tr, validate_expected_geometry};
 use cad2bambu_setup::AgentClientKind;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,7 @@ pub enum CliCommand {
         name: Option<String>,
         expected_size_mm: Option<[f64; 3]>,
         expected_bodies: Option<usize>,
+        expected_fits: Vec<ExpectedFit>,
         json: bool,
     },
     Convert {
@@ -77,8 +78,9 @@ pub fn help_text() -> String {
         \x20                                                  Termina con 0 si todo está listo, 1 si algo falló y 2 si queda algo pendiente\n\
         \x20 install                                          Lo mismo que 'setup'\n\
         \x20 register-mcp [--exe <ruta>]                      Solo conecta cad2bambu a tus apps de IA\n\
-        \x20 build --script <ruta.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--json]\n\
-        \x20                                                  Compila script build123d/cad, genera PNG y valida cama, medidas (mm) y cuerpos separados\n\
+        \x20 build --script <ruta.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]\n\
+        \x20                                                  Compila script build123d/cad, genera PNG y valida cama, medidas (mm), cuerpos separados\n\
+        \x20                                                  y agujeros donde entra otra pieza (diámetro,profundidad en mm)\n\
         \x20 convert --input <ruta.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--json] [--no-notify]\n\
         \x20                                                  Empaqueta proyecto .3mf P2S y lamina .gcode.3mf\n\
         \x20 mcp [--no-notify]                                Inicia el servidor MCP stdio para clientes IA\n\
@@ -107,8 +109,9 @@ pub fn help_text() -> String {
         \x20                                                  Ends with 0 if everything is ready, 1 if something failed and 2 if something is pending\n\
         \x20 install                                          Same as 'setup'\n\
         \x20 register-mcp [--exe <path>]                      Only connects cad2bambu to your AI apps\n\
-        \x20 build --script <path.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--json]\n\
-        \x20                                                  Runs a build123d/cad script, creates PNGs and checks the bed, size (mm) and separate bodies\n\
+        \x20 build --script <path.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]\n\
+        \x20                                                  Runs a build123d/cad script, creates PNGs and checks the bed, size (mm), separate bodies\n\
+        \x20                                                  and holes another part goes into (diameter,depth in mm)\n\
         \x20 convert --input <path.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--json] [--no-notify]\n\
         \x20                                                  Packages a P2S .3mf project and slices the .gcode.3mf\n\
         \x20 mcp [--no-notify]                                Starts the MCP stdio server for AI clients\n\
@@ -270,6 +273,7 @@ fn parse_build(args: &[String]) -> Result<CliCommand, String> {
     let mut name: Option<String> = None;
     let mut expected_size_mm: Option<[f64; 3]> = None;
     let mut expected_bodies: Option<usize> = None;
+    let mut expected_fits = Vec::new();
     let mut json = false;
 
     let mut idx = 0;
@@ -312,6 +316,15 @@ fn parse_build(args: &[String]) -> Result<CliCommand, String> {
                     )
                 })?);
             }
+            "--expected-fit" => {
+                let val = next_value(args, &mut idx, "--expected-fit")?;
+                expected_fits.push(parse_expected_fit(&val).ok_or_else(|| {
+                    tr!(
+                        es: "--expected-fit necesita el diámetro y la profundidad de un agujero en milímetros, separados por una coma; por ejemplo 22.2,7 (recibido: '{val}').",
+                        en: "--expected-fit needs the diameter and depth of a hole in millimeters, separated by a comma; for example 22.2,7 (received: '{val}').",
+                    )
+                })?);
+            }
             "--json" => json = true,
             "--help" | "-h" => return Ok(CliCommand::Help),
             other => {
@@ -342,18 +355,33 @@ fn parse_build(args: &[String]) -> Result<CliCommand, String> {
         name,
         expected_size_mm,
         expected_bodies,
+        expected_fits,
         json,
     })
 }
 
 fn parse_expected_size(raw: &str) -> Option<[f64; 3]> {
-    let sides: Vec<f64> = raw
-        .split(',')
-        .map(|side| side.trim().parse().ok())
-        .collect::<Option<_>>()?;
-    let size: [f64; 3] = sides.try_into().ok()?;
-    validate_expected_geometry(Some(size), None).ok()?;
+    let size = parse_measures(raw)?;
+    validate_expected_geometry(Some(size), None, &[]).ok()?;
     Some(size)
+}
+
+fn parse_expected_fit(raw: &str) -> Option<ExpectedFit> {
+    let [diameter_mm, depth_mm] = parse_measures(raw)?;
+    let fit = ExpectedFit {
+        diameter_mm,
+        depth_mm,
+    };
+    validate_expected_geometry(None, None, &[fit]).ok()?;
+    Some(fit)
+}
+
+fn parse_measures<const N: usize>(raw: &str) -> Option<[f64; N]> {
+    let measures: Vec<f64> = raw
+        .split(',')
+        .map(|measure| measure.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    measures.try_into().ok()
 }
 
 fn parse_convert(args: &[String]) -> Result<CliCommand, String> {
@@ -809,6 +837,7 @@ mod tests {
                 name: Some("mi_pieza".into()),
                 expected_size_mm: None,
                 expected_bodies: None,
+                expected_fits: Vec::new(),
                 json: true,
             }
         );
@@ -820,6 +849,7 @@ mod tests {
                 name: None,
                 expected_size_mm: None,
                 expected_bodies: None,
+                expected_fits: Vec::new(),
                 json: false,
             }
         );
@@ -865,7 +895,20 @@ mod tests {
     }
 
     #[test]
-    fn build_rejects_an_impossible_expected_size_or_body_count() {
+    fn build_accepts_one_expected_fit_per_hole() {
+        let options = ["--expected-fit", "22.2,7", "--expected-fit", "6.1, 2"];
+        let Ok(CliCommand::Build { expected_fits, .. }) = build_with(&options) else {
+            panic!("{options:?}");
+        };
+        let sizes: Vec<[f64; 2]> = expected_fits
+            .iter()
+            .map(|fit| [fit.diameter_mm, fit.depth_mm])
+            .collect();
+        assert_eq!(sizes, [[22.2, 7.0], [6.1, 2.0]]);
+    }
+
+    #[test]
+    fn build_rejects_an_impossible_expected_size_body_count_or_fit() {
         for (option, values) in [
             (
                 "--expected-size",
@@ -881,6 +924,12 @@ mod tests {
                 ][..],
             ),
             ("--expected-bodies", &["0", "-1", "1.5", "uno", ""]),
+            (
+                "--expected-fit",
+                &[
+                    "22.2", "22.2,0", "-22.2,7", "22.2,7,1", "22.2x7", "NaN,7", "",
+                ],
+            ),
         ] {
             for value in values {
                 let err = build_with(&[option, value]).unwrap_err();
