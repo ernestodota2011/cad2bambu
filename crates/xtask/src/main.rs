@@ -189,7 +189,6 @@ fn build_installer(options: &[&str]) -> Outcome {
         .arg("/Qp")
         .args(options)
         .arg(installer::SCRIPT)
-        .env(installer::ORCA_DIR_VAR, &sources.orca_dir)
         .env(installer::UV_EXE_VAR, &sources.uv_exe)
         .status()
         .map_err(|e| format!("{}: {e}", iscc.display()))?;
@@ -221,17 +220,13 @@ fn sign() -> Outcome {
     }
 }
 
-/// Lo que solo se ve con los programas de verdad, y con el mismo OrcaSlicer que se empaqueta.
+/// Lo que solo se ve con los programas de verdad.
 fn test_with_real_tools(sources: &installer::Sources) -> Outcome {
-    println!("Pruebas con cad, Bambu Studio y OrcaSlicer de verdad: tardan unos minutos.");
+    println!("Pruebas con cad y Bambu Studio de verdad: tardan unos minutos.");
     let mut tests = Command::new("cargo");
     tests
         .args(installer::REAL_TOOL_TESTS)
-        .env(installer::CAD_EXE_VAR, &sources.cad_exe)
-        .env(
-            "CAD2BAMBU_ORCA_EXE",
-            sources.orca_dir.join("orca-slicer.exe"),
-        );
+        .env(installer::CAD_EXE_VAR, &sources.cad_exe);
     installer::check_real_tools_ran(&test_report(tests)?)
 }
 

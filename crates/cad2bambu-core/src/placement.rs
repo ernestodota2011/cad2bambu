@@ -2,14 +2,14 @@ use crate::cad::{PlacedMesh, apply_transform, read_placed_items};
 use crate::converter::{
     MODEL_ONLY_RELS, PACKAGE_RELS_ENTRY, PLATE_GCODE_ENTRY, escape_xml_attr, read_part_extruders,
 };
-use crate::extruders::ItemExtruders;
+use crate::extruders::{ItemExtruders, read_item_colors};
 use crate::threemf::{ROOT_MODEL_ENTRY, open_3mf, read_zip_string, rewrite_3mf};
 use crate::{CoreError, ErrorCode, PrinterSpec, tr};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::Path;
 
-/// Los laminadores guardan las coordenadas en 32 bits; esto queda muy por encima de ese redondeo y muy
+/// Bambu Studio guarda las coordenadas en 32 bits; esto queda muy por encima de ese redondeo y muy
 /// por debajo de lo que una impresora puede colocar.
 const TOLERANCE_MM: f64 = 0.01;
 
@@ -49,6 +49,22 @@ pub(crate) fn read_design(
         .collect())
 }
 
+/// Color (`#RRGGBB`) y caja de cada cuerpo que tiene color, donde lo pone el script.
+pub(crate) type ColorZone = (String, [[f64; 3]; 2]);
+
+pub(crate) fn read_color_zones(source: &Path) -> Result<Vec<ColorZone>, CoreError> {
+    let colors = read_item_colors(&read_zip_string(&mut open_3mf(source)?, ROOT_MODEL_ENTRY)?)?;
+    let items = read_placed_items(source)?;
+    let zones = colors.into_iter().zip(&items).filter_map(|(color, item)| {
+        let placed = item.meshes.iter().map(|(_, mesh)| mesh);
+        let points: Vec<_> = placed
+            .flat_map(|mesh| used_vertices(&mesh.moved(&item.transform)))
+            .collect();
+        Some((color?.to_ascii_uppercase(), bounds(&points)))
+    });
+    Ok(zones.collect())
+}
+
 pub(crate) fn write_assembly(
     design: &[DesignBody],
     source: &Path,
@@ -66,8 +82,8 @@ pub(crate) fn write_assembly(
     })
 }
 
-/// El diseño como un solo objeto con una parte por cuerpo, en su orden. Con un objeto por cuerpo, los
-/// laminadores mueven, giran y bajan a la cama cada uno por su lado. Las copias llevan cada una su malla
+/// El diseño como un solo objeto con una parte por cuerpo, en su orden. Con un objeto por cuerpo,
+/// Bambu Studio mueve, gira y baja a la cama cada uno por su lado. Las copias llevan cada una su malla
 /// porque Bambu Studio da el mismo número a las partes que comparten una, y ese número es lo que
 /// relaciona cada parte con su filamento.
 fn assembly_model(design: &[DesignBody], job_name: &str) -> String {
@@ -259,7 +275,8 @@ pub(crate) fn outside_bed(
         .collect()
 }
 
-/// Se lamina sin soportes: una pieza que no se apoya en nada se imprimiría en el aire.
+/// Una pieza suelta en el aire suele ser un error del diseño: los soportes son para lo que sobresale, no
+/// para sostener una pieza entera.
 pub(crate) fn require_no_airborne_body(
     design: &[DesignBody],
     layer_height: f64,
@@ -315,7 +332,7 @@ fn body_boxes(design: &[DesignBody]) -> Vec<[[f64; 3]; 2]> {
 }
 
 /// Comprueba en el G-code que el filamento de cada cuerpo se deposita dentro de la caja que ocupa en el
-/// diseño. Los laminadores omiten sin avisar una parte de la que no sale ninguna línea. Un cuerpo dentro
+/// diseño. Bambu Studio omite sin avisar una parte de la que no sale ninguna línea. Un cuerpo dentro
 /// de la caja de otro del mismo filamento queda fuera: se funden y el G-code no los distingue.
 pub(crate) fn require_every_body_printed(
     design: &[DesignBody],
@@ -344,7 +361,8 @@ pub(crate) fn require_every_body_printed(
             return Ok(());
         }
         if let Some(feature) = line.strip_prefix("; FEATURE: ") {
-            on_body = !matches!(feature, "Custom" | "Prime tower" | "Brim" | "Skirt");
+            on_body = !matches!(feature, "Custom" | "Prime tower" | "Brim" | "Skirt")
+                && !feature.starts_with("Support");
         } else if let Some(height) = line.strip_prefix("; LAYER_HEIGHT: ") {
             layer_height = height.parse().unwrap_or(layer_height);
         } else if let Some(number) = line.strip_prefix('T').and_then(|n| n.parse().ok()) {
@@ -476,7 +494,7 @@ pub(crate) mod tests {
         ]
     }
 
-    /// El conjunto como lo escriben los laminadores en un proyecto o un laminado.
+    /// El conjunto como lo escribe Bambu Studio en un proyecto o un laminado.
     pub(crate) fn delivered_model(design: &[DesignBody], job_name: &str) -> String {
         let [x, y, z] = OFFSET;
         assembly_model(design, job_name)
@@ -554,6 +572,22 @@ pub(crate) mod tests {
             })
             .sum();
         six_times / 6.0
+    }
+
+    #[test]
+    fn the_color_zones_are_where_the_script_puts_them() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("m.3mf");
+        let model = format!(
+            r##"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><basematerials id="1"><base name="a" displaycolor="#d9822bFF"/></basematerials><object id="2" type="model" pid="1" pindex="0">{0}</object><object id="3" type="model">{0}</object></resources><build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 5 -4 3"/><item objectid="3"/></build></model>"##,
+            box_xml([2.0, 3.0, 1.0]),
+        );
+        write_zip(&path, &[(ROOT_MODEL_ENTRY, model.as_bytes())]);
+        let expected = [[5.0, -4.0, 3.0], [7.0, -1.0, 4.0]];
+        assert_eq!(
+            read_color_zones(&path).unwrap(),
+            [("#D9822B".to_string(), expected)]
+        );
     }
 
     #[test]
@@ -761,6 +795,11 @@ pub(crate) mod tests {
             (
                 "solo la torre",
                 gcode.replace("Outer wall", "Prime tower"),
+                "placa, punto",
+            ),
+            (
+                "solo los soportes",
+                gcode.replace("Outer wall", "Support interface"),
                 "placa, punto",
             ),
             ("sin extruir", gcode.replace("E.5", "E-.5"), "placa, punto"),

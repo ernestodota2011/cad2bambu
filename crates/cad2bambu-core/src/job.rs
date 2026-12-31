@@ -80,8 +80,8 @@ fn component_problem(value: &str) -> Option<String> {
     }
     if value.starts_with('-') {
         return Some(tr!(
-            es: "no puede empezar con '-' porque los laminadores lo leerían como opción",
-            en: "it cannot start with '-' because the slicers would read it as an option",
+            es: "no puede empezar con '-' porque Bambu Studio lo leería como opción",
+            en: "it cannot start with '-' because Bambu Studio would read it as an option",
         ));
     }
     is_reserved_on_windows(value).then(

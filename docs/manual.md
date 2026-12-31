@@ -32,8 +32,8 @@ cad2bambu is a local tool for Windows. It connects Claude, ChatGPT/Codex and Goo
 ## What it does
 
 1. Runs `cad` on a Python script that builds the part. Checks that every mesh is closed and that the part fits the P2S bed (256 × 256 × 256 mm).
-2. Packs the model into a P2S project with the flattened Bambu Lab P2S profile: 0.4 mm nozzle, Textured PEI Plate, `0.20mm Standard @BBL P2S` process and `Bambu PLA Basic @BBL P2S` filament.
-3. Slices it. With 1 color, Bambu Studio's command-line slicer makes the file. With 2 or more colors, Bambu Studio places the whole design on the bed with a purge tower and OrcaSlicer 2.5.5 slices it headless.
+2. Packs the model into a P2S project with the flattened Bambu Lab P2S profile: 0.4 mm nozzle, Textured PEI Plate, `0.20mm Standard @BBL P2S` process and the filament of the material you choose, Bambu PLA Basic if you do not name one.
+3. Slices it with Bambu Studio, without opening its window, and adds supports only where they are needed. With 2 or more colors, it places the whole design on the bed with a purge tower. The result is ready to print.
 4. Offers the same work as a CLI and as a stdio MCP server with four tools.
 5. Has a window to connect your AI apps, see your latest parts, check this PC and change the settings.
 
@@ -44,8 +44,7 @@ flowchart LR
     M --> CORE
     CORE -->|"build"| CAD["cad 0.11.30"]
     CAD -->|"<name>.cad.3mf + PNG views"| CORE
-    CORE -->|"1 color: Bambu Studio CLI"| BS["<name>.3mf + <name>.gcode.3mf"]
-    CORE -->|"2+ colors: Bambu Studio CLI, then OrcaSlicer 2.5.5"| ORCA["<name>.3mf + <name>.gcode.3mf"]
+    CORE -->|"Bambu Studio CLI"| BS["<name>.3mf + <name>.gcode.3mf"]
 ```
 
 ## Requirements
@@ -57,18 +56,18 @@ Windows 10 or 11 x64, with at least 2.5 GiB free on the drive where cad2bambu is
 3. At least one supported AI app or CLI: Claude Desktop, Claude Code CLI, ChatGPT Desktop, Codex CLI, Antigravity App or the `agy` CLI.
 4. Bambu Studio installed, with the P2S machine profile (`Bambu Lab P2S 0.4 nozzle.json`).
 5. Bambu Studio's first-run guide finished.
-6. The tools it uses present in the install folder: OrcaSlicer 2.5.5 and uv 0.14.0 come with the installer; `cad2bambu setup` downloads cad 0.11.30.
+6. The tools it uses present in the install folder: uv 0.14.0 comes with the installer; `cad2bambu setup` downloads cad 0.11.30.
 
 `cad2bambu doctor` also asks cad whether it has downloaded its components, and checks that cad2bambu is connected to your AI apps. It ends with code 0 when everything is ready and 1 otherwise.
 
 ## Install
 
-Download `cad2bambu-setup-0.2.2-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Download `cad2bambu-setup-0.3.0-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 The installer does not have the signature Windows looks for, so SmartScreen may warn you. First compare the file with the SHA-256 published on the release page. In PowerShell, from the folder where you saved it:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.2.2-x64.exe
+Get-FileHash .\cad2bambu-setup-0.3.0-x64.exe
 ```
 
 If the two values match, choose **More info** and then **Run anyway**. If they do not match, do not run the file.
@@ -76,7 +75,6 @@ If the two values match, choose **More info** and then **Run anyway**. If they d
 ### What the installer contains
 
 - `cad2bambu.exe` and `cad2bambu-panel.exe`, the window, with a shortcut in the Start menu.
-- OrcaSlicer 2.5.5 portable, in `orca-slicer\`, unmodified, with its `LICENSE.txt` (AGPLv3).
 - uv 0.14.0, in `bin\uv.exe`.
 - `LICENSE`, `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY_LICENSES.txt` (license texts of uv and of the Rust libraries in both programs).
 
@@ -177,7 +175,7 @@ After you install a new AI app, open the cad2bambu window and press **Connect** 
 | `cad2bambu install-clients <apps>` | Only installs the listed AI apps that are missing, without asking. It does not connect them. The silent installer uses it; `help` does not list it. |
 | `cad2bambu register-mcp [--exe <path>]` | Registers the MCP server in the AI apps it detects. |
 | `cad2bambu build --script <file.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]` | Runs a build123d/cad script, writes the PNG views and checks the bed. With the size in millimeters and the number of separate bodies you want, it also rejects a part that came out different. `--expected-fit 22.2,7` asks for a hole 22.2 mm in diameter and 7 mm deep that another part goes into; repeat it for each hole. It writes the result to `validation.json`. |
-| `cad2bambu convert --input <file.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--json] [--no-notify]` | Packs the `.3mf` as a P2S project and slices it. It refuses a model whose `validation.json` says it did not pass. |
+| `cad2bambu convert --input <file.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--material <name>] [--json] [--no-notify]` | Packs the `.3mf` as a P2S project and slices it. It refuses a model whose `validation.json` says it did not pass. |
 | `cad2bambu filaments [N]` | Shows how many filaments you can load, or saves it (1 to 20) as `filament_slots` in `config.json`; 8 by default. A conversion that asks for more colors is delivered with a warning, and one with more than 20 is rejected. |
 | `cad2bambu mcp [--no-notify]` | Starts the stdio MCP server. |
 | `cad2bambu language [es\|en]` | Shows the active language and where it comes from. With `es` or `en`, saves that language in `config.json`. |
@@ -189,13 +187,15 @@ Colors are written as `#RRGGBB`, one per filament. Use one color for a single-co
 
 `--layer-height` goes from 0.08 to 0.28 mm. Without it, the layer is 0.20 mm.
 
+`--material` slices with the Bambu Studio profile of that material: Bambu PLA Basic, Bambu PLA Matte, Bambu PLA Silk+, Bambu PLA Tough+, Bambu PETG Basic, Bambu PETG HF, Bambu ABS, Bambu ASA, Bambu TPU for AMS, Bambu TPU 95A HF, Generic PLA, Generic PLA Silk, Generic PETG, Generic ABS, Generic ASA or Generic TPU. The whole part uses the same one. For another brand, use the one that starts with `Generic`. Without that option, it uses Bambu PLA Basic. Bambu TPU 95A HF and Generic TPU do not go through the AMS, so they only take one color.
+
 With a single AMS of 4 slots, run `cad2bambu filaments 4`.
 
 ### MCP tools
 
 When an AI app connects, it sees four tools:
 
-- `check_environment`: checks Windows, the slicers and the P2S profile.
+- `check_environment`: checks Windows, Bambu Studio and the P2S profile.
 - `build_parametric_model`: builds the model with cad, checks the bed and returns the four views as images, so the AI can see the part.
 - `convert_to_bambu_p2s`: packs an existing `.3mf` as the P2S project and slices it.
 - `design_and_convert_p2s`: builds and validates the script and, only if it passes and fits the 256 × 256 × 256 mm build volume, produces the project and the sliced file. If validation fails, it returns the findings without slicing. Both cases include the four views. The model and its `validation.json` are saved even if the model does not pass or the slicing fails.
@@ -204,13 +204,13 @@ The views are part of the answer to your AI app, so they go to its AI service li
 
 ## How to print
 
-1. Open `<name>.3mf` in Bambu Studio. If someone else prints for you, give them that file.
-2. Check the printer (Bambu Lab P2S, 0.4 mm nozzle), the plate (Textured PEI Plate), the material and whether the part needs supports.
-3. Slice it there and print.
+1. Open `<name>.gcode.3mf` in Bambu Studio, or press **Open in Bambu Studio** in the cad2bambu window. If someone else prints for you, give them that file.
+2. Check the printer (Bambu Lab P2S, 0.4 mm nozzle), the plate (Textured PEI Plate) and that the material is the one you will use.
+3. Press **Print plate**. It is already sliced.
 
-The `<name>.gcode.3mf` file is already sliced. Use it to see the time and the filament use, or print it as it is. Do not slice it again in Bambu Studio: with several colors that can fail.
+Bambu Studio puts supports under whatever cannot hold itself up. If the part has them, a warning says so: remove them carefully when the print is done.
 
-cad2bambu slices for Bambu PLA Basic, without supports. It warns you about it; it does not turn supports on.
+To change something, such as the infill or the position, open the `<name>.3mf` project, make the change and press **Slice plate**. To print with another material, ask for the part to be sliced with that one.
 
 Filaments are numbered in the order of your colors. Before you print, check that each AMS slot holds the color that goes to it.
 
@@ -230,7 +230,7 @@ When the file is converted, cad2bambu also checks this:
 - **The recorded result.** `convert` reads the `validation.json` next to the `.3mf`. If it says that this same file did not pass, it does not slice it. If it passed, its findings are added to the warnings. A `.3mf` without that record is converted too, with a warning. If the record is damaged, the file is converted and a warning says so.
 
 - **Missing colors.** If nothing is printed in one of the colors you asked for, nothing is delivered: the error says which one is missing.
-- **Holes with a fit.** In a part with measured fits, the `.3mf` project has Bambu Studio's automatic circle compensation turned on, which corrects round vertical holes up to 50 mm. OrcaSlicer does not have it, so the multicolor `.gcode.3mf` comes without it and a warning says so. To print, slice the `.3mf` in Bambu Studio.
+- **Holes with a fit.** In a part with measured fits, the `.3mf` project has Bambu Studio's automatic circle compensation turned on, which corrects round vertical holes up to 50 mm. The `.gcode.3mf` already comes with it.
 
 Limits:
 
@@ -262,8 +262,8 @@ Files in the folder:
 | `<name>.py` | The script, when your AI app sent the code as text. |
 | `<name>.png` | Preview. An isometric view from `build`, or a plate preview taken from the project when there is none. |
 | `<name>.front.png`, `<name>.right.png`, `<name>.top.png` | Extra views from `build`. They exist only when `build` made them. |
-| `<name>.3mf` | The P2S project for Bambu Studio: the P2S profile, the plate and the filaments. |
-| `<name>.gcode.3mf` | The sliced file, with time, filament use and warnings. With 2 or more colors OrcaSlicer makes it, and Bambu Studio can warn about replaced values and customized presets when it opens the file. To review or edit the part, open the `.3mf`. |
+| `<name>.3mf` | The editable project for Bambu Studio: the P2S profile, the plate, the filaments and the supports it allows. |
+| `<name>.gcode.3mf` | The file that is ready to print, with time and filament use. It does not hold the editable model, so that Bambu Studio opens it ready; to edit the part, open the `.3mf`. |
 | `manifest.json` | Description of the job. See the next section. |
 
 The script runs in a temporary preparation folder inside the job folder, which is removed at the end. Other files that the script writes there are delivered too, unless they use the name of a job file.
@@ -316,7 +316,7 @@ This is a real example with two colors (a job named `f-02`, with two small parts
     "warnings": [
       "The hot bed can soften the filament and clog the nozzle: keep the printer ventilated, for example with the front door open.",
       "2 colors and 11 filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it. The weight already includes the plastic purged at each change.",
-      "Sliced for Bambu PLA Basic and without supports. If you use another material, or some parts stick out with nothing under them, open the .3mf project in Bambu Studio, change it and slice again."
+      "Sliced for Bambu PLA Basic. To print with another material, ask for it to be sliced with that one."
     ],
     "printer_model_id": "N7",
     "filament_maps": "1 1"
@@ -334,7 +334,7 @@ This is a real example with two colors (a job named `f-02`, with two small parts
 - `job_id` identifies the job. The CLI and the MCP tools do not take one, so each conversion gets a new UUID v4.
 - `files` names the files relative to the job folder. The manifest contains no absolute paths.
 - `summary.filaments` gives the grams and meters used for each filament.
-- `summary.warnings` holds the slicers' warnings and cad2bambu's own.
+- `summary.warnings` holds Bambu Studio's warnings and cad2bambu's own.
 - `printer_model_id` is the code of the printer: `N7` for the P2S.
 - `filament_maps` has one entry per filament: the nozzle it uses. The P2S has one nozzle, so every entry is `1`.
 - `schema_version` is `1`.
@@ -367,7 +367,6 @@ The MCP entry that `register-mcp` writes runs `cad2bambu mcp` without flags. To 
 | `CAD2BAMBU_CAD_EXE` | Full path to `cad.exe`, which must be version 0.11.30. If it is set and the file does not exist, or is another version, cad2bambu fails; it does not fall back to the detected copy. |
 | `CAD2BAMBU_BAMBU_EXE` | Full path to Bambu Studio's executable. By default it looks in `Program Files\Bambu Studio` and in `%LOCALAPPDATA%\Programs\Bambu Studio`. |
 | `CAD2BAMBU_BAMBU_PROFILES_DIR` | The `profiles\BBL` folder with the P2S profiles. By default it is `resources\profiles\BBL` next to Bambu Studio's executable. |
-| `CAD2BAMBU_ORCA_EXE` | Full path to `orca-slicer.exe`. By default it is in `<install>\orca-slicer\`. |
 | `UV_INSTALL_DIR`, `UV_PYTHON_INSTALL_DIR`, `UV_TOOL_DIR`, `UV_CACHE_DIR`, `UV_TOOL_BIN_DIR` | uv's folders. cad2bambu passes them to `cad`. If they are not set, it uses the `.uv-tools`, `.uv-cache`, `.uv-python` and `.bin` folders next to `cad.exe`. `UV_INSTALL_DIR` defaults to the `bin` folder that holds `uv.exe`. |
 | `CAD2BAMBU_NO_NOTIFY=1` | Turns off Windows notifications. |
 | `CAD2BAMBU_LANG=es` or `en` | Sets the language. It takes priority over the saved choice. |
@@ -381,7 +380,7 @@ The installer and setup also set `CAD_TELEMETRY`, `CAD_UPDATE_CHECK` and `DO_NOT
 - **One plate only.** The pieces keep the position they have in the design, relative to each other. If the whole set starts above the bed, it is lowered to rest on it. So the whole design must fit on one P2S plate (256 × 256 × 256 mm). With 2 or more colors, the purge tower needs room too. If something does not fit, `build` rejects it and `convert` does not slice it. A `.3mf` from another source, without `validation.json`, is arranged by the slicer: it may turn it or lower it to the bed, and a warning says so.
 - **No printer connection.** cad2bambu does not send anything to the printer. It does not use LAN, MQTT, FTP, Bambu Cloud or MakerWorld. Sending the files to the printer is up to you.
 - **Only the P2S.** The profile is the Bambu Lab P2S with a 0.4 mm nozzle. Only Windows 10/11 x64 is supported.
-- **Multicolor weight.** With 2 or more colors, the estimate comes from OrcaSlicer 2.5.5. It now purges with the volumes and multiplier 1 of the Bambu project, so the weight is higher than in 0.1.0.
+- **One material per part.** All the colors of a part use the same material.
 - **No physical tests.** This repository has no tests against a real P2S.
 - **Uninstall leaves some things.** It keeps `~/.cache/cad`, any skill you changed and any file it could not read. See [Uninstall](#uninstall).
 
@@ -391,12 +390,11 @@ Requirements: the Rust toolchain pinned in `rust-toolchain.toml`, and for the in
 
 - `cargo xtask check`: checks the repository rules (required files, dependency versions and comments), then runs `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
 - `cargo xtask dist`: runs `check`, then builds the release `cad2bambu.exe` and `cad2bambu-panel.exe` with the static C runtime into `dist\`, replacing local paths with fixed names, and writes `dist\THIRD_PARTY_LICENSES.txt`. It fails if a binary still needs `VCRUNTIME140.dll`, if it holds your user folder, user name or repository path, or if a linked crate ships no license text.
-- `cargo xtask installer`: runs `dist`, then the tests with the real `cad`, Bambu Studio and OrcaSlicer, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.2.2-x64.exe`. `cargo xtask installer --fast` uses faster compression.
-- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.2.2-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
+- `cargo xtask installer`: runs `dist`, then the tests with the real `cad` and Bambu Studio, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.3.0-x64.exe`. `cargo xtask installer --fast` uses faster compression.
+- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.3.0-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
 
 `cargo xtask installer` needs these variables:
 
-- `CAD2BAMBU_ORCA_DIR`: folder with OrcaSlicer 2.5.5 portable. It must contain `orca-slicer.exe`, `vcruntime140.dll` and `LICENSE.txt`.
 - `CAD2BAMBU_UV_EXE`: path to `uv.exe` 0.14.0. The task checks its version with `uv --version`.
 - `CAD2BAMBU_CAD_EXE`: path to `cad.exe` 0.11.30, for the real tests. The task checks its version.
 - `CAD2BAMBU_ISCC`: optional path to `ISCC.exe`. Without it, the task looks in `%LOCALAPPDATA%\Programs\Inno Setup 7`, `Program Files` and `Program Files (x86)`.
@@ -407,7 +405,6 @@ Build output goes to cargo's usual `target/` folder. Set `CARGO_TARGET_DIR` to u
 
 - **cad2bambu:** MIT. See [LICENSE](../LICENSE).
 - **text-to-cad (`cad` 0.11.30):** MIT, by Thompson Labs LLC. It runs as an external command-line program.
-- **OrcaSlicer 2.5.5:** AGPLv3. It is included unmodified in its own folder, with its `LICENSE.txt`. It runs as an external program. Source code: [OrcaSlicer 2.5.5](https://github.com/OrcaSlicer/OrcaSlicer/tree/v2.5.5).
 - **uv 0.14.0:** MIT or Apache-2.0, by Astral Software Inc. and OpenAI. It is included unmodified in `bin\`.
 - **Rust libraries:** linked into `cad2bambu.exe` and `cad2bambu-panel.exe`. Their license texts are in `THIRD_PARTY_LICENSES.txt`, next to them.
 - **Bambu Studio:** not included. Install it yourself, or let setup install it with winget after you confirm.

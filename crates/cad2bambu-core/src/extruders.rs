@@ -138,7 +138,7 @@ pub fn plan_item_extruders(
     })
 }
 
-fn read_item_colors(model_xml: &str) -> Result<Vec<Option<String>>, CoreError> {
+pub(crate) fn read_item_colors(model_xml: &str) -> Result<Vec<Option<String>>, CoreError> {
     let mut reader = Reader::from_str(model_xml);
     let mut buf = Vec::new();
     let mut materials: HashMap<String, Vec<String>> = HashMap::new();

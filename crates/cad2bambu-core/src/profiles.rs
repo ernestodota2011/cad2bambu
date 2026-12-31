@@ -1,33 +1,14 @@
-use crate::converter::explain_exit_code;
 use crate::filaments::MAX_FILAMENTS;
 use crate::job::validate_file_component;
-use crate::threemf::io_err;
-use crate::{CoreError, ErrorCode, PrinterSpec, slicer, tr};
+use crate::{CoreError, ErrorCode, PrinterSpec, tr};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const OWN_KEYS: [&str; 4] = ["name", "from", "inherits", "include"];
-const EXCLUDED_ORCA_KEYS: [&str; 6] = [
-    "name",
-    "from",
-    "type",
-    "inherits",
-    "compatible_printers",
-    "filament_id",
-];
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlattenedBambuProfiles {
-    pub machine_json: PathBuf,
-    pub process_json: PathBuf,
-    pub filament_jsons: Vec<PathBuf>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrcaProfiles {
     pub machine_json: PathBuf,
     pub process_json: PathBuf,
     pub filament_jsons: Vec<PathBuf>,
@@ -143,14 +124,23 @@ pub fn flatten_bambu_profiles(
         &spec.process_profile_name,
         &mut trail,
     )?;
-    // Sin placa explícita ambos laminadores usan Cool Plate (35 °C en PLA) en vez de la del P2S.
+    // Sin placa explícita Bambu Studio usa Cool Plate (35 °C en PLA) en vez de la del P2S.
     process.insert(
         "curr_bed_type".into(),
         Value::String(spec.plate_name.clone()),
     );
+    // Unos materiales tienen un perfil por boquilla y otros uno para todas.
+    let filaments = bambu_profiles_dir.join("filament");
+    let profile_for_nozzle = Some(format!(
+        "{} {} nozzle",
+        spec.filament_profile_name, spec.nozzle_mm
+    ))
+    .filter(|name| filaments.join(format!("{name}.json")).is_file());
     let base_filament = flatten_profile(
-        &bambu_profiles_dir.join("filament"),
-        &spec.filament_profile_name,
+        &filaments,
+        profile_for_nozzle
+            .as_deref()
+            .unwrap_or(&spec.filament_profile_name),
         &mut trail,
     )?;
 
@@ -284,220 +274,6 @@ fn flatten_profile(
     result
 }
 
-pub async fn build_orca_profiles(
-    orca_exe: &Path,
-    flattened_bambu: &FlattenedBambuProfiles,
-    spec: &PrinterSpec,
-    colors: &[String],
-    out_dir: &Path,
-) -> Result<OrcaProfiles, CoreError> {
-    validate_filament_colors(colors)?;
-    let tmp_dir = slicer::work_dir()?;
-    let cube_stl = tmp_dir.path().join("cube.stl");
-    let tpl_json = tmp_dir.path().join("tpl.json");
-    fs::write(&cube_stl, minimal_ascii_cube_stl()).map_err(io_err)?;
-    let label = tr!(es: "OrcaSlicer (plantilla de claves)", en: "OrcaSlicer (key template)");
-    slicer::run(
-        orca_exe,
-        &[
-            format!("--export-settings={}", tpl_json.display()),
-            format!(
-                "--export-3mf={}",
-                tmp_dir.path().join("dummy.3mf").display()
-            ),
-            cube_stl.display().to_string(),
-        ],
-        tmp_dir.path(),
-        &label,
-    )
-    .await
-    .map_err(|failure| explain_exit_code(failure, &label, tmp_dir.path()))?;
-    if !tpl_json.is_file() {
-        return Err(CoreError::new(
-            ErrorCode::ProcessFailed,
-            tr!(
-                es: "OrcaSlicer terminó sin error pero no exportó su plantilla de claves.",
-                en: "OrcaSlicer finished without errors but did not export its key template.",
-            ),
-            tr!(
-                es: "Verifica la instalación de OrcaSlicer 2.5.5.",
-                en: "Check the OrcaSlicer 2.5.5 installation.",
-            ),
-        ));
-    }
-
-    let tpl_map = read_json_map(&tpl_json)?;
-    build_orca_profiles_from_template(&tpl_map, flattened_bambu, spec, colors, out_dir)
-}
-
-pub fn build_orca_profiles_from_template(
-    tpl_map: &Map<String, Value>,
-    flattened_bambu: &FlattenedBambuProfiles,
-    spec: &PrinterSpec,
-    colors: &[String],
-    out_dir: &Path,
-) -> Result<OrcaProfiles, CoreError> {
-    validate_filament_colors(colors)?;
-    let first_filament = flattened_bambu.filament_jsons.first().ok_or_else(|| {
-        CoreError::new(
-            ErrorCode::ConfigError,
-            tr!(
-                es: "FlattenedBambuProfiles no contiene perfiles de filamento.",
-                en: "FlattenedBambuProfiles has no filament profiles.",
-            ),
-            tr!(
-                es: "Ejecuta flatten_bambu_profiles antes de construir los perfiles de OrcaSlicer.",
-                en: "Run flatten_bambu_profiles before building the OrcaSlicer profiles.",
-            ),
-        )
-    })?;
-
-    fs::create_dir_all(out_dir).map_err(|e| {
-        CoreError::new(
-            ErrorCode::IoError,
-            tr!(
-                es: "No se pudo crear la carpeta de perfiles Orca {}: {e}",
-                en: "Could not create the Orca profiles folder {}: {e}",
-                out_dir.display(),
-            ),
-            tr!(
-                es: "Verifica los permisos de escritura en la carpeta de salida.",
-                en: "Check that you can write to the output folder.",
-            ),
-        )
-    })?;
-
-    let tpl_keys: HashSet<String> = tpl_map.keys().cloned().collect();
-    let raw_machine = read_json_map(&flattened_bambu.machine_json)?;
-    let raw_process = read_json_map(&flattened_bambu.process_json)?;
-    let raw_filament = read_json_map(first_filament)?;
-
-    // Se lee antes de filtrar porque tpl.json puede no incluir machine_layer_change_gcode.
-    let layer_change_raw = raw_machine
-        .get("machine_layer_change_gcode")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            raw_machine
-                .get("layer_change_gcode")
-                .and_then(Value::as_str)
-        })
-        .or_else(|| tpl_map.get("layer_change_gcode").and_then(Value::as_str))
-        .unwrap_or("")
-        .to_string();
-
-    let mut machine = filter_orca_keys(&raw_machine, &tpl_keys);
-    machine.remove("machine_layer_change_gcode");
-    let layer_change_gcode = if layer_change_raw.trim_start().starts_with("G92 E0") {
-        layer_change_raw
-    } else if layer_change_raw.is_empty() {
-        "G92 E0\n".to_string()
-    } else {
-        format!("G92 E0\n{layer_change_raw}")
-    };
-    machine.insert(
-        "layer_change_gcode".into(),
-        Value::String(layer_change_gcode),
-    );
-    machine.insert(
-        "printer_model".into(),
-        Value::String(spec.model_name.clone()),
-    );
-    machine.insert(
-        "nozzle_diameter".into(),
-        Value::Array(vec![Value::String(format_dim(spec.nozzle_mm))]),
-    );
-    let w = format_dim(spec.bed_width_mm);
-    let d = format_dim(spec.bed_depth_mm);
-    let h = format_dim(spec.bed_height_mm);
-    machine.insert(
-        "printable_area".into(),
-        Value::Array(vec![
-            Value::String("0x0".into()),
-            Value::String(format!("{w}x0")),
-            Value::String(format!("{w}x{d}")),
-            Value::String(format!("0x{d}")),
-        ]),
-    );
-    machine.insert("printable_height".into(), Value::String(h));
-    machine.insert("from".into(), Value::String("system".into()));
-    machine.insert("type".into(), Value::String("machine".into()));
-    machine.insert(
-        "name".into(),
-        Value::String(spec.machine_profile_name.clone()),
-    );
-    machine.insert("inherits".into(), Value::String(String::new()));
-
-    let mut process = filter_orca_keys(&raw_process, &tpl_keys);
-    process.insert("enable_prime_tower".into(), Value::String("1".into()));
-    process.insert("from".into(), Value::String("system".into()));
-    process.insert("type".into(), Value::String("process".into()));
-    process.insert(
-        "name".into(),
-        Value::String(spec.process_profile_name.clone()),
-    );
-    process.insert("inherits".into(), Value::String(String::new()));
-
-    let base_filament = filter_orca_keys(&raw_filament, &tpl_keys);
-
-    let machine_json = out_dir.join("machine.json");
-    let process_json = out_dir.join("process.json");
-    write_json_map(&machine_json, &machine)?;
-    write_json_map(&process_json, &process)?;
-
-    let mut filament_jsons = Vec::with_capacity(colors.len());
-    for (idx, color) in colors.iter().enumerate() {
-        let mut fil = base_filament.clone();
-        // En OrcaSlicer 2.5.5, mantener filament_id provoca fallo silencioso -5 al laminar.
-        fil.remove("filament_id");
-        fil.insert("from".into(), Value::String("system".into()));
-        fil.insert("type".into(), Value::String("filament".into()));
-        fil.insert(
-            "name".into(),
-            Value::String(format!("PLA Basic color {}", idx + 1)),
-        );
-        fil.insert("inherits".into(), Value::String(String::new()));
-        fil.insert(
-            "filament_type".into(),
-            Value::Array(vec![Value::String("PLA".into())]),
-        );
-        fil.insert(
-            "filament_colour".into(),
-            Value::Array(vec![Value::String(color.clone())]),
-        );
-        let fil_path = out_dir.join(format!("filament_{}.json", idx + 1));
-        write_json_map(&fil_path, &fil)?;
-        filament_jsons.push(fil_path);
-    }
-
-    Ok(OrcaProfiles {
-        machine_json,
-        process_json,
-        filament_jsons,
-    })
-}
-
-fn filter_orca_keys(source: &Map<String, Value>, tpl_keys: &HashSet<String>) -> Map<String, Value> {
-    let mut out = Map::new();
-    for (key, value) in source {
-        if !tpl_keys.contains(key) || EXCLUDED_ORCA_KEYS.contains(&key.as_str()) {
-            continue;
-        }
-        if is_nil_value(value) {
-            continue;
-        }
-        out.insert(key.clone(), value.clone());
-    }
-    out
-}
-
-fn is_nil_value(value: &Value) -> bool {
-    match value {
-        Value::String(s) => s == "nil",
-        Value::Array(arr) => arr.iter().any(|item| item.as_str() == Some("nil")),
-        _ => false,
-    }
-}
-
 pub fn format_dim(val: f64) -> String {
     if (val - val.round()).abs() < 1e-6 {
         format!("{}", val.round() as i64)
@@ -570,96 +346,6 @@ pub(crate) fn write_json_map(path: &Path, map: &Map<String, Value>) -> Result<()
             ),
         )
     })
-}
-
-fn minimal_ascii_cube_stl() -> &'static str {
-    "solid cube
-  facet normal 0 0 -1
-    outer loop
-      vertex 0 0 0
-      vertex 10 10 0
-      vertex 10 0 0
-    endloop
-  endfacet
-  facet normal 0 0 -1
-    outer loop
-      vertex 0 0 0
-      vertex 0 10 0
-      vertex 10 10 0
-    endloop
-  endfacet
-  facet normal 0 0 1
-    outer loop
-      vertex 0 0 10
-      vertex 10 0 10
-      vertex 10 10 10
-    endloop
-  endfacet
-  facet normal 0 0 1
-    outer loop
-      vertex 0 0 10
-      vertex 10 10 10
-      vertex 0 10 10
-    endloop
-  endfacet
-  facet normal 0 -1 0
-    outer loop
-      vertex 0 0 0
-      vertex 10 0 0
-      vertex 10 0 10
-    endloop
-  endfacet
-  facet normal 0 -1 0
-    outer loop
-      vertex 0 0 0
-      vertex 10 0 10
-      vertex 0 0 10
-    endloop
-  endfacet
-  facet normal 0 1 0
-    outer loop
-      vertex 0 10 0
-      vertex 10 10 10
-      vertex 10 10 0
-    endloop
-  endfacet
-  facet normal 0 1 0
-    outer loop
-      vertex 0 10 0
-      vertex 0 10 10
-      vertex 10 10 10
-    endloop
-  endfacet
-  facet normal -1 0 0
-    outer loop
-      vertex 0 0 0
-      vertex 0 0 10
-      vertex 0 10 10
-    endloop
-  endfacet
-  facet normal -1 0 0
-    outer loop
-      vertex 0 0 0
-      vertex 0 10 10
-      vertex 0 10 0
-    endloop
-  endfacet
-  facet normal 1 0 0
-    outer loop
-      vertex 10 0 0
-      vertex 10 10 10
-      vertex 10 0 10
-    endloop
-  endfacet
-  facet normal 1 0 0
-    outer loop
-      vertex 10 0 0
-      vertex 10 10 0
-      vertex 10 10 10
-    endloop
-  endfacet
-endsolid cube
-"
 }
 
 #[cfg(test)]
@@ -834,124 +520,5 @@ mod tests {
             assert_eq!(err.code, ErrorCode::ConfigError);
             assert!(err.message.starts_with(start), "{err}");
         }
-    }
-
-    #[test]
-    fn cleans_orca_profiles_removes_nil_and_filament_id_and_prepends_g92() {
-        let tmp = TempDir::new().unwrap();
-        let bambu_dir = tmp.path().join("bambu");
-        fs::create_dir_all(&bambu_dir).unwrap();
-
-        let m_path = bambu_dir.join("machine.json");
-        let p_path = bambu_dir.join("process.json");
-        let f_path = bambu_dir.join("filament_1.json");
-
-        fs::write(
-            &m_path,
-            serde_json::to_string(&json!({
-                "machine_layer_change_gcode": "; layer change\nM106 S255",
-                "printer_model": "Other",
-                "nil_str": "nil",
-                "nil_list": ["1", "nil"],
-                "unknown_key": "drop_me",
-                "compatible_printers": ["Foo"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            &p_path,
-            serde_json::to_string(&json!({
-                "layer_height": "0.20",
-                "compatible_printers": ["Bambu Lab P2S 0.4 nozzle"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            &f_path,
-            serde_json::to_string(&json!({
-                "filament_id": ["GFA00"],
-                "nozzle_temperature": ["220"],
-                "bad_nil": "nil",
-                "compatible_printers": ["Bambu Lab P2S 0.4 nozzle"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let flattened = FlattenedBambuProfiles {
-            machine_json: m_path,
-            process_json: p_path,
-            filament_jsons: vec![f_path],
-        };
-
-        let tpl: Map<String, Value> = serde_json::from_value(json!({
-            "layer_change_gcode": "",
-            "printer_model": "",
-            "nozzle_diameter": ["0.4"],
-            "printable_area": [],
-            "printable_height": "256",
-            "nil_str": "1",
-            "nil_list": ["1"],
-            "compatible_printers": [],
-            "layer_height": "0.20",
-            "enable_prime_tower": "0",
-            "filament_id": ["GFA00"],
-            "nozzle_temperature": ["220"],
-            "bad_nil": "0",
-            "filament_type": ["PLA"],
-            "filament_colour": ["#FFFFFF"]
-        }))
-        .unwrap();
-
-        let orca_dir = tmp.path().join("orca");
-        let spec = PrinterSpec::bambu_p2s_default();
-        let colors = vec!["#4A6FA5".into(), "#D9822B".into()];
-        let orca =
-            build_orca_profiles_from_template(&tpl, &flattened, &spec, &colors, &orca_dir).unwrap();
-
-        let machine = read_json_map(&orca.machine_json).unwrap();
-        assert!(
-            machine
-                .get("layer_change_gcode")
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .starts_with("G92 E0\n; layer change")
-        );
-        assert!(machine.get("machine_layer_change_gcode").is_none());
-        assert!(machine.get("nil_str").is_none());
-        assert!(machine.get("nil_list").is_none());
-        assert!(machine.get("unknown_key").is_none());
-        assert!(machine.get("compatible_printers").is_none());
-        assert_eq!(machine.get("printer_model").unwrap(), "Bambu Lab P2S");
-        assert_eq!(machine.get("nozzle_diameter").unwrap(), &json!(["0.4"]));
-        assert_eq!(
-            machine.get("printable_area").unwrap(),
-            &json!(["0x0", "256x0", "256x256", "0x256"])
-        );
-        assert_eq!(machine.get("printable_height").unwrap(), "256");
-        assert_eq!(machine.get("from").unwrap(), "system");
-        assert_eq!(machine.get("type").unwrap(), "machine");
-        assert_eq!(machine.get("inherits").unwrap(), "");
-
-        let process = read_json_map(&orca.process_json).unwrap();
-        assert_eq!(process.get("enable_prime_tower").unwrap(), "1");
-        assert_eq!(process.get("from").unwrap(), "system");
-        assert_eq!(process.get("type").unwrap(), "process");
-        assert_eq!(process.get("inherits").unwrap(), "");
-        assert!(process.get("compatible_printers").is_none());
-
-        assert_eq!(orca.filament_jsons.len(), 2);
-        let fil2 = read_json_map(&orca.filament_jsons[1]).unwrap();
-        assert!(fil2.get("filament_id").is_none());
-        assert!(fil2.get("bad_nil").is_none());
-        assert_eq!(fil2.get("name").unwrap(), "PLA Basic color 2");
-        assert_eq!(fil2.get("from").unwrap(), "system");
-        assert_eq!(fil2.get("type").unwrap(), "filament");
-        assert_eq!(fil2.get("inherits").unwrap(), "");
-        assert_eq!(fil2.get("filament_type").unwrap(), &json!(["PLA"]));
-        assert_eq!(fil2.get("filament_colour").unwrap(), &json!(["#D9822B"]));
     }
 }

@@ -56,7 +56,7 @@ fn environments_are_made(doctor: &str) -> bool {
 }
 
 /// Descarga lo que `cad` baja en su primer uso compilando un modelo mínimo igual que `build`. No
-/// necesita Bambu Studio ni OrcaSlicer, que pueden faltar durante la instalación.
+/// necesita Bambu Studio, que puede faltar durante la instalación.
 pub async fn prepare_cad() -> Result<(), CoreError> {
     let toolchain = ToolchainPaths::discover_cad()?;
     prepare_with(async |request| build_and_validate_script(&toolchain, &request).await).await

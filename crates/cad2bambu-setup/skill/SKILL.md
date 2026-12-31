@@ -18,6 +18,8 @@ Decide `expected_size_mm`, `expected_bodies` and `expected_fits` from the reques
 
 **Parts that must fit.** Ask for missing fit-critical dimensions before building. Ask for measured dimensions in millimetres or a dimensioned drawing of the mating part and the intended fit (press, sliding, or free rotation). For a spinner with a bearing, ask for its outside diameter and width, and for the shaft diameter if the design fits the inner race. Confirm the seat diameter and depth, and record any allowance as diametral or per side. Do not guess a fit-critical dimension.
 
+**Material.** Ask which material the person will print with and pass it in `material`. If they already said it, do not ask again. The box and the spool say the brand and the type. For Bambu Lab filament use its name, such as `Bambu PETG HF`; for any other brand use the one that starts with `Generic`. If they do not know, use `Bambu PLA Basic` and tell them. The whole part is printed in one material. Ask this together with your other questions, in one message.
+
 **Colors.** For a multicolor request, confirm which color belongs to each region if that is unclear. Write down the agreed region-to-color mapping and use the same `#RRGGBB` values for the bodies and filaments.
 
 ## 2. Shape of the script
@@ -72,7 +74,7 @@ if __name__ == "__main__":
 ```
 
 - Color belongs to a body, not to a face or a painted area. Make each zone of another color its own body, with a label and a color, and return `bd.Compound(children=[...])`.
-- Bodies of different colors share faces and never overlap: subtract the insert from the part around it. The notes "the mesh is N separate bodies", "pass through each other" and "clearance between parts 0 mm" also appear when this is right, so they do not reveal a real overlap. A finding that compares expected and found bodies is a real failure.
+- Bodies of different colors share faces and never overlap: subtract the insert from the part around it. The notice about bodies that pass through each other also appears when stacked zones only touch, so it does not reveal a real overlap. A finding that compares expected and found bodies is a real failure.
 - Pass every requested color in `filament_colors`. Give each filament color once; a repeated color is rejected. The colors go to the filaments in the order you give them: tell the person which one is 1, 2 and so on.
 - The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own.
 - More colors in the same layer mean more filament changes and more purged material.
@@ -134,12 +136,11 @@ A requested color that nothing is printed in is rejected; give it to its part an
 
 Check the intended regions in Bambu Studio's sliced Preview using the Filament color scheme. Usage alone can include purging and does not confirm where a color appears. If you cannot see the preview, say the placement still needs review. Before printing, have the person check the mapping of project filaments to the loaded AMS slots.
 
-Report the measured size, the verified filaments, and any remaining checks or warnings. A part with fits is sliced by Bambu Studio with its automatic compensation for round vertical holes. The multicolor `.gcode.3mf` does not have it, so slice the `.3mf` in Bambu Studio to print. To print, open the `.3mf` project in Bambu Studio, check the plate, the material and whether it needs supports, slice there and print. Give that same `.3mf` to someone who prints for them. The `.gcode.3mf` is already sliced: it shows the time and the filament, and it should not be sliced again.
+Report the measured size, the verified filaments, and any remaining checks or warnings. A part with fits is sliced with Bambu Studio's automatic compensation for round vertical holes. To print, open the `.gcode.3mf` in Bambu Studio and press **Print plate**: it is already sliced. Give that same file to someone who prints for them. The `.3mf` project is only for changing something in Bambu Studio and slicing again there.
 
 ## 7. Printable shapes
 
 - The build volume is 256 x 256 x 256 mm. Rest the part on a flat face at z = 0; cut round bottoms with a box.
 - Every body is printed exactly where the script puts it. Lay loose parts side by side at z = 0 with a gap between them. A lid left above its box is rejected, because it would be printed in the air.
 - Make walls at least 0.8 mm thick; thinner ones are rejected.
-- Files are sliced for Bambu PLA Basic. For another material, tell the person to change it in Bambu Studio and slice again.
-- The profile prints without supports. Keep surfaces that face down at 45 degrees or more from horizontal, or split or turn the part. Below that the check only warns: pass the warning on.
+- Supports are added only where needed, but they leave marks: to avoid them, keep surfaces that face down at 45 degrees or more from horizontal, or split or turn the part. If the result says the part has supports, tell the person to remove them.

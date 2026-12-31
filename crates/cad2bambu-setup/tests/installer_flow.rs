@@ -120,13 +120,6 @@ fn included_tools_must_answer_with_their_exact_version() {
     let report = preflight(&probe, base);
     assert!(report.checks[5].detail.contains("0.13.9"));
     assert!(!report.checks[5].passed);
-
-    let mut probe = MockSystemProbe::healthy_windows_default(base);
-    probe.add_file_path(&base.join("orca-slicer").join("orca-slicer.exe"), "2.4.1");
-    let report = preflight(&probe, base);
-    assert!(!report.checks[5].passed);
-    assert!(report.checks[5].detail.contains("2.4.1"));
-    assert_eq!(report.orca_exe_path, None);
 }
 
 #[test]
@@ -218,16 +211,25 @@ fn mixed_failures_automate_cad_and_leave_the_rest_as_guide() {
     let base = Path::new(BASE);
     let mut probe = MockSystemProbe::healthy_windows_default(base);
     probe.remove_file(&cad_exe(base));
-    probe.remove_file(&base.join("orca-slicer").join("orca-slicer.exe"));
+    probe.add_file(
+        r"C:\Users\Usuario\AppData\Roaming\BambuStudio\BambuStudio.conf",
+        r#"{"firstguide": {"finish": false}}"#,
+    );
 
     let report = preflight(&probe, base);
     assert_eq!(report.checks.len(), 6);
     let plan = InstallPlan::from_preflight(&report, &[]);
-    assert_eq!(ids(&plan), (vec!["cad_tool"], vec!["packaged_tools"]));
+    assert_eq!(ids(&plan), (vec!["cad_tool"], vec!["bambu_firstguide"]));
 
     probe.remove_file(&base.join("bin").join("uv.exe"));
     let plan = InstallPlan::from_preflight(&preflight(&probe, base), &[]);
-    assert_eq!(ids(&plan), (vec![], vec!["packaged_tools", "cad_tool"]));
+    assert_eq!(
+        ids(&plan),
+        (
+            vec![],
+            vec!["bambu_firstguide", "packaged_tools", "cad_tool"]
+        )
+    );
 }
 
 #[test]

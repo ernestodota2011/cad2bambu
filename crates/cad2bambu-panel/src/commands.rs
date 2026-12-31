@@ -277,7 +277,7 @@ pub async fn open_folder(id: String) -> Answer<()> {
 pub async fn open_in_bambu(id: String) -> Answer<()> {
     in_background(move || {
         let piece = piece(&id)?;
-        let project = pieces::file_of(&piece, &piece.manifest.files.project_3mf)?;
+        let sliced = pieces::file_of(&piece, &piece.manifest.files.sliced_gcode_3mf)?;
         let (_, exe) = check_bambu_studio_p2s(&WindowsSystemProbe::new());
         let exe = exe.ok_or_else(|| {
             CoreError::new(
@@ -292,7 +292,7 @@ pub async fn open_in_bambu(id: String) -> Answer<()> {
                 ),
             )
         })?;
-        launch::open_file_in(&exe, &project)
+        launch::open_file_in(&exe, &sliced)
     })
     .await
 }

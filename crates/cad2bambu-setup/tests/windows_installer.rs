@@ -76,6 +76,14 @@ impl Trial {
         Self { dir, id }
     }
 
+    /// Como lo dejaban las versiones hasta la 0.2.2.
+    fn add_orca_slicer(&self) {
+        fs::create_dir(self.path("app/orca-slicer")).unwrap();
+        for file in ["orca-slicer.exe", "LICENSE.txt"] {
+            fs::write(self.path("app/orca-slicer").join(file), file).unwrap();
+        }
+    }
+
     fn path(&self, relative: &str) -> PathBuf {
         self.dir.path().join(relative)
     }
@@ -399,7 +407,7 @@ fn what_the_person_already_had_is_neither_changed_nor_deleted() {
         pc.set_value(name, "REG_SZ", "suya");
     }
     let before = pc.values();
-    let theirs = pc.path("app/orca-slicer/suyo.txt");
+    let theirs = pc.path("app/bin/suyo.txt");
     fs::create_dir_all(theirs.parent().unwrap()).unwrap();
     fs::write(&theirs, "suyo").unwrap();
 
@@ -446,6 +454,7 @@ fn updating_from_0_1_0_and_uninstalling_leaves_nothing_behind() {
     let installed = fs::read(pc.path("app/cad2bambu.exe")).unwrap();
     assert!(installed == fs::read(built_exe()).unwrap());
     assert!(pc.path("app/cad2bambu-panel.exe").is_file());
+    assert!(!pc.path("app/orca-slicer").exists());
     let shortcut = pc.shortcut();
     assert!(shortcut.is_file(), "{}", shortcut.display());
     fs::create_dir(pc.path("datos-panel")).unwrap();
@@ -627,9 +636,8 @@ fn an_update_from_the_window_changes_everything_or_nothing_and_opens_it_again() 
     let installer = pc.compile_with_double();
     assert_eq!(pc.install(&installer, "client_codex_cli").0, 0);
     fs::write(pc.path("app/config.json"), "{\"suyo\": 1}").unwrap();
-    for old in ["app/bin/uv.exe", "app/orca-slicer/solo-antes.dll"] {
-        fs::write(pc.path(old), "versión anterior").unwrap();
-    }
+    fs::write(pc.path("app/bin/uv.exe"), "versión anterior").unwrap();
+    pc.add_orca_slicer();
     pc.double_calls();
     let files = pc.installed_files();
 
@@ -667,7 +675,7 @@ fn an_update_from_the_window_changes_everything_or_nothing_and_opens_it_again() 
         fs::read(pc.path("app/config.json")).unwrap(),
         b"{\"suyo\": 1}"
     );
-    for gone in ["orca-slicer/solo-antes.dll", "previous", "replaced"] {
+    for gone in ["orca-slicer", "previous", "replaced"] {
         assert!(!pc.path("app").join(gone).exists(), "{gone}");
     }
     assert_eq!(pc.uninstall().0, 0);
@@ -685,11 +693,11 @@ fn an_update_that_fails_halfway_leaves_the_previous_version_working() {
     fs::remove_file(&obstacle).unwrap();
     fs::create_dir(&obstacle).unwrap();
     fs::write(obstacle.join("algo.txt"), "").unwrap();
+    pc.add_orca_slicer();
     for old in [
         "app/cad2bambu.exe",
         "app/cad2bambu-panel.exe",
         "app/bin/uv.exe",
-        "app/orca-slicer/orca-slicer.exe",
     ] {
         // Un programa sigue funcionando con algo añadido al final.
         let mut file = File::options().append(true).open(pc.path(old)).unwrap();
@@ -744,6 +752,8 @@ fn an_update_killed_before_copying_anything_still_leaves_a_window_to_open() {
         file.write_all("versión anterior".as_bytes()).unwrap();
     }
     let before = programs.map(|program| fs::read(pc.path(program)).unwrap());
+    // Lo último que aparta.
+    pc.add_orca_slicer();
 
     let mut child = pc
         .command(&slow)
@@ -765,7 +775,7 @@ fn an_update_killed_before_copying_anything_still_leaves_a_window_to_open() {
     assert!(out.status.success() || is_gone, "{}", text(&out));
     child.wait().unwrap();
     assert!(
-        !pc.path("app/orca-slicer").exists(),
+        !pc.path("app/bin/uv.exe").exists(),
         "ya había empezado a copiar"
     );
 
@@ -780,7 +790,7 @@ fn an_update_killed_before_copying_anything_still_leaves_a_window_to_open() {
     assert_eq!(pc.update_from_the_window(&installer).0, 0);
     pc.calls_until_the_window_opens();
     assert!(!pc.path("app/previous").exists());
-    assert!(pc.path("app/orca-slicer/orca-slicer.exe").is_file());
+    assert!(!pc.path("app/orca-slicer").exists());
     assert_eq!(pc.uninstall().0, 0);
     assert!(!pc.path("app").exists());
 }

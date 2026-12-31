@@ -19,6 +19,7 @@ pub mod history;
 pub mod job;
 pub mod lang;
 pub mod manifest;
+mod materials;
 mod mesh;
 pub mod notifier;
 mod placement;
@@ -37,9 +38,7 @@ mod validation;
 
 pub use cad::{GeometryInspection, build_and_validate_script, inspect_3mf_geometry};
 pub use cad_server::{CadServerStop, guard_cad_job, stop_owned_cad_server};
-pub use converter::{
-    convert_for_printer, parse_slice_summary, prepare_orca_input_3mf, validate_layer_height,
-};
+pub use converter::{convert_for_printer, parse_slice_summary, validate_layer_height};
 pub use engine::{ConversionEngine, LocalConversionEngine};
 pub use expected::validate_expected_geometry;
 pub use extruders::{ItemExtruders, plan_item_extruders};
@@ -47,15 +46,13 @@ pub use fits::ExpectedFit;
 pub use job::{JobLease, unless_cancelled, validate_job_name};
 pub use lang::Language;
 pub use manifest::{JobManifest, MANIFEST_SCHEMA_VERSION, ManifestFiles, ManifestPrinter};
+pub use materials::MATERIALS;
 pub use notifier::{
     NoopNotifier, Notice, NoticeKind, Notifier, WindowsToastNotifier, deliver_notice,
     select_notifier,
 };
 pub use prepare::{CAD_FIRST_USE_MB, is_cad_prepared, prepare_cad};
-pub use profiles::{
-    FlattenedBambuProfiles, OrcaProfiles, build_orca_profiles, build_orca_profiles_from_template,
-    flatten_bambu_profiles, validate_filament_colors,
-};
+pub use profiles::{FlattenedBambuProfiles, flatten_bambu_profiles, validate_filament_colors};
 pub use temp_dirs::is_job_running;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +141,6 @@ pub struct ToolchainPaths {
     pub uv_tool_bin_dir: Option<PathBuf>,
     pub bambu_studio_exe: PathBuf,
     pub bambu_profiles_dir: PathBuf,
-    pub orca_slicer_exe: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

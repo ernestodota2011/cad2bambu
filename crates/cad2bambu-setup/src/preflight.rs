@@ -13,15 +13,15 @@ use crate::cad_tool;
 use crate::process::{
     ask_powershell, ask_with_limit, describe_exit, utf8_powershell_args, with_technical_detail,
 };
-use crate::versions::{BAMBU_STUDIO_VERSION, ORCA_VERSION, UV_VERSION};
+use crate::versions::{BAMBU_STUDIO_VERSION, UV_VERSION};
 use crate::{AgentClientKind, CheckItem};
 
 pub const MIN_FREE_DISK_BYTES: u64 = 2_684_354_560;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Las bibliotecas de Visual C++ que cargan Bambu Studio y las suyas. OrcaSlicer y Python traen las
-/// que necesitan en su propia carpeta.
+/// Las bibliotecas de Visual C++ que cargan Bambu Studio y las suyas. Python trae las que necesita
+/// en su propia carpeta.
 const VC_LIBRARIES: [&str; 6] = [
     "vcruntime140.dll",
     "vcruntime140_1.dll",
@@ -68,8 +68,6 @@ pub trait SystemProbe: Send + Sync {
     fn run_command(&self, program: &str, args: &[&str]) -> Result<CommandOutput, String>;
     /// La versión que Windows muestra en las propiedades del archivo.
     fn file_version(&self, exe: &Path) -> Result<String, String>;
-    /// La versión que dice OrcaSlicer al arrancar: la de las propiedades de su archivo es otra.
-    fn orca_version(&self, exe: &Path) -> Result<String, String>;
     /// Prepara los perfiles de la P2S como al convertir, en una carpeta temporal que se borra.
     fn prepare_p2s_profiles(&self, profiles_dir: &Path) -> Result<(), String>;
 }
@@ -236,24 +234,6 @@ impl SystemProbe for WindowsSystemProbe {
         }
     }
 
-    fn orca_version(&self, exe: &Path) -> Result<String, String> {
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        // Con --help no abre ventana ni toca la configuración, y deja el registro en la carpeta actual.
-        let out = ask_with_limit(orca_help(exe).current_dir(dir.path()), PROBE_TIMEOUT)?;
-        let logs = std::fs::read_dir(dir.path()).map_err(|e| e.to_string())?;
-        logs.flatten()
-            .filter_map(|log| std::fs::read(log.path()).ok())
-            .find_map(|log| orca_version_in(&String::from_utf8_lossy(&log)))
-            .ok_or_else(|| {
-                tr!(
-                    es: "no dijo su versión ({}) {}",
-                    en: "it did not say its version ({}) {}",
-                    describe_exit(out.status_code),
-                    out.stderr.trim(),
-                )
-            })
-    }
-
     fn prepare_p2s_profiles(&self, profiles_dir: &Path) -> Result<(), String> {
         let out = tempfile::tempdir().map_err(|e| e.to_string())?;
         let colors = ["#FFFFFF".to_string()];
@@ -262,33 +242,6 @@ impl SystemProbe for WindowsSystemProbe {
             .map(drop)
             .map_err(|e| e.message)
     }
-}
-
-/// OrcaSlicer es un programa de ventana: Windows no le aplica `CREATE_NO_WINDOW` y, al arrancar, se
-/// engancha a la consola de quien lo lanzó, donde escribe su ayuda sin pasar por la salida capturada.
-/// Con `cmd` en medio, esa consola es la oculta de `cmd`. La ruta va en una variable para que `cmd`
-/// no interprete ninguno de sus caracteres.
-#[cfg(windows)]
-fn orca_help(exe: &Path) -> Command {
-    use std::os::windows::process::CommandExt;
-    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let mut command = Command::new(Path::new(&windows).join(r"System32\cmd.exe"));
-    command
-        .raw_arg(r#"/D /V:OFF /S /C ""%CAD2BAMBU_ORCA%" --debug 2 --help""#)
-        .env("CAD2BAMBU_ORCA", exe);
-    command
-}
-
-#[cfg(not(windows))]
-fn orca_help(exe: &Path) -> Command {
-    let mut command = Command::new(exe);
-    command.args(["--debug", "2", "--help"]);
-    command
-}
-
-fn orca_version_in(log: &str) -> Option<String> {
-    let (_, rest) = log.split_once("Current OrcaSlicer Version ")?;
-    rest.split_whitespace().next().map(str::to_string)
 }
 
 /// Busca primero en el PATH heredado y después en el guardado en Windows: un instalador recién
@@ -384,7 +337,7 @@ impl MockSystemProbe {
             PathBuf::from(r"C:\Users\Usuario\.local\bin\claude.exe"),
         );
 
-        // En los laminadores simulados el contenido es la versión que dicen tener.
+        // En el Bambu Studio simulado el contenido es la versión que dice tener.
         probe.add_file(
             r"C:\Program Files\Bambu Studio\bambu-studio.exe",
             BAMBU_STUDIO_VERSION,
@@ -396,14 +349,6 @@ impl MockSystemProbe {
         probe.add_file(
             r"C:\Users\Usuario\AppData\Roaming\BambuStudio\BambuStudio.conf",
             "{\"firstguide\": {\"finish\": true}}\n# MD5 checksum 1234abcd\n",
-        );
-
-        let orca_dir = install_dir.join("orca-slicer");
-        probe.add_file_path(&orca_dir.join("orca-slicer.exe"), ORCA_VERSION);
-        probe.add_file_path(&orca_dir.join("vcruntime140.dll"), "dll");
-        probe.add_file_path(
-            &orca_dir.join("LICENSE.txt"),
-            "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007\n",
         );
 
         let uv_path = install_dir.join("bin").join("uv.exe");
@@ -578,10 +523,6 @@ impl SystemProbe for MockSystemProbe {
         self.read_to_string(exe)
     }
 
-    fn orca_version(&self, exe: &Path) -> Result<String, String> {
-        self.read_to_string(exe)
-    }
-
     /// Un perfil simulado distinto de `{}` es el motivo por el que no se puede preparar.
     fn prepare_p2s_profiles(&self, profiles_dir: &Path) -> Result<(), String> {
         let machine = profiles_dir.join(r"machine\Bambu Lab P2S 0.4 nozzle.json");
@@ -661,7 +602,6 @@ pub struct PreflightReport {
     pub detected_clients: Vec<AgentClientKind>,
     pub missing_selected_clients: Vec<AgentClientKind>,
     pub bambu_exe_path: Option<PathBuf>,
-    pub orca_exe_path: Option<PathBuf>,
     pub uv_exe_path: Option<PathBuf>,
     pub cad_exe_path: Option<PathBuf>,
     /// Desglose de `bundled_tools`: cada pieza que falla, con su propio arreglo.
@@ -692,7 +632,6 @@ pub fn run_preflight(probe: &dyn SystemProbe, config: &PreflightConfig) -> Prefl
         detected_clients,
         missing_selected_clients,
         bambu_exe_path,
-        orca_exe_path: bundled.orca_exe,
         uv_exe_path: bundled.uv_exe,
         cad_exe_path: bundled.cad_exe,
         bundled_repairs: bundled.repairs,
@@ -1266,36 +1205,11 @@ pub fn check_bambu_firstguide(probe: &dyn SystemProbe) -> CheckItem {
 pub struct BundledTools {
     pub item: CheckItem,
     pub repairs: Vec<CheckItem>,
-    pub orca_exe: Option<PathBuf>,
     pub uv_exe: Option<PathBuf>,
     pub cad_exe: Option<PathBuf>,
 }
 
 pub fn check_bundled_tools(probe: &dyn SystemProbe, base: &Path) -> BundledTools {
-    let mut packaged_issues = Vec::new();
-
-    let orca_exe = locate_tool(
-        probe,
-        "CAD2BAMBU_ORCA_EXE",
-        base.join("orca-slicer").join("orca-slicer.exe"),
-    );
-    let orca_issues = match &orca_exe {
-        Ok(exe) => {
-            let mut issues = orca_folder_issues(probe, exe);
-            let version = probe.orca_version(exe);
-            issues.extend(version_issue(
-                "OrcaSlicer",
-                ORCA_VERSION,
-                version,
-                |answer| answer == ORCA_VERSION,
-            ));
-            issues
-        }
-        Err(missing) => vec![format!("OrcaSlicer {ORCA_VERSION}: {missing}")],
-    };
-    let orca_ready = orca_issues.is_empty();
-    packaged_issues.extend(orca_issues);
-
     // Un uv de otra versión podría instalar cad de otra forma: solo vale el del instalador.
     let uv_exe = base.join("bin").join("uv.exe");
     let uv_issue = if probe.file_exists(&uv_exe) {
@@ -1309,7 +1223,6 @@ pub fn check_bundled_tools(probe: &dyn SystemProbe, base: &Path) -> BundledTools
         ))
     };
     let uv_ready = uv_issue.is_none();
-    packaged_issues.extend(uv_issue);
 
     let cad_exe = locate_tool(probe, "CAD2BAMBU_CAD_EXE", cad_tool::cad_exe(base));
     let cad_issue = match &cad_exe {
@@ -1323,10 +1236,11 @@ pub fn check_bundled_tools(probe: &dyn SystemProbe, base: &Path) -> BundledTools
     };
     let cad_ready = cad_issue.is_none();
 
-    let mut issues = packaged_issues.clone();
+    let mut issues = Vec::new();
     let mut repairs = Vec::new();
-    if !packaged_issues.is_empty() {
-        repairs.push(packaged_tools_repair(probe, &packaged_issues));
+    if let Some(issue) = uv_issue {
+        repairs.push(uv_repair(&issue));
+        issues.push(issue);
     }
     if let Some(issue) = cad_issue {
         repairs.push(cad_repair(probe, base, &uv_exe, uv_ready, &issue));
@@ -1337,14 +1251,14 @@ pub fn check_bundled_tools(probe: &dyn SystemProbe, base: &Path) -> BundledTools
     let item = CheckItem {
         id: "bundled_tools".into(),
         title: tr!(
-            es: "Herramientas de cad2bambu (OrcaSlicer, uv y cad)",
-            en: "cad2bambu tools (OrcaSlicer, uv and cad)",
+            es: "Herramientas de cad2bambu (uv y cad)",
+            en: "cad2bambu tools (uv and cad)",
         ),
         passed,
         detail: if passed {
             tr!(
-                es: "Arrancan y responden con su versión: OrcaSlicer {ORCA_VERSION}, uv {UV_VERSION} y cad {}.",
-                en: "They start and answer with their version: OrcaSlicer {ORCA_VERSION}, uv {UV_VERSION} and cad {}.",
+                es: "Arrancan y responden con su versión: uv {UV_VERSION} y cad {}.",
+                en: "They start and answer with their version: uv {UV_VERSION} and cad {}.",
                 cad_tool::CAD_VERSION,
             )
         } else {
@@ -1369,7 +1283,6 @@ pub fn check_bundled_tools(probe: &dyn SystemProbe, base: &Path) -> BundledTools
     BundledTools {
         item,
         repairs,
-        orca_exe: orca_exe.ok().filter(|_| orca_ready),
         uv_exe: uv_ready.then_some(uv_exe),
         cad_exe: cad_exe.ok().filter(|_| cad_ready),
     }
@@ -1447,57 +1360,20 @@ fn one_per_line(issues: &[String]) -> String {
     indented.collect::<Vec<_>>().join("\n  ")
 }
 
-fn orca_folder_issues(probe: &dyn SystemProbe, exe: &Path) -> Vec<String> {
-    let Some(root) = exe.parent() else {
-        return Vec::new();
-    };
-    let mut issues = Vec::new();
-    if !probe.file_exists(&root.join("vcruntime140.dll")) {
-        issues.push(tr!(
-            es: "falta vcruntime140.dll en la carpeta de OrcaSlicer",
-            en: "vcruntime140.dll is missing from the OrcaSlicer folder",
-        ));
-    }
-    let license_path = root.join("LICENSE.txt");
-    match probe.read_to_string(&license_path) {
-        Ok(text) => {
-            let upper = text.to_ascii_uppercase();
-            if !upper.contains("AGPL") && !upper.contains("GNU AFFERO GENERAL PUBLIC LICENSE") {
-                issues.push(tr!(
-                    es: "LICENSE.txt de OrcaSlicer no contiene la licencia GNU AGPLv3 esperada",
-                    en: "The LICENSE.txt of OrcaSlicer does not contain the expected GNU AGPLv3 license",
-                ));
-            }
-        }
-        Err(_) => issues.push(tr!(
-            es: "falta LICENSE.txt (GNU AGPLv3) en la carpeta de OrcaSlicer",
-            en: "LICENSE.txt (GNU AGPLv3) is missing from the OrcaSlicer folder",
-        )),
-    }
-    issues
-}
-
-fn packaged_tools_repair(probe: &dyn SystemProbe, issues: &[String]) -> CheckItem {
-    let mut manual_steps = vec![tr!(
-        es: "Vuelve a ejecutar el instalador de cad2bambu: repone OrcaSlicer y uv en su carpeta.",
-        en: "Run the cad2bambu installer again: it puts OrcaSlicer and uv back in their folder.",
-    )];
-    if override_path(probe, "CAD2BAMBU_ORCA_EXE").is_some() {
-        manual_steps.push(tr!(
-            es: "Corrige la ruta de CAD2BAMBU_ORCA_EXE o elimina esa variable.",
-            en: "Fix the path in CAD2BAMBU_ORCA_EXE or remove that variable.",
-        ));
-    }
+fn uv_repair(issue: &str) -> CheckItem {
     CheckItem {
         id: "packaged_tools".into(),
         title: tr!(
-            es: "OrcaSlicer 2.5.5 y uv 0.14.0 incluidos en el instalador",
-            en: "OrcaSlicer 2.5.5 and uv 0.14.0, included in the installer",
+            es: "uv {UV_VERSION}, incluido en el instalador",
+            en: "uv {UV_VERSION}, included in the installer",
         ),
         passed: false,
-        detail: one_per_line(issues),
-        official_url: Some("https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/v2.5.5".into()),
-        manual_steps,
+        detail: issue.into(),
+        official_url: Some("https://github.com/ernestodota2011/cad2bambu/releases".into()),
+        manual_steps: vec![tr!(
+            es: "Vuelve a ejecutar el instalador de cad2bambu: repone uv en su carpeta.",
+            en: "Run the cad2bambu installer again: it puts uv back in its folder.",
+        )],
         auto_install_cmd: None,
     }
 }
@@ -1670,63 +1546,6 @@ mod tests {
         let plain = folder.join("sin versión.exe");
         std::fs::write(&plain, "x").unwrap();
         assert!(probe.file_version(&plain).is_err());
-
-        // OrcaSlicer escribe su registro en la carpeta desde la que se lanza.
-        let orca = folder.join("orca.cmd");
-        let log = "[2026-12-29] cli mode, Current OrcaSlicer Version 2.5.5";
-        std::fs::write(&orca, format!("@echo {log}> 00000.log\r\n")).unwrap();
-        assert_eq!(probe.orca_version(&orca).as_deref(), Ok("2.5.5"));
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
-        std::fs::write(&orca, "@exit /b 9\r\n").unwrap();
-        let err = probe.orca_version(&orca).unwrap_err();
-        assert!(err.contains('9'), "{err}");
-    }
-
-    /// Un programa de ventana que hace lo que OrcaSlicer con la consola de quien lo lanza, y anota en
-    /// cuál acabó.
-    const ORCA_DOUBLE: &str = r#"
-        using System;
-        using System.IO;
-        using System.Runtime.InteropServices;
-        static class Orca {
-            [DllImport("kernel32")] static extern bool AttachConsole(int pid);
-            [DllImport("kernel32")] static extern uint GetConsoleProcessList(uint[] ids, uint count);
-            static void Main() {
-                var seen = AttachConsole(-1).ToString();
-                var ids = new uint[16];
-                var count = GetConsoleProcessList(ids, 16);
-                for (var i = 0; i < count; i++) seen += " " + ids[i];
-                File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "consola.txt"), seen);
-                System.Threading.Thread.Sleep(1000);
-                File.WriteAllText("00000.log", "Current OrcaSlicer Version 2.5.5");
-            }
-        }"#;
-
-    #[test]
-    #[cfg(windows)]
-    fn orca_never_gets_our_console_to_write_its_help_in() {
-        let temp = tempfile::tempdir().unwrap();
-        let folder = temp.path().join("Íñigo O'Neil & %TEMP%");
-        std::fs::create_dir(&folder).unwrap();
-        let orca = folder.join("orca slicer.exe");
-        let build = "Add-Type -TypeDefinition $env:DOUBLE_CODE -OutputAssembly $env:DOUBLE_EXE \
-                     -OutputType WindowsApplication";
-        let built = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", build])
-            .env("DOUBLE_CODE", ORCA_DOUBLE)
-            .env("DOUBLE_EXE", &orca)
-            .output()
-            .unwrap();
-        let why = String::from_utf8_lossy(&built.stderr);
-        assert!(orca.is_file(), "{why}");
-
-        let version = WindowsSystemProbe::new().orca_version(&orca);
-        assert_eq!(version.as_deref(), Ok("2.5.5"));
-        let seen = std::fs::read_to_string(folder.join("consola.txt")).unwrap();
-        let mut seen = seen.split(' ');
-        assert_eq!(seen.next(), Some("True"), "se quedó sin consola propia");
-        let ours = std::process::id().to_string();
-        assert!(!seen.any(|id| id == ours), "entró en nuestra consola");
     }
 
     #[test]

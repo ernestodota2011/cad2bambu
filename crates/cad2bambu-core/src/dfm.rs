@@ -1,6 +1,7 @@
 //! Lo que `cad threemf dfm --json` encuentra, dicho en el idioma elegido y con qué hacer.
 
 use crate::cad_cli::{CadOutput, cad_failed};
+use crate::placement::ColorZone;
 use crate::profiles::format_dim;
 use crate::{CoreError, tr};
 use serde_json::Value;
@@ -17,8 +18,89 @@ pub(crate) fn report_json(output: &CadOutput) -> Option<Value> {
     })
 }
 
+/// Lo que `cad` no sabe del diseño y convierte en aviso lo que está bien.
+#[derive(Default)]
+pub(crate) struct Design {
+    pub zones: Vec<ColorZone>,
+    /// Tiene los cuerpos que se dijo antes de construirlo.
+    pub has_expected_bodies: bool,
+}
+
+impl Design {
+    fn is_multicolor(&self) -> bool {
+        let mut colors = self.zones.iter().map(|(color, _)| color);
+        let first = colors.next();
+        colors.any(|color| Some(color) != first)
+    }
+
+    /// Dos zonas de colores distintos se tocan ahí: así se diseña una pieza de varios colores.
+    fn zones_touch_at(&self, place: [f64; 3]) -> bool {
+        const TOLERANCE_MM: f64 = 0.01;
+        let zones = self.zones.iter().filter(|(_, [low, high])| {
+            (0..3).all(|axis| {
+                (low[axis] - TOLERANCE_MM..=high[axis] + TOLERANCE_MM).contains(&place[axis])
+            })
+        });
+        let mut colors = zones.map(|(color, _)| color);
+        let first = colors.next();
+        colors.any(|color| Some(color) != first)
+    }
+
+    /// Quita los avisos que solo dicen que las zonas de color son cuerpos y se tocan.
+    fn without_color_zones(&self, findings: &[Value]) -> Vec<Value> {
+        if !self.is_multicolor() {
+            return findings.to_vec();
+        }
+        let code =
+            |finding: &Value| topic(finding["code"].as_str().unwrap_or_default()).to_string();
+        let limit = findings
+            .iter()
+            .filter(|finding| code(finding) == "clearance")
+            .find_map(|finding| finding["limit"].as_f64());
+        let is_contact = |finding: &Value| {
+            let at = place(finding["location"].as_str().unwrap_or_default());
+            finding["value"].as_f64().is_some_and(|gap| gap < 0.005)
+                && at.is_some_and(|at| self.zones_touch_at(at))
+        };
+        let mut kept = Vec::new();
+        for finding in findings {
+            match code(finding).as_str() {
+                "several_solids" if self.has_expected_bodies => {}
+                "clearance" => {
+                    let items = finding["items"].as_array().map_or(&[][..], Vec::as_slice);
+                    // El resumen trae cada caso, que se mira como los demás.
+                    if more_of_the_same(finding["message"].as_str().unwrap_or_default())
+                        == Some(items.len())
+                    {
+                        kept.extend(items.iter().filter(|item| !is_contact(item)).map(|item| {
+                            let mut one = finding.clone();
+                            one["message"] = "".into();
+                            one["location"] = item["location"].clone();
+                            one["value"] = item["value"].clone();
+                            one["limit"] = limit.into();
+                            one
+                        }));
+                    } else if !is_contact(finding) {
+                        kept.push(finding.clone());
+                    }
+                }
+                _ => kept.push(finding.clone()),
+            }
+        }
+        kept
+    }
+}
+
+/// El noveno aviso de una regla resume los demás: «12 more of the same».
+fn more_of_the_same(message: &str) -> Option<usize> {
+    message.split_once(" more of the same")?.0.parse().ok()
+}
+
 /// Si la pieza se puede imprimir y qué se encontró. Solo aprueba con un informe leído.
-pub(crate) fn read_report(output: &CadOutput) -> Result<(bool, Vec<String>), CoreError> {
+pub(crate) fn read_report(
+    output: &CadOutput,
+    design: &Design,
+) -> Result<(bool, Vec<String>), CoreError> {
     let report = report_json(output);
     let (Some(report), Some(0 | FAILED | NOT_CHECKED), false) = (
         report,
@@ -37,7 +119,7 @@ pub(crate) fn read_report(output: &CadOutput) -> Result<(bool, Vec<String>), Cor
 
     let mut findings = report["findings"]
         .as_array()
-        .map(|findings| describe(findings))
+        .map(|findings| describe(&design.without_color_zones(findings)))
         .unwrap_or_default();
     if let Some(problem) = report["error"].as_str().filter(|text| !text.is_empty()) {
         findings.push(tr!(
@@ -78,11 +160,7 @@ fn describe(findings: &[Value]) -> Vec<String> {
         }
         let topic = topic(code);
         let original = text("message");
-        // El noveno aviso de una regla resume los demás: «12 more of the same».
-        let count = original
-            .split_once(" more of the same")
-            .and_then(|(count, _)| count.parse().ok())
-            .unwrap_or(1);
+        let count = more_of_the_same(original).unwrap_or(1);
         let (value, limit) = (finding["value"].as_f64(), finding["limit"].as_f64());
         let blocks = text("severity") == "error";
         let known = groups
@@ -191,24 +269,24 @@ fn explain(group: &Group) -> Option<String> {
             en: "Roof or floor too thin{at}: it measures {v} mm and needs at least {l} mm. Make it thicker.",
         ),
         "overhang_angle" => tr!(
-            es: "Voladizo de {v}° respecto de la horizontal{at}: por debajo de {l}° puede necesitar soportes. Actívalos en Bambu Studio antes de imprimir, o gira la pieza.",
-            en: "Overhang at {v}° from horizontal{at}: below {l}° it may need supports. Turn them on in Bambu Studio before printing, or rotate the part.",
+            es: "Voladizo de {v}° respecto de la horizontal{at}: por debajo de {l}° puede necesitar soportes. cad2bambu pone soportes al laminar si hacen falta; si prefieres evitarlos, gira la pieza.",
+            en: "Overhang at {v}° from horizontal{at}: below {l}° it may need supports. cad2bambu adds supports when slicing if they are needed; to avoid them, rotate the part.",
         ),
         "bridge_length" => tr!(
-            es: "Tramo en el aire entre dos apoyos{at}: mide {v} mm y se recomiendan {l} mm como máximo. Puede necesitar soportes: actívalos en Bambu Studio, o acorta el tramo.",
-            en: "Span in the air between two supports{at}: it measures {v} mm and at most {l} mm is recommended. It may need supports: turn them on in Bambu Studio, or shorten the span.",
+            es: "Tramo en el aire entre dos apoyos{at}: mide {v} mm y se recomiendan {l} mm como máximo. cad2bambu pone soportes al laminar si hacen falta; si prefieres evitarlos, acorta el tramo.",
+            en: "Span in the air between two supports{at}: it measures {v} mm and at most {l} mm is recommended. cad2bambu adds supports when slicing if they are needed; to avoid them, shorten the span.",
         ),
         "cantilever_length" => tr!(
-            es: "Saliente en el aire{at}: mide {v} mm y se recomiendan {l} mm como máximo. Puede necesitar soportes: actívalos en Bambu Studio, o acorta el saliente.",
-            en: "Part sticking out in the air{at}: it measures {v} mm and at most {l} mm is recommended. It may need supports: turn them on in Bambu Studio, or make it shorter.",
+            es: "Saliente en el aire{at}: mide {v} mm y se recomiendan {l} mm como máximo. cad2bambu pone soportes al laminar si hacen falta; si prefieres evitarlos, acorta el saliente.",
+            en: "Part sticking out in the air{at}: it measures {v} mm and at most {l} mm is recommended. cad2bambu adds supports when slicing if they are needed; to avoid them, make it shorter.",
         ),
         "hole_diameter" => tr!(
             es: "Agujero demasiado pequeño{at}: mide {v} mm y se recomienda al menos {l} mm, o puede quedar cerrado. Hazlo más grande.",
             en: "Hole too small{at}: it measures {v} mm and at least {l} mm is recommended, or it may close up. Make it bigger.",
         ),
         "horizontal_hole" => tr!(
-            es: "Agujero horizontal grande{at}: mide {v} mm y por encima de {l} mm el techo puede descolgarse. Dale forma de gota o activa los soportes en Bambu Studio.",
-            en: "Large horizontal hole{at}: it measures {v} mm and above {l} mm its roof may sag. Give it a teardrop shape or turn on supports in Bambu Studio.",
+            es: "Agujero horizontal grande{at}: mide {v} mm y por encima de {l} mm el techo puede descolgarse. Dale forma de gota. cad2bambu pone soportes al laminar si hacen falta.",
+            en: "Large horizontal hole{at}: it measures {v} mm and above {l} mm its roof may sag. Give it a teardrop shape. cad2bambu adds supports when slicing if they are needed.",
         ),
         "pin_diameter" => tr!(
             es: "Pasador demasiado fino{at}: mide {v} mm y se recomienda al menos {l} mm. Hazlo más grueso.",
@@ -243,8 +321,8 @@ fn explain(group: &Group) -> Option<String> {
             en: "Knife edge{at}: its tip is thinner than {l} mm and will come out rounded. Flatten it if you need the exact size.",
         ),
         "warp_length" => tr!(
-            es: "Pieza larga{at}: mide {v} mm y por encima de {l} mm las esquinas pueden despegarse. Activa el borde de adherencia en Bambu Studio o divídela.",
-            en: "Long part{at}: it measures {v} mm and above {l} mm its corners may lift. Turn on the brim in Bambu Studio or split it.",
+            es: "Pieza larga{at}: mide {v} mm y por encima de {l} mm las esquinas pueden despegarse. Bambu Studio le agrega un borde de adherencia si lo ve necesario; si aun así se despegan, divídela.",
+            en: "Long part{at}: it measures {v} mm and above {l} mm its corners may lift. Bambu Studio adds a brim if it finds it necessary; if they still lift, split it.",
         ),
         _ => return None,
     })
@@ -254,8 +332,8 @@ fn explain(group: &Group) -> Option<String> {
 fn explain_shape(group: &Group, at: &str) -> Option<String> {
     Some(match group.topic {
         "overhangs" => tr!(
-            es: "Hay caras en el aire{at} que pueden necesitar soportes. Actívalos en Bambu Studio antes de imprimir, o gira la pieza.",
-            en: "There are faces in the air{at} that may need supports. Turn them on in Bambu Studio before printing, or rotate the part.",
+            es: "Hay caras en el aire{at} que pueden necesitar soportes. cad2bambu pone soportes al laminar si hacen falta; si prefieres evitarlos, gira la pieza.",
+            en: "There are faces in the air{at} that may need supports. cad2bambu adds supports when slicing if they are needed; to avoid them, rotate the part.",
         ),
         "several_solids" => tr!(
             es: "La pieza está formada por {} cuerpos separados. Si debe ser una sola, únelos; si van sueltos a propósito, sigue adelante.",
@@ -326,7 +404,82 @@ mod tests {
     }
 
     fn report(code: i32, findings: Value) -> (bool, Vec<String>) {
-        read_report(&output(code, &json!({ "findings": findings }).to_string())).unwrap()
+        report_of(&Design::default(), code, findings)
+    }
+
+    fn report_of(design: &Design, code: i32, findings: Value) -> (bool, Vec<String>) {
+        let output = output(code, &json!({ "findings": findings }).to_string());
+        read_report(&output, design).unwrap()
+    }
+
+    /// Dos zonas apiladas, de colores distintos, y una tercera suelta del segundo color.
+    fn zones() -> Design {
+        let zone = |color: &str, low: f64, high: f64| {
+            (color.to_string(), [[0.0, 0.0, low], [10.0, 10.0, high]])
+        };
+        Design {
+            zones: vec![
+                zone("#4A6FA5", 0.0, 2.0),
+                zone("#D9822B", 2.0, 4.0),
+                zone("#D9822B", 4.3, 6.0),
+            ],
+            has_expected_bodies: true,
+        }
+    }
+
+    /// Respuesta real de cad 0.11.30, con otras medidas.
+    fn touching() -> Value {
+        let clearance = |at: &str, gap: f64| json!({"severity": "warning", "code": "printing.clearance", "message": "clearance between parts is under the 0.762 mm recommended minimum", "location": at, "value": gap, "limit": 0.762, "op": "min"});
+        json!([
+            {"severity": "warning", "code": "several_solids", "message": "the mesh is 3 separate bodies: a process makes a part of one solid", "location": "mesh", "value": null, "limit": null},
+            clearance("4, 6, 2", 0.0),
+            clearance("0, 0, 2", 0.0),
+            {"severity": "warning", "code": "printing.clearance", "message": "3 more of the same (measurements.rules lists every one)", "location": "measurements.rules", "value": null, "limit": null, "op": "min", "items": [
+                {"location": "12, 6, 2", "value": 0.0},
+                {"location": "10, 10, 2", "value": 0.0},
+                {"location": "5, 5, 4", "value": 0.3}
+            ]}
+        ])
+    }
+
+    #[test]
+    fn color_zones_that_touch_are_not_a_problem() {
+        let _language = use_in_this_thread(Language::Es);
+        // Quedan el hueco de verdad y el contacto que no está entre dos colores.
+        let near = "Partes demasiado juntas (cerca de X 12, Y 6, Z 2 mm y en 1 sitio más): las separan 0 mm y se recomienda al menos 0.762 mm, o pueden quedar pegadas. Sepáralas más, o únelas si son una sola pieza.";
+        assert_eq!(
+            report_of(&zones(), 0, touching()),
+            (true, vec![near.into()])
+        );
+
+        let mut findings = touching();
+        findings[3]["items"] = json!([{"location": "5, 5, 2", "value": 0.0}]);
+        findings[3]["message"] = "1 more of the same (measurements.rules lists every one)".into();
+        assert_eq!(report_of(&zones(), 0, findings.clone()).1, [""; 0]);
+
+        // Si el resumen no trae todos los casos, no se puede descartar.
+        findings[3]["message"] = "2 more of the same (measurements.rules lists every one)".into();
+        assert_eq!(report_of(&zones(), 0, findings).1.len(), 1);
+    }
+
+    #[test]
+    fn in_one_color_or_with_other_bodies_than_expected_everything_is_said() {
+        let _language = use_in_this_thread(Language::Es);
+        let mut one_color = zones();
+        for zone in &mut one_color.zones {
+            zone.0 = "#4A6FA5".into();
+        }
+        for design in [one_color, Design::default()] {
+            let (_, findings) = report_of(&design, 0, touching());
+            assert!(findings[0].contains("3 cuerpos separados"), "{findings:?}");
+            assert!(findings[1].contains("en 4 sitios más"), "{findings:?}");
+        }
+        let unexpected = Design {
+            has_expected_bodies: false,
+            ..zones()
+        };
+        let (_, findings) = report_of(&unexpected, 0, touching());
+        assert!(findings[0].contains("3 cuerpos separados"), "{findings:?}");
     }
 
     /// Respuestas reales de cad 0.11.30, sin los campos que no se usan.
@@ -349,15 +502,15 @@ mod tests {
     }
 
     #[test]
-    fn an_overhang_is_said_once_and_names_the_supports_of_bambu_studio() {
+    fn an_overhang_is_said_once_and_says_who_adds_the_supports() {
         for (language, text) in [
             (
                 Language::Es,
-                "Voladizo de 0° respecto de la horizontal (cerca de X -28.33, Y -1.67, Z 30 mm): por debajo de 45° puede necesitar soportes. Actívalos en Bambu Studio antes de imprimir, o gira la pieza.",
+                "Voladizo de 0° respecto de la horizontal (cerca de X -28.33, Y -1.67, Z 30 mm): por debajo de 45° puede necesitar soportes. cad2bambu pone soportes al laminar si hacen falta; si prefieres evitarlos, gira la pieza.",
             ),
             (
                 Language::En,
-                "Overhang at 0° from horizontal (near X -28.33, Y -1.67, Z 30 mm): below 45° it may need supports. Turn them on in Bambu Studio before printing, or rotate the part.",
+                "Overhang at 0° from horizontal (near X -28.33, Y -1.67, Z 30 mm): below 45° it may need supports. cad2bambu adds supports when slicing if they are needed; to avoid them, rotate the part.",
             ),
         ] {
             let _language = use_in_this_thread(language);
@@ -446,11 +599,8 @@ mod tests {
     #[test]
     fn a_check_that_could_not_be_done_never_approves_and_says_so() {
         let _language = use_in_this_thread(Language::Es);
-        let (passed, findings) = read_report(&output(
-            3,
-            r#"{"ok": false, "error": "the mesh is too big", "status": "not_checked"}"#,
-        ))
-        .unwrap();
+        let too_big = r#"{"ok": false, "error": "the mesh is too big", "status": "not_checked"}"#;
+        let (passed, findings) = read_report(&output(3, too_big), &Design::default()).unwrap();
         assert!(!passed);
         assert_eq!(
             findings,
@@ -460,7 +610,7 @@ mod tests {
         );
 
         for silent in [output(1, ""), output(0, ""), output(0, "listo")] {
-            let err = read_report(&silent).unwrap_err();
+            let err = read_report(&silent, &Design::default()).unwrap_err();
             assert_eq!(err.code, ErrorCode::ProcessFailed);
             assert!(!err.message.contains("Some("), "{err}");
             assert!(err.remedy.contains("Repite"), "{err}");

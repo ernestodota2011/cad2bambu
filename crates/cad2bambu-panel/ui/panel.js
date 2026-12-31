@@ -1,7 +1,7 @@
 'use strict';
 const call = (command, args) => window.__TAURI__.core.invoke(command, args);
 const $ = selector => document.querySelector(selector);
-const COMPONENTS = ['colors', 'designer', 'bambu_studio', 'disk'];
+const COMPONENTS = ['designer', 'bambu_studio', 'disk'];
 const isDark = matchMedia('(prefers-color-scheme:dark)');
 
 const S = { view: 'apps', settings: null, apps: null, pieces: null, piece: null, images: {}, status: {}, busy: {}, notice: null, update: null };

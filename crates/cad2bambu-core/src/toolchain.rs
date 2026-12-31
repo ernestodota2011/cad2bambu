@@ -14,7 +14,6 @@ struct EnvOverrides {
     cad_exe: Option<PathBuf>,
     bambu_exe: Option<PathBuf>,
     bambu_profiles_dir: Option<PathBuf>,
-    orca_exe: Option<PathBuf>,
     uv_install_dir: Option<PathBuf>,
     uv_python_dir: Option<PathBuf>,
     uv_tool_dir: Option<PathBuf>,
@@ -31,7 +30,6 @@ impl EnvOverrides {
             cad_exe: env_path("CAD2BAMBU_CAD_EXE"),
             bambu_exe: env_path("CAD2BAMBU_BAMBU_EXE"),
             bambu_profiles_dir: env_path("CAD2BAMBU_BAMBU_PROFILES_DIR"),
-            orca_exe: env_path("CAD2BAMBU_ORCA_EXE"),
             uv_install_dir: env_path("UV_INSTALL_DIR"),
             uv_python_dir: env_path("UV_PYTHON_INSTALL_DIR"),
             uv_tool_dir: env_path("UV_TOOL_DIR"),
@@ -86,8 +84,8 @@ impl ToolchainPaths {
         Self::discover_with_env(&EnvOverrides::from_process(), read_cad_version)
     }
 
-    /// Solo `cad`; las rutas de los laminadores quedan vacías. Para apagar su servidor cuando
-    /// Bambu Studio u OrcaSlicer ya no están.
+    /// Solo `cad`; las rutas de Bambu Studio quedan vacías. Para apagar su servidor cuando
+    /// Bambu Studio ya no está.
     pub(crate) fn discover_cad() -> Result<Self, CoreError> {
         Self::discover_cad_with_env(&EnvOverrides::from_process(), read_cad_version)
     }
@@ -125,7 +123,6 @@ impl ToolchainPaths {
             uv_tool_bin_dir: env.uv_tool_bin_dir.clone().or(detected.bin_dir),
             bambu_studio_exe: PathBuf::new(),
             bambu_profiles_dir: PathBuf::new(),
-            orca_slicer_exe: PathBuf::new(),
         };
         let answer = read_version(&cad)?;
         if Self::is_our_cad_version(&answer) {
@@ -203,23 +200,9 @@ impl ToolchainPaths {
             ));
         }
 
-        let orca_slicer_exe = resolve_tool(
-            env.orca_exe.as_deref(),
-            "CAD2BAMBU_ORCA_EXE",
-            env.install_bases()
-                .iter()
-                .map(|base| base.join("orca-slicer").join(exe("orca-slicer"))),
-            "OrcaSlicer",
-            &tr!(
-                es: "Vuelve a ejecutar el instalador de cad2bambu, que lo incluye, o define CAD2BAMBU_ORCA_EXE con la ruta a orca-slicer.exe.",
-                en: "Run the cad2bambu installer again, which includes it, or set CAD2BAMBU_ORCA_EXE to the path of orca-slicer.exe.",
-            ),
-        )?;
-
         Ok(Self {
             bambu_studio_exe,
             bambu_profiles_dir,
-            orca_slicer_exe,
             ..cad
         })
     }
@@ -328,16 +311,13 @@ mod tests {
         touch(&profiles_dir.join("machine").join(P2S_MACHINE_PROFILE_FILE));
     }
 
-    /// Bambu Studio y OrcaSlicer explícitos, con nombres sin extensión como en un worker Linux.
-    fn explicit_slicers(root: &Path) -> EnvOverrides {
+    /// Bambu Studio explícito, con nombres sin extensión como en un worker Linux.
+    fn explicit_studio(root: &Path) -> EnvOverrides {
         let bambu = root.join("bambu").join("bambu-studio");
         touch(&bambu);
         touch_p2s_profile(&root.join("bambu").join("resources/profiles/BBL"));
-        let orca = root.join("orca").join("orca-slicer");
-        touch(&orca);
         EnvOverrides {
             bambu_exe: Some(bambu),
-            orca_exe: Some(orca),
             ..EnvOverrides::default()
         }
     }
@@ -356,7 +336,6 @@ mod tests {
         fs::create_dir_all(cad_root.join(".uv-cache")).unwrap();
         fs::create_dir_all(cad_root.join(".uv-python")).unwrap();
         touch(&base.join("bin").join(exe("uv")));
-        touch(&base.join("orca-slicer").join(exe("orca-slicer")));
         let studio = tmp.path().join("pf").join("Bambu Studio");
         touch(&studio.join(exe("bambu-studio")));
         touch_p2s_profile(&studio.join("resources/profiles/BBL"));
@@ -373,10 +352,6 @@ mod tests {
         assert_eq!(paths.uv_tool_dir, Some(cad_root.join(".uv-tools")));
         assert_eq!(paths.uv_cache_dir, Some(cad_root.join(".uv-cache")));
         assert_eq!(paths.uv_tool_bin_dir, Some(cad_root.join(".bin")));
-        assert_eq!(
-            paths.orca_slicer_exe,
-            base.join("orca-slicer").join(exe("orca-slicer"))
-        );
         assert_eq!(paths.bambu_studio_exe, studio.join(exe("bambu-studio")));
     }
 
@@ -387,14 +362,13 @@ mod tests {
         touch(&cad_root.join(".bin").join("cad"));
         fs::create_dir_all(cad_root.join(".uv-tools")).unwrap();
         fs::create_dir_all(cad_root.join(".uv-cache")).unwrap();
-        let mut env = explicit_slicers(tmp.path());
+        let mut env = explicit_studio(tmp.path());
         env.cad_exe = Some(cad_root.join(".bin").join("cad"));
         env.uv_cache_dir = Some(tmp.path().join("mi-cache"));
 
         let paths = discover(&env).unwrap();
         assert_eq!(Some(paths.cad_exe), env.cad_exe);
         assert_eq!(Some(paths.bambu_studio_exe), env.bambu_exe);
-        assert_eq!(Some(paths.orca_slicer_exe), env.orca_exe);
         assert_eq!(paths.uv_cache_dir, Some(tmp.path().join("mi-cache")));
         assert_eq!(paths.uv_tool_dir, Some(cad_root.join(".uv-tools")));
     }
@@ -403,7 +377,7 @@ mod tests {
     fn a_cad_that_is_not_ours_is_never_used() {
         let tmp = TempDir::new().unwrap();
         // El PATH ni se consulta: solo cuentan la carpeta de cad2bambu y CAD2BAMBU_CAD_EXE.
-        let mut env = explicit_slicers(tmp.path());
+        let mut env = explicit_studio(tmp.path());
         env.exe_dir = Some(tmp.path().join("ajeno"));
         touch(&tmp.path().join("ajeno").join(exe("cad")));
         let err = discover(&env).unwrap_err();
@@ -415,7 +389,7 @@ mod tests {
     #[test]
     fn cad_must_answer_with_the_exact_version() {
         let tmp = TempDir::new().unwrap();
-        let mut env = explicit_slicers(tmp.path());
+        let mut env = explicit_studio(tmp.path());
         let mut discover_answering = |answer: &str| {
             let cad = tmp.path().join("cad.cmd");
             fs::write(&cad, format!("@{answer}\r\n")).unwrap();
@@ -435,7 +409,7 @@ mod tests {
     #[test]
     fn profiles_can_live_in_their_own_folder() {
         let tmp = TempDir::new().unwrap();
-        let mut env = explicit_slicers(tmp.path());
+        let mut env = explicit_studio(tmp.path());
         touch(&tmp.path().join("cad"));
         env.cad_exe = Some(tmp.path().join("cad"));
         env.bambu_profiles_dir = Some(tmp.path().join("perfiles"));
@@ -452,14 +426,14 @@ mod tests {
     #[test]
     fn missing_tools_are_errors_even_on_a_development_machine() {
         let tmp = TempDir::new().unwrap();
-        let mut env = explicit_slicers(tmp.path());
+        let mut env = explicit_studio(tmp.path());
         let err = discover(&env).unwrap_err();
         assert_eq!(err.code, ErrorCode::ToolNotFound);
 
         touch(&tmp.path().join("cad"));
         env.cad_exe = Some(tmp.path().join("cad"));
-        env.orca_exe = None;
+        env.bambu_exe = None;
         let err = discover(&env).unwrap_err();
-        assert!(err.message.contains("OrcaSlicer"), "{err}");
+        assert!(err.message.contains("Bambu Studio"), "{err}");
     }
 }

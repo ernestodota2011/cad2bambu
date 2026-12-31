@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckEnvironmentParams {
-    /// Optional cad2bambu installation folder where OrcaSlicer, uv and cad are checked. Omit it to use the detected installation.
+    /// Optional cad2bambu installation folder where uv and cad are checked. Omit it to use the detected installation.
     pub target_install_dir: Option<String>,
 }
 
@@ -82,10 +82,12 @@ pub struct ConvertToBambuP2sParams {
     pub output_dir: String,
     /// Base name of the job: names its folder and its files.
     pub job_name: String,
-    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. One color is sliced with Bambu Studio and 2 or more with OrcaSlicer. Each part uses the filament of its own color; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
+    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. Each part uses the filament of its own color; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
     pub filament_colors: Vec<String>,
     /// Optional layer height in millimeters, from 0.08 to 0.28 for the 0.4 mm nozzle. Defaults to 0.20.
     pub layer_height_mm: Option<f64>,
+    /// Optional filament material, by its Bambu Studio name; one for the whole part. Ask the person which one they will print with. Defaults to Bambu PLA Basic. One of: Bambu PLA Basic, Bambu PLA Matte, Bambu PLA Silk+, Bambu PLA Tough+, Bambu PETG Basic, Bambu PETG HF, Bambu ABS, Bambu ASA, Bambu TPU for AMS, Bambu TPU 95A HF, Generic PLA, Generic PLA Silk, Generic PETG, Generic ABS, Generic ASA, Generic TPU. Use the Generic ones for other brands. Bambu TPU 95A HF and Generic TPU only take 1 color.
+    pub material: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -106,10 +108,12 @@ pub struct DesignAndConvertP2sParams {
     pub expected_bodies: usize,
     /// Every round hole that another part goes into (bearing, magnet, shaft, screw), one entry per hole, with its agreed diameter and depth. They are measured on the finished model, and one that does not match rejects it. Take them from what the person asked for, never from a result. Use [] only when nothing has to fit.
     pub expected_fits: Vec<ExpectedFitParams>,
-    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. One color is sliced with Bambu Studio and 2 or more with OrcaSlicer. Give each part of the script the color of its filament; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
+    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. Give each part of the script the color of its filament; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
     pub filament_colors: Vec<String>,
     /// Optional layer height in millimeters, from 0.08 to 0.28 for the 0.4 mm nozzle. Defaults to 0.20.
     pub layer_height_mm: Option<f64>,
+    /// Optional filament material, by its Bambu Studio name; one for the whole part. Ask the person which one they will print with. Defaults to Bambu PLA Basic. One of: Bambu PLA Basic, Bambu PLA Matte, Bambu PLA Silk+, Bambu PLA Tough+, Bambu PETG Basic, Bambu PETG HF, Bambu ABS, Bambu ASA, Bambu TPU for AMS, Bambu TPU 95A HF, Generic PLA, Generic PLA Silk, Generic PETG, Generic ABS, Generic ASA, Generic TPU. Use the Generic ones for other brands. Bambu TPU 95A HF and Generic TPU only take 1 color.
+    pub material: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,7 +148,7 @@ impl Cad2BambuMcpServer {
                     es: "Verificar entorno Windows y P2S",
                     en: "Check the Windows and P2S environment",
                 ),
-                "Checks the 6 Windows requirements (system and free disk space, Visual C++ x64 runtime, an AI client, Bambu Studio with the P2S 0.4 mm profile, the Bambu Studio setup wizard, and the included tools OrcaSlicer, uv and cad) and locates the programs used to model and slice. It changes nothing. Returns the state of each requirement, official links and the manual steps still pending. Use it first on a new PC or when another tool reports that something is missing.",
+                "Checks the 6 Windows requirements (system and free disk space, Visual C++ x64 runtime, an AI client, Bambu Studio with the P2S 0.4 mm profile, the Bambu Studio setup wizard, and the included tools uv and cad) and locates the programs used to model and slice. It changes nothing. Returns the state of each requirement, official links and the manual steps still pending. Use it first on a new PC or when another tool reports that something is missing.",
                 true,
             ),
             tool::<BuildParametricModelParams>(
@@ -159,7 +163,7 @@ impl Cad2BambuMcpServer {
                     es: "Convertir y laminar .3mf para Bambu Lab P2S",
                     en: "Convert and slice a .3mf for the Bambu Lab P2S",
                 ),
-                "Turns a CAD .3mf into a .3mf project set up for the Bambu Lab P2S (0.4 mm nozzle, Textured PEI Plate, PLA Basic, without supports) and slices it to .gcode.3mf, with Bambu Studio for 1 color or OrcaSlicer for 2 or more. The files are saved in <output_dir>/<job_name>/; nothing is sent to the printer. A model that did not pass validation is rejected. Returns the file paths, estimated time, grams per filament, filament changes and warnings.",
+                "Turns a CAD .3mf into a .3mf project set up for the Bambu Lab P2S (0.4 mm nozzle, Textured PEI Plate, the material asked for, with supports only where they are needed) and slices it with Bambu Studio to a .gcode.3mf that is ready to print. The files are saved in <output_dir>/<job_name>/; nothing is sent to the printer. A model that did not pass validation is rejected. Returns the file paths, estimated time, grams per filament, filament changes and warnings.",
                 false,
             ),
             tool::<DesignAndConvertP2sParams>(
@@ -241,14 +245,13 @@ If you cannot resolve the issue, say which colors are unverified and leave the f
 Rest the part on a flat face at z = 0; cut round bottoms with a box. \
 Every body is printed exactly where the script puts it. Lay loose parts side by side at z = 0 with a gap between them. \
 Make walls at least 0.8 mm thick; thinner ones are rejected. \
-Files are sliced for Bambu PLA Basic. \
-The profile prints without supports. \
-Keep surfaces that face down at 45 degrees or more from horizontal, or split or turn the part. \
+Ask which material the person will print with and pass it in material. \
+Supports are added only where needed, but they leave marks: to avoid them, keep surfaces that face down at 45 degrees or more from horizontal, or split or turn the part. \
 If a view did not arrive as an image, open its PNG file. \
 If you cannot see images, ask the person to look at them.
 
-To print, open the .3mf project in Bambu Studio, check the plate, the material and whether it needs supports, slice there and print. \
-The .gcode.3mf is already sliced: it shows the time and the filament, and it should not be sliced again.";
+To print, open the .gcode.3mf in Bambu Studio and press Print plate: it is already sliced. \
+The .3mf project is only for changing something in Bambu Studio and slicing again there.";
 
 const TOOL_GUIDE: &str = "Use check_environment to check the Windows/P2S environment, build_parametric_model to iterate on the geometry and review PNG views, convert_to_bambu_p2s to package and slice an existing .3mf, or design_and_convert_p2s to run the whole flow. Summaries, findings and errors come in the language the user chose for cad2bambu (Spanish or English).";
 
@@ -378,7 +381,7 @@ pub async fn serve_stdio(notifier: Arc<dyn Notifier>) -> Result<(), CoreError> {
 pub fn default_install_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
-        && (dir.join("orca-slicer").is_dir() || dir.join("bin").is_dir())
+        && dir.join("bin").is_dir()
     {
         return dir.to_path_buf();
     }
@@ -580,10 +583,14 @@ async fn handle_convert_to_bambu_p2s<E: ConversionEngine>(
         return err_result(e.to_string(), None);
     }
 
-    let printer = PrinterSpec::bambu_p2s_default();
     if let Err(e) = validate_filament_colors(&params.filament_colors) {
         return err_result(e.to_string(), None);
     }
+    let colors = params.filament_colors.len();
+    let printer = match PrinterSpec::bambu_p2s(params.material.as_deref(), colors) {
+        Ok(printer) => printer,
+        Err(e) => return err_result(e.to_string(), None),
+    };
     if let Err(e) = validate_layer_height(params.layer_height_mm, printer.nozzle_mm) {
         return err_result(e.to_string(), None);
     }
@@ -667,10 +674,14 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         return err_result(e.to_string(), None);
     }
 
-    let printer = PrinterSpec::bambu_p2s_default();
     if let Err(e) = validate_filament_colors(&params.filament_colors) {
         return err_result(e.to_string(), None);
     }
+    let colors = params.filament_colors.len();
+    let printer = match PrinterSpec::bambu_p2s(params.material.as_deref(), colors) {
+        Ok(printer) => printer,
+        Err(e) => return err_result(e.to_string(), None),
+    };
     if let Err(e) = validate_layer_height(params.layer_height_mm, printer.nozzle_mm) {
         return err_result(e.to_string(), None);
     }
@@ -924,11 +935,10 @@ fn format_environment_summary(out: &EnvironmentCheckOutput) -> String {
     match (&out.toolchain, &out.toolchain_error) {
         (Some(tc), _) => {
             lines.push(tr!(
-                es: "Toolchain descubierto: cad={}, bambu={}, orca={}",
-                en: "Toolchain found: cad={}, bambu={}, orca={}",
+                es: "Toolchain descubierto: cad={}, bambu={}",
+                en: "Toolchain found: cad={}, bambu={}",
                 tc.cad_exe.display(),
                 tc.bambu_studio_exe.display(),
-                tc.orca_slicer_exe.display(),
             ));
         }
         (None, Some(err)) => {
@@ -1001,17 +1011,17 @@ fn format_deliverable_summary(deliverable: &ConversionDeliverable) -> String {
             es: "Entregables Bambu Lab P2S ({}):",
             en: "Bambu Lab P2S files ({}):",
             if deliverable.is_multicolor {
-                tr!(es: "multicolor OrcaSlicer", en: "multicolor, OrcaSlicer")
+                tr!(es: "multicolor", en: "multicolor")
             } else {
-                tr!(es: "1 color Bambu Studio", en: "single color, Bambu Studio")
+                tr!(es: "1 color", en: "single color")
             },
         ),
         tr!(es: "- Trabajo (job_id): {}", en: "- Job (job_id): {}", deliverable.job_id),
         tr!(es: "- Manifiesto: {}", en: "- Manifest: {}", deliverable.manifest_json.display()),
-        tr!(es: "- Proyecto .3mf: {}", en: "- .3mf project: {}", deliverable.project_3mf.display()),
+        tr!(es: "- Proyecto editable: {}", en: "- Editable project: {}", deliverable.project_3mf.display()),
         tr!(
-            es: "- Laminado .gcode.3mf: {}",
-            en: "- Sliced .gcode.3mf: {}",
+            es: "- Listo para imprimir: {}",
+            en: "- Ready to print: {}",
             deliverable.sliced_gcode_3mf.display(),
         ),
         tr!(es: "- Vista previa PNG: {preview}", en: "- PNG preview: {preview}"),
@@ -1252,6 +1262,7 @@ mod tests {
         builds: Arc<AtomicUsize>,
         conversions: Arc<AtomicUsize>,
         expected: Arc<Mutex<Vec<ExpectedGeometry>>>,
+        filaments: Arc<Mutex<Vec<String>>>,
         views: Vec<PathBuf>,
     }
 
@@ -1264,6 +1275,7 @@ mod tests {
                 builds: Arc::default(),
                 conversions: Arc::default(),
                 expected: Arc::default(),
+                filaments: Arc::default(),
                 views: Vec::new(),
             }
         }
@@ -1323,6 +1335,8 @@ mod tests {
             req: &ConvertRequest,
         ) -> Result<ConversionDeliverable, CoreError> {
             self.conversions.fetch_add(1, Ordering::SeqCst);
+            let filament = req.printer.filament_profile_name.clone();
+            self.filaments.lock().unwrap().push(filament);
             match self.scenario {
                 Scenario::ConvertFails => return Err(fake_failure()),
                 Scenario::ConvertHangs => pending().await,
@@ -1387,6 +1401,7 @@ mod tests {
             job_name: "pieza".into(),
             filament_colors: colors.iter().map(|c| c.to_string()).collect(),
             layer_height_mm: None,
+            material: None,
         }
     }
 
@@ -1401,6 +1416,7 @@ mod tests {
             expected_fits: Vec::new(),
             filament_colors: vec!["#4A6FA5".into()],
             layer_height_mm: None,
+            material: None,
         }
     }
 
@@ -1441,6 +1457,40 @@ mod tests {
             .await;
             assert_eq!(res.is_error, Some(true));
             assert!(notifier.kinds().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn both_conversions_slice_with_the_material_asked_for() {
+        let quiet = || Arc::new(NoopNotifier);
+        for (asked, used) in [
+            (None, Some("Bambu PLA Basic @BBL P2S")),
+            (Some("PETG HF"), Some("Bambu PETG HF @BBL P2S")),
+            (Some("madera"), None),
+        ] {
+            let engine = FakeEngine::new(Scenario::Succeeds);
+            let material = asked.map(str::to_string);
+            let convert = ConvertToBambuP2sParams {
+                material: material.clone(),
+                ..convert_params(&["#4A6FA5"])
+            };
+            let design = DesignAndConvertP2sParams {
+                material,
+                ..design_params()
+            };
+            for result in [
+                handle_convert_to_bambu_p2s(convert, engine.discover(), quiet(), pending()).await,
+                handle_design_and_convert_p2s(design, engine.discover(), quiet(), pending()).await,
+            ] {
+                assert_eq!(result.is_error, Some(used.is_none()), "{asked:?}");
+                let names_them = summary_text(&result).contains("Generic PETG");
+                assert_eq!(names_them, used.is_none(), "{asked:?}");
+            }
+            let expected = used.map_or(vec![], |used| vec![used; 2]);
+            assert_eq!(*engine.filaments.lock().unwrap(), expected);
+            // Un material desconocido se dice antes de construir nada.
+            let builds = usize::from(used.is_some());
+            assert_eq!(engine.builds.load(Ordering::SeqCst), builds);
         }
     }
 
@@ -1738,6 +1788,22 @@ mod tests {
     }
 
     #[test]
+    fn both_conversions_name_every_material() {
+        let tools = Cad2BambuMcpServer::tools();
+        let schemas = tools
+            .iter()
+            .map(|tool| serde_json::to_string(&tool.input_schema).unwrap())
+            .filter(|schema| schema.contains("filament_colors"))
+            .collect::<Vec<_>>();
+        assert_eq!(schemas.len(), 2);
+        for schema in schemas {
+            for material in cad2bambu_core::MATERIALS {
+                assert!(schema.contains(material), "{material}");
+            }
+        }
+    }
+
+    #[test]
     fn the_instructions_repeat_the_skill_and_survive_the_limits_of_the_clients() {
         let skill = include_str!("../../cad2bambu-setup/skill/SKILL.md")
             .replace("**", "")
@@ -1898,11 +1964,11 @@ Archivo .3mf base: p.cad.3mf
 Vistas PNG: ninguna
 Hallazgos:
 - f",
-                "Entregables Bambu Lab P2S (multicolor OrcaSlicer):
+                "Entregables Bambu Lab P2S (multicolor):
 - Trabajo (job_id): t-1
 - Manifiesto: m.json
-- Proyecto .3mf: p.3mf
-- Laminado .gcode.3mf: p.gcode.3mf
+- Proyecto editable: p.3mf
+- Listo para imprimir: p.gcode.3mf
 - Vista previa PNG: no generada
 - Tiempo estimado: 1h 01m 00s | Peso total: 12.50 g | Cambios de filamento: 4
   - Filamento #1 (PLA, #4A6FA5): 12.50 g (4.20 m)
@@ -1916,11 +1982,11 @@ Base .3mf file: p.cad.3mf
 PNG views: none
 Findings:
 - f",
-                "Bambu Lab P2S files (multicolor, OrcaSlicer):
+                "Bambu Lab P2S files (multicolor):
 - Job (job_id): t-1
 - Manifest: m.json
-- .3mf project: p.3mf
-- Sliced .gcode.3mf: p.gcode.3mf
+- Editable project: p.3mf
+- Ready to print: p.gcode.3mf
 - PNG preview: not generated
 - Estimated time: 1h 01m 00s | Total weight: 12.50 g | Filament changes: 4
   - Filament #1 (PLA, #4A6FA5): 12.50 g (4.20 m)

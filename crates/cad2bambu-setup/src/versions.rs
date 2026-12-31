@@ -3,7 +3,6 @@ use cad2bambu_core::{CoreError, ErrorCode};
 use serde::{Deserialize, Serialize};
 
 pub const BASELINE_VERIFIED_DATE: &str = "2026-12-28";
-pub const ORCA_VERSION: &str = "2.5.5";
 pub const BAMBU_STUDIO_VERSION: &str = "02.09.02.65";
 pub const UV_VERSION: &str = "0.14.0";
 
@@ -33,19 +32,6 @@ impl StableManifest {
             bambu_bbl_profile_version: "02.09.00.89".into(),
             build123d_version: "0.13.0".into(),
             components: vec![
-                ComponentVersion {
-                    id: "orcaslicer".into(),
-                    name: "OrcaSlicer".into(),
-                    version: ORCA_VERSION.into(),
-                    prerelease: false,
-                    package_id: None,
-                    note: Some(tr!(
-                        es: "Portable con LICENSE.txt GNU AGPLv3",
-                        en: "Portable, with its GNU AGPLv3 LICENSE.txt",
-                    )),
-                    official_url: "https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/v2.5.5"
-                        .into(),
-                },
                 ComponentVersion {
                     id: "bambu_studio".into(),
                     name: "Bambu Studio".into(),
@@ -282,7 +268,6 @@ mod tests {
         assert_eq!(manifest.verified_at, "2026-12-28");
         assert_eq!(manifest.bambu_bbl_profile_version, "02.09.00.89");
         assert_eq!(manifest.build123d_version, "0.13.0");
-        assert_eq!(manifest.find("orcaslicer").unwrap().version, "2.5.5");
         assert_eq!(
             manifest.find("bambu_studio").unwrap().version,
             "02.09.02.65"

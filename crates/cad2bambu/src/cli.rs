@@ -33,6 +33,7 @@ pub enum CliCommand {
         colors: Vec<String>,
         name: Option<String>,
         layer_height: Option<f64>,
+        material: Option<String>,
         json: bool,
         no_notify: bool,
     },
@@ -81,7 +82,7 @@ pub fn help_text() -> String {
         \x20 build --script <ruta.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]\n\
         \x20                                                  Compila script build123d/cad, genera PNG y valida cama, medidas (mm), cuerpos separados\n\
         \x20                                                  y agujeros donde entra otra pieza (diámetro,profundidad en mm)\n\
-        \x20 convert --input <ruta.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--json] [--no-notify]\n\
+        \x20 convert --input <ruta.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--material <nombre>] [--json] [--no-notify]\n\
         \x20                                                  Empaqueta proyecto .3mf P2S y lamina .gcode.3mf\n\
         \x20 mcp [--no-notify]                                Inicia el servidor MCP stdio para clientes IA\n\
         \x20 language [es|en]                                 Muestra el idioma o lo cambia a español o inglés\n\
@@ -112,7 +113,7 @@ pub fn help_text() -> String {
         \x20 build --script <path.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]\n\
         \x20                                                  Runs a build123d/cad script, creates PNGs and checks the bed, size (mm), separate bodies\n\
         \x20                                                  and holes another part goes into (diameter,depth in mm)\n\
-        \x20 convert --input <path.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--json] [--no-notify]\n\
+        \x20 convert --input <path.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--material <name>] [--json] [--no-notify]\n\
         \x20                                                  Packages a P2S .3mf project and slices the .gcode.3mf\n\
         \x20 mcp [--no-notify]                                Starts the MCP stdio server for AI clients\n\
         \x20 language [es|en]                                 Shows the language, or changes it to Spanish or English\n\
@@ -390,6 +391,7 @@ fn parse_convert(args: &[String]) -> Result<CliCommand, String> {
     let mut colors_raw: Option<String> = None;
     let mut name: Option<String> = None;
     let mut layer_height: Option<f64> = None;
+    let mut material: Option<String> = None;
     let mut json = false;
     let mut no_notify = false;
 
@@ -434,6 +436,7 @@ fn parse_convert(args: &[String]) -> Result<CliCommand, String> {
                 }
                 layer_height = Some(parsed);
             }
+            "--material" => material = Some(next_value(args, &mut idx, "--material")?),
             "--json" => json = true,
             "--no-notify" => no_notify = true,
             "--help" | "-h" => return Ok(CliCommand::Help),
@@ -488,6 +491,7 @@ fn parse_convert(args: &[String]) -> Result<CliCommand, String> {
         colors,
         name,
         layer_height,
+        material,
         json,
         no_notify,
     })
@@ -954,6 +958,8 @@ mod tests {
                 "caja",
                 "--layer-height",
                 "0.16",
+                "--material",
+                "PETG HF",
                 "--json",
                 "--no-notify"
             ])
@@ -964,6 +970,7 @@ mod tests {
                 colors: vec!["#4A6FA5".into(), "#D9822B".into()],
                 name: Some("caja".into()),
                 layer_height: Some(0.16),
+                material: Some("PETG HF".into()),
                 json: true,
                 no_notify: true,
             }

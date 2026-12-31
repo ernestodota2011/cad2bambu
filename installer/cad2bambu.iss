@@ -5,15 +5,12 @@
 #ifndef IdApp
   #define IdApp "{{8D6B5A3C-4B3D-4F55-9D5E-8B59B4E2A711}"
 #endif
-#define MyAppVersion "0.2.2"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "AetherLogik"
 #define MyAppURL "https://github.com/ernestodota2011/cad2bambu"
 #define MyAppExeName "cad2bambu.exe"
 #define PanelExeName "cad2bambu-panel.exe"
 
-#ifndef OrcaDir
-  #define OrcaDir GetEnv("CAD2BAMBU_ORCA_DIR")
-#endif
 #ifndef UvExe
   #define UvExe GetEnv("CAD2BAMBU_UV_EXE")
 #endif
@@ -30,9 +27,6 @@
 #endif
 
 #define Requerido(str Ruta) FileExists(Ruta) ? Ruta : Error("Falta el componente obligatorio '" + Ruta + "'. Compila con: cargo xtask installer")
-#expr Requerido(OrcaDir + "\orca-slicer.exe")
-#expr Requerido(OrcaDir + "\vcruntime140.dll")
-#expr Requerido(OrcaDir + "\LICENSE.txt")
 
 [Setup]
 AppId={#IdApp}
@@ -137,7 +131,6 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Requerido(AddBackslash(SourcePath) + "..\dist\THIRD_PARTY_LICENSES.txt")}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Requerido(UvExe)}"; DestDir: "{app}\bin"; DestName: "uv.exe"; Flags: ignoreversion
-Source: "{#OrcaDir}\*"; DestDir: "{app}\orca-slicer"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#PanelExeName}"
@@ -312,7 +305,8 @@ begin
     or (CopyFile(AppDir + '\' + Name, Partial, False) and RenameFile(Partial, AppDir + '\previous\' + Name));
 end;
 
-{ Inno no devuelve los archivos que ya reemplazó. Por eso la versión anterior se aparta entera antes de
+{ orca-slicer venía hasta la 0.2.2: se aparta con lo demás y, al terminar, se borra con ello.
+  Inno no devuelve los archivos que ya reemplazó. Por eso la versión anterior se aparta entera antes de
   copiar la nueva, y vuelve a su sitio si la nueva no llega a quedar instalada. La ventana y cad2bambu.exe
   se copian en vez de moverse: si el instalador muere aquí, queda una ventana que ofrece terminar. }
 function SetPreviousAside: Boolean;

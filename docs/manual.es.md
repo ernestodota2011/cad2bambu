@@ -32,8 +32,8 @@ cad2bambu es una herramienta local para Windows. Conecta Claude, ChatGPT/Codex y
 ## Qué hace
 
 1. Ejecuta `cad` sobre un script de Python que construye la pieza. Comprueba que cada malla esté cerrada y que la pieza quepa en la cama de la P2S (256 × 256 × 256 mm).
-2. Empaqueta el modelo en un proyecto P2S con el perfil aplanado de la Bambu Lab P2S: boquilla de 0,4 mm, Textured PEI Plate, proceso `0.20mm Standard @BBL P2S` y filamento `Bambu PLA Basic @BBL P2S`.
-3. Lamina el proyecto. Con 1 color, el laminador de línea de comandos de Bambu Studio genera el archivo. Con 2 o más colores, Bambu Studio coloca el diseño entero en la cama con torre de purga y OrcaSlicer 2.5.5 lo lamina en modo headless.
+2. Empaqueta el modelo en un proyecto P2S con el perfil aplanado de la Bambu Lab P2S: boquilla de 0,4 mm, Textured PEI Plate, proceso `0.20mm Standard @BBL P2S` y el filamento del material que elijas, Bambu PLA Basic si no dices otro.
+3. Lamina el proyecto con Bambu Studio, sin abrir su ventana, y pone soportes solo donde hacen falta. Con 2 o más colores, coloca el diseño entero en la cama con torre de purga. El resultado queda listo para imprimir.
 4. Ofrece el mismo trabajo como CLI y como servidor MCP por stdio, con cuatro herramientas.
 5. Tiene una ventana para conectar tus apps de IA, ver tus últimas piezas, revisar esta PC y cambiar los ajustes.
 
@@ -44,8 +44,7 @@ flowchart LR
     M --> CORE
     CORE -->|"build"| CAD["cad 0.11.30"]
     CAD -->|"<nombre>.cad.3mf + vistas PNG"| CORE
-    CORE -->|"1 color: CLI de Bambu Studio"| BS["<nombre>.3mf + <nombre>.gcode.3mf"]
-    CORE -->|"2+ colores: CLI de Bambu Studio y luego OrcaSlicer 2.5.5"| ORCA["<nombre>.3mf + <nombre>.gcode.3mf"]
+    CORE -->|"CLI de Bambu Studio"| BS["<nombre>.3mf + <nombre>.gcode.3mf"]
 ```
 
 ## Requisitos
@@ -57,18 +56,18 @@ Windows 10 u 11 x64, con al menos 2,5 GiB libres en la unidad donde se instala c
 3. Al menos una app o CLI de IA compatible: Claude Desktop, Claude Code CLI, ChatGPT Desktop, Codex CLI, Antigravity App o la CLI `agy`.
 4. Bambu Studio instalado, con el perfil de máquina P2S (`Bambu Lab P2S 0.4 nozzle.json`).
 5. La guía de primer uso de Bambu Studio terminada.
-6. Las herramientas que usa, presentes en la carpeta de instalación: OrcaSlicer 2.5.5 y uv 0.14.0 vienen en el instalador; `cad2bambu setup` descarga cad 0.11.30.
+6. Las herramientas que usa, presentes en la carpeta de instalación: uv 0.14.0 viene en el instalador; `cad2bambu setup` descarga cad 0.11.30.
 
 `cad2bambu doctor` además pregunta a cad si ya descargó sus componentes y comprueba que cad2bambu esté conectado a tus apps de IA. Termina con código 0 cuando todo está listo y 1 si no.
 
 ## Instalación
 
-Descarga `cad2bambu-setup-0.2.2-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Descarga `cad2bambu-setup-0.3.0-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 El instalador no lleva la firma que busca Windows, así que SmartScreen puede mostrarte un aviso. Antes, compara el archivo con el SHA-256 publicado en la página de la versión. En PowerShell, desde la carpeta donde lo guardaste:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.2.2-x64.exe
+Get-FileHash .\cad2bambu-setup-0.3.0-x64.exe
 ```
 
 Si los dos valores coinciden, elige **Más información** y luego **Ejecutar de todas formas**. Si no coinciden, no ejecutes el archivo.
@@ -76,7 +75,6 @@ Si los dos valores coinciden, elige **Más información** y luego **Ejecutar de 
 ### Qué trae el instalador
 
 - `cad2bambu.exe` y `cad2bambu-panel.exe`, la ventana, con un acceso directo en el menú Inicio.
-- OrcaSlicer 2.5.5 portable, en `orca-slicer\`, sin modificar, con su `LICENSE.txt` (AGPLv3).
 - uv 0.14.0, en `bin\uv.exe`.
 - `LICENSE`, `THIRD_PARTY_NOTICES.md` y `THIRD_PARTY_LICENSES.txt` (textos de licencia de uv y de las bibliotecas Rust de los dos programas).
 
@@ -177,7 +175,7 @@ Después de instalar una app de IA nueva, abre la ventana de cad2bambu y pulsa *
 | `cad2bambu install-clients <apps>` | Solo instala las apps de IA de la lista que falten, sin preguntar. No las conecta. La usa el instalador silencioso; `help` no la muestra. |
 | `cad2bambu register-mcp [--exe <ruta>]` | Registra el servidor MCP en las apps de IA que detecta. |
 | `cad2bambu build --script <archivo.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]` | Ejecuta un script de build123d/cad, escribe las vistas PNG y revisa la cama. Con las medidas en milímetros y la cantidad de cuerpos separados que quieres, también rechaza una pieza que salió distinta. `--expected-fit 22.2,7` pide un agujero de 22,2 mm de diámetro y 7 mm de profundidad donde entra otra pieza; repítela por cada agujero. Escribe el resultado en `validation.json`. |
-| `cad2bambu convert --input <archivo.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--json] [--no-notify]` | Empaqueta el `.3mf` como proyecto P2S y lo lamina. Rechaza un modelo cuyo `validation.json` dice que no pasó. |
+| `cad2bambu convert --input <archivo.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--material <nombre>] [--json] [--no-notify]` | Empaqueta el `.3mf` como proyecto P2S y lo lamina. Rechaza un modelo cuyo `validation.json` dice que no pasó. |
 | `cad2bambu filaments [N]` | Muestra cuántos filamentos puedes cargar, o guarda ese número (de 1 a 20) como `filament_slots` en `config.json`; por defecto, 8. Una conversión que pide más colores se entrega con un aviso, y una con más de 20 se rechaza. |
 | `cad2bambu mcp [--no-notify]` | Inicia el servidor MCP por stdio. |
 | `cad2bambu language [es\|en]` | Muestra el idioma activo y de dónde sale. Con `es` o `en`, guarda ese idioma en `config.json`. |
@@ -189,13 +187,15 @@ Los colores se escriben como `#RRGGBB`, uno por filamento. Usa un color para una
 
 `--layer-height` va de 0,08 a 0,28 mm. Sin esa opción, la capa es de 0,20 mm.
 
+`--material` lamina con el perfil de Bambu Studio de ese material: Bambu PLA Basic, Bambu PLA Matte, Bambu PLA Silk+, Bambu PLA Tough+, Bambu PETG Basic, Bambu PETG HF, Bambu ABS, Bambu ASA, Bambu TPU for AMS, Bambu TPU 95A HF, Generic PLA, Generic PLA Silk, Generic PETG, Generic ABS, Generic ASA o Generic TPU. Toda la pieza usa el mismo. Para otra marca, usa el que empieza por `Generic`. Sin esa opción, usa Bambu PLA Basic. Bambu TPU 95A HF y Generic TPU no pasan por el AMS, así que solo admiten un color.
+
 Con un solo AMS de 4 ranuras, ejecuta `cad2bambu filaments 4`.
 
 ### Herramientas MCP
 
 Cuando una app de IA se conecta, ve cuatro herramientas:
 
-- `check_environment`: revisa Windows, los laminadores y el perfil P2S.
+- `check_environment`: revisa Windows, Bambu Studio y el perfil P2S.
 - `build_parametric_model`: construye el modelo con cad, revisa la cama y devuelve las cuatro vistas como imágenes, para que la IA vea la pieza.
 - `convert_to_bambu_p2s`: empaqueta un `.3mf` existente como proyecto P2S y lo lamina.
 - `design_and_convert_p2s`: construye y valida el script y, solo si pasa y cabe en el volumen de impresión de 256 × 256 × 256 mm, genera el proyecto y el archivo laminado. Si la validación falla, devuelve los hallazgos sin laminar. Los dos casos incluyen las cuatro vistas. El modelo y su `validation.json` se guardan aunque el modelo no pase o el laminado falle.
@@ -204,13 +204,13 @@ Las vistas forman parte de la respuesta a tu app de IA, así que llegan a su ser
 
 ## Cómo imprimir
 
-1. Abre `<nombre>.3mf` en Bambu Studio. Si otra persona imprime por ti, dale ese archivo.
-2. Revisa la impresora (Bambu Lab P2S, boquilla de 0,4 mm), la placa (Textured PEI Plate), el material y si la pieza necesita soportes.
-3. Lamina ahí e imprime.
+1. Abre `<nombre>.gcode.3mf` en Bambu Studio, o pulsa **Abrir en Bambu Studio** en la ventana de cad2bambu. Si otra persona imprime por ti, dale ese archivo.
+2. Comprueba la impresora (Bambu Lab P2S, boquilla de 0,4 mm), la placa (Textured PEI Plate) y que el material sea el que vas a usar.
+3. Pulsa **Imprimir placa**. Ya está laminado.
 
-El archivo `<nombre>.gcode.3mf` ya está laminado. Úsalo para ver el tiempo y el consumo de filamento, o imprímelo tal cual. No lo vuelvas a laminar en Bambu Studio: con varios colores puede fallar.
+Bambu Studio pone soportes debajo de lo que no se sostiene. Si la pieza los lleva, un aviso lo dice: quítalos con cuidado al terminar.
 
-cad2bambu lamina para Bambu PLA Basic y sin soportes. Te lo avisa; no activa los soportes.
+Para cambiar algo, como el relleno o la posición, abre el proyecto `<nombre>.3mf`, haz el cambio y pulsa **Laminar placa**. Para imprimir con otro material, pide que la pieza se lamine con ese.
 
 Los filamentos se numeran en el orden de tus colores. Antes de imprimir, comprueba que cada posición del AMS tenga el color que le toca.
 
@@ -230,7 +230,7 @@ Al convertir el archivo, cad2bambu también revisa esto:
 - **El resultado registrado.** `convert` lee el `validation.json` que está junto al `.3mf`. Si dice que ese mismo archivo no pasó, no lo lamina. Si pasó, agrega sus hallazgos a los avisos. Un `.3mf` sin ese registro se convierte igual, con un aviso. Si el registro está dañado, el archivo se convierte y un aviso lo dice.
 
 - **Colores que faltan.** Si nada se imprime en uno de los colores que pediste, no hay entrega: el error dice cuál falta.
-- **Agujeros con encaje.** En una pieza con encajes medidos, el proyecto `.3mf` lleva activada la compensación automática de círculos de Bambu Studio, que corrige los agujeros redondos verticales de hasta 50 mm. OrcaSlicer no la tiene, así que el `.gcode.3mf` de varios colores sale sin ella y un aviso lo dice. Para imprimir, lamina el `.3mf` en Bambu Studio.
+- **Agujeros con encaje.** En una pieza con encajes medidos, el proyecto `.3mf` lleva activada la compensación automática de círculos de Bambu Studio, que corrige los agujeros redondos verticales de hasta 50 mm. El `.gcode.3mf` ya sale con ella.
 
 Límites:
 
@@ -262,8 +262,8 @@ Archivos de la carpeta:
 | `<nombre>.py` | El script, cuando tu app de IA envió el código como texto. |
 | `<nombre>.png` | Vista previa. Una vista isométrica desde `build`, o una vista de la placa tomada del proyecto cuando no existe. |
 | `<nombre>.front.png`, `<nombre>.right.png`, `<nombre>.top.png` | Vistas extra de `build`. Existen solo cuando `build` las generó. |
-| `<nombre>.3mf` | El proyecto P2S para Bambu Studio: el perfil P2S, la placa y los filamentos. |
-| `<nombre>.gcode.3mf` | El archivo laminado, con tiempo, uso de filamento y avisos. Con 2 o más colores lo genera OrcaSlicer, y Bambu Studio puede avisar al abrirlo de valores sustituidos y ajustes personalizados. Para revisar o editar la pieza, abre el `.3mf`. |
+| `<nombre>.3mf` | El proyecto editable para Bambu Studio: el perfil P2S, la placa, los filamentos y los soportes permitidos. |
+| `<nombre>.gcode.3mf` | El archivo listo para imprimir, con tiempo y uso de filamento. No lleva el modelo editable, para que Bambu Studio lo abra listo; para editar la pieza, abre el `.3mf`. |
 | `manifest.json` | Descripción del trabajo. Ver la siguiente sección. |
 
 El script se ejecuta en una carpeta temporal de preparación, dentro de la carpeta del trabajo, que se borra al final. Los demás archivos que el script escriba ahí también se entregan, salvo los que usen el nombre de un archivo del trabajo.
@@ -316,7 +316,7 @@ Este es un ejemplo real con dos colores (un trabajo llamado `f-02`, con dos piez
     "warnings": [
       "La cama caliente puede ablandar el filamento y atascar la boquilla: mantén la impresora ventilada, por ejemplo con la puerta abierta.",
       "2 colores y 11 cambios de filamento: al enviar la impresión, comprueba que cada color salga de la ranura del AMS donde lo cargaste. El peso ya incluye el plástico que se purga en cada cambio.",
-      "Laminado para Bambu PLA Basic y sin soportes. Si usas otro material o hay partes que sobresalen sin nada debajo, abre el proyecto .3mf en Bambu Studio, cámbialo y lamina otra vez."
+      "Laminado para Bambu PLA Basic. Para imprimir con otro material, pide que se lamine con ese."
     ],
     "printer_model_id": "N7",
     "filament_maps": "1 1"
@@ -334,7 +334,7 @@ Este es un ejemplo real con dos colores (un trabajo llamado `f-02`, con dos piez
 - `job_id` identifica el trabajo. La CLI y las herramientas MCP no lo reciben, así que cada conversión obtiene un UUID v4 nuevo.
 - `files` nombra los archivos en relación con la carpeta del trabajo. El manifiesto no contiene rutas absolutas.
 - `summary.filaments` indica los gramos y metros usados por cada filamento.
-- `summary.warnings` reúne los avisos de los laminadores y los propios de cad2bambu.
+- `summary.warnings` reúne los avisos de Bambu Studio y los propios de cad2bambu.
 - `printer_model_id` es el código de la impresora: `N7` para la P2S.
 - `filament_maps` tiene una entrada por filamento: la boquilla que usa. La P2S tiene una sola boquilla, así que todas las entradas son `1`.
 - `schema_version` es `1`.
@@ -367,7 +367,6 @@ La entrada MCP que escribe `register-mcp` ejecuta `cad2bambu mcp` sin opciones. 
 | `CAD2BAMBU_CAD_EXE` | Ruta completa a `cad.exe`, que debe ser la versión 0.11.30. Si está definida y el archivo no existe, o es otra versión, cad2bambu falla; no usa la copia detectada. |
 | `CAD2BAMBU_BAMBU_EXE` | Ruta completa al ejecutable de Bambu Studio. Por defecto lo busca en `Program Files\Bambu Studio` y en `%LOCALAPPDATA%\Programs\Bambu Studio`. |
 | `CAD2BAMBU_BAMBU_PROFILES_DIR` | La carpeta `profiles\BBL` con los perfiles P2S. Por defecto es `resources\profiles\BBL` junto al ejecutable de Bambu Studio. |
-| `CAD2BAMBU_ORCA_EXE` | Ruta completa a `orca-slicer.exe`. Por defecto está en `<instalación>\orca-slicer\`. |
 | `UV_INSTALL_DIR`, `UV_PYTHON_INSTALL_DIR`, `UV_TOOL_DIR`, `UV_CACHE_DIR`, `UV_TOOL_BIN_DIR` | Carpetas de uv. cad2bambu se las pasa a `cad`. Si no están definidas, usa las carpetas `.uv-tools`, `.uv-cache`, `.uv-python` y `.bin` junto a `cad.exe`. `UV_INSTALL_DIR` toma por defecto la carpeta `bin` que contiene `uv.exe`. |
 | `CAD2BAMBU_NO_NOTIFY=1` | Apaga los avisos de Windows. |
 | `CAD2BAMBU_LANG=es` o `en` | Define el idioma. Tiene prioridad sobre la elección guardada. |
@@ -381,7 +380,7 @@ El instalador y setup también definen `CAD_TELEMETRY`, `CAD_UPDATE_CHECK` y `DO
 - **Una sola placa.** Las piezas conservan la posición que tienen en el diseño, una respecto a otra. Si el conjunto entero empieza por encima de la cama, baja hasta apoyarse. Por eso el diseño entero debe caber en una placa de la P2S (256 × 256 × 256 mm). Con 2 o más colores, la torre de purga también ocupa sitio. Si algo no cabe, `build` lo rechaza y `convert` no lo lamina. Un `.3mf` de otro origen, sin `validation.json`, lo acomoda el laminador: puede girarlo o bajarlo a la cama, y un aviso lo dice.
 - **Sin conexión con la impresora.** cad2bambu no envía nada a la impresora. No usa LAN, MQTT, FTP, Bambu Cloud ni MakerWorld. Enviar los archivos a la impresora depende de ti.
 - **Solo la P2S.** El perfil es el de la Bambu Lab P2S con boquilla de 0,4 mm. Solo se admite Windows 10/11 x64.
-- **Peso del multicolor.** Con 2 o más colores, la estimación es de OrcaSlicer 2.5.5. Ahora purga con los volúmenes y el multiplicador 1 del proyecto de Bambu, así que el peso es más alto que en la 0.1.0.
+- **Un material por pieza.** Todos los colores de una pieza usan el mismo material.
 - **Sin pruebas físicas.** Este repositorio no tiene pruebas contra una P2S real.
 - **La desinstalación deja algunas cosas.** Conserva `~/.cache/cad`, cualquier skill que hayas cambiado y cualquier archivo que no pudo leer. Ver [Desinstalar](#desinstalar).
 
@@ -391,12 +390,11 @@ Requisitos: el toolchain de Rust fijado en `rust-toolchain.toml`, y para el inst
 
 - `cargo xtask check`: revisa las reglas del repositorio (archivos obligatorios, versiones de dependencias y comentarios) y luego ejecuta `cargo fmt --check`, `cargo clippy --workspace --all-targets` y `cargo test --workspace`.
 - `cargo xtask dist`: ejecuta `check` y luego compila `cad2bambu.exe` y `cad2bambu-panel.exe` en modo release con el runtime de C estático, en `dist\`, sustituyendo las rutas locales por nombres fijos, y genera `dist\THIRD_PARTY_LICENSES.txt`. Falla si un binario aún necesita `VCRUNTIME140.dll`, si contiene tu carpeta de usuario, tu nombre de usuario o la ruta del repositorio, o si una crate enlazada no trae el texto de su licencia.
-- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad`, Bambu Studio y OrcaSlicer de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.2.2-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
-- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.2.2-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
+- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad` y Bambu Studio de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.3.0-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
+- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.3.0-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
 
 `cargo xtask installer` necesita estas variables:
 
-- `CAD2BAMBU_ORCA_DIR`: carpeta con OrcaSlicer 2.5.5 portable. Debe contener `orca-slicer.exe`, `vcruntime140.dll` y `LICENSE.txt`.
 - `CAD2BAMBU_UV_EXE`: ruta a `uv.exe` 0.14.0. La tarea comprueba su versión con `uv --version`.
 - `CAD2BAMBU_CAD_EXE`: ruta a `cad.exe` 0.11.30, para las pruebas reales. La tarea comprueba su versión.
 - `CAD2BAMBU_ISCC`: ruta opcional a `ISCC.exe`. Si no se define, la tarea busca en `%LOCALAPPDATA%\Programs\Inno Setup 7`, `Program Files` y `Program Files (x86)`.
@@ -407,7 +405,6 @@ La salida de compilación va a la carpeta `target/` habitual de cargo. Define `C
 
 - **cad2bambu:** MIT. Ver [LICENSE](../LICENSE).
 - **text-to-cad (`cad` 0.11.30):** MIT, de Thompson Labs LLC. Se ejecuta como programa externo de línea de comandos.
-- **OrcaSlicer 2.5.5:** AGPLv3. Se incluye sin modificar en su propia carpeta, con su `LICENSE.txt`. Se ejecuta como programa externo. Código fuente: [OrcaSlicer 2.5.5](https://github.com/OrcaSlicer/OrcaSlicer/tree/v2.5.5).
 - **uv 0.14.0:** MIT o Apache-2.0, de Astral Software Inc. y OpenAI. Se incluye sin modificar en `bin\`.
 - **Bibliotecas Rust:** enlazadas en `cad2bambu.exe` y `cad2bambu-panel.exe`. Sus textos de licencia están en `THIRD_PARTY_LICENSES.txt`, junto a ellos.
 - **Bambu Studio:** no se incluye. Instálalo tú, o deja que setup lo instale con winget después de tu confirmación.

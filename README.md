@@ -4,11 +4,11 @@
 
 **Describe a part in your own words and get the file to 3D print it.**
 
-Write something like "make me a box with a lid" to Claude, ChatGPT/Codex or Antigravity, and cad2bambu gives you a file that opens in Bambu Studio, ready for the Bambu Lab P2S printer. You do not need to know 3D design or programming.
+Write something like "make me a box with a lid" to Claude, ChatGPT/Codex or Antigravity, and cad2bambu gives you a file that is ready to print on the Bambu Lab P2S, in one or several colors. You do not need to know 3D design or programming.
 
-[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.2.2/cad2bambu-setup-0.2.2-x64.exe)
+[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.3.0/cad2bambu-setup-0.3.0-x64.exe)
 
-Version 0.2.2 · Windows 10 or 11, 64-bit · about 160 MB · free
+Version 0.3.0 · Windows 10 or 11, 64-bit · about 16 MB · free
 
 ![A blue box and its orange lid on the printer plate](docs/assets/box-with-lid.png)
 
@@ -34,7 +34,7 @@ If Bambu Studio is missing, the installation offers to add it.
 
 Copy this message into your AI app and change it as you like:
 
-> Use cad2bambu to make me an 80 × 60 × 30 mm box with a lid. Blue box, orange lid. Save it in my Documents folder, inside "3D parts".
+> Use cad2bambu to make me an 80 × 60 × 30 mm box with a lid. Blue box, orange lid, in PLA. Save it in my Documents folder, inside "3D parts".
 
 The first time takes longer. When it is done, Windows notifies you and your AI app tells you where it is.
 
@@ -56,9 +56,11 @@ Your latest parts, with their size and colors:
 
 ## Print it
 
-1. In Bambu Studio, open the file that ends in `.3mf`, not the one that ends in `.gcode.3mf`.
-2. Check the printer, the plate, the material, the colors and whether the part needs supports.
-3. Press **Slice plate** and then **Print plate**.
+1. In the cad2bambu window, open **Parts** and press **Open in Bambu Studio**. You can also open the file that ends in `.gcode.3mf`.
+2. Check that the material and the colors are the ones you loaded in the printer.
+3. Press **Print plate**. There is no need to slice: it is already done, with supports if the part needs them.
+
+If someone else prints for you, send them the `.gcode.3mf` file.
 
 > [!IMPORTANT]
 > Always check the part before printing. This version was checked in the printing programs, but not yet with a real print.

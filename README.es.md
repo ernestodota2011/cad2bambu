@@ -4,11 +4,11 @@
 
 **Describe una pieza con tus palabras y recibe el archivo para imprimirla en 3D.**
 
-Le escribes a Claude, ChatGPT/Codex o Antigravity algo como «hazme una caja con tapa», y cad2bambu te entrega el archivo que se abre en Bambu Studio, preparado para la impresora Bambu Lab P2S. No tienes que saber diseñar en 3D ni programar.
+Le escribes a Claude, ChatGPT/Codex o Antigravity algo como «hazme una caja con tapa», y cad2bambu te entrega el archivo listo para imprimir en la Bambu Lab P2S, de uno o de varios colores. No tienes que saber diseñar en 3D ni programar.
 
-[![Descargar para Windows](docs/assets/descargar.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.2.2/cad2bambu-setup-0.2.2-x64.exe)
+[![Descargar para Windows](docs/assets/descargar.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.3.0/cad2bambu-setup-0.3.0-x64.exe)
 
-Versión 0.2.2 · Windows 10 u 11 de 64 bits · unos 160 MB · gratis
+Versión 0.3.0 · Windows 10 u 11 de 64 bits · unos 16 MB · gratis
 
 ![Una caja azul y su tapa naranja sobre la placa de la impresora](docs/assets/box-with-lid.png)
 
@@ -34,7 +34,7 @@ Si te falta Bambu Studio, la instalación te ofrece ponerlo.
 
 Copia este mensaje en tu app de IA y cámbialo a tu gusto:
 
-> Usa cad2bambu para hacerme una caja de 80 × 60 × 30 mm con tapa. La caja azul y la tapa naranja. Guárdala en mi carpeta Documentos, dentro de «Piezas 3D».
+> Usa cad2bambu para hacerme una caja de 80 × 60 × 30 mm con tapa. La caja azul y la tapa naranja, en PLA. Guárdala en mi carpeta Documentos, dentro de «Piezas 3D».
 
 La primera vez tarda más. Al terminar, Windows te avisa y tu app de IA te dice dónde quedó.
 
@@ -56,9 +56,11 @@ Tus últimas piezas, con su tamaño y sus colores:
 
 ## Imprímela
 
-1. Abre en Bambu Studio el archivo que termina en `.3mf`, no el que termina en `.gcode.3mf`.
-2. Revisa la impresora, la placa, el material, los colores y si la pieza necesita soportes.
-3. Pulsa **Laminar placa** y después **Imprimir placa**.
+1. En la ventana de cad2bambu, abre **Piezas** y pulsa **Abrir en Bambu Studio**. También puedes abrir el archivo que termina en `.gcode.3mf`.
+2. Comprueba que el material y los colores sean los que cargaste en la impresora.
+3. Pulsa **Imprimir placa**. No hace falta laminar: ya viene hecho, con soportes si la pieza los necesita.
+
+Si otra persona imprime por ti, envíale el archivo `.gcode.3mf`.
 
 > **Importante:** revisa siempre la pieza antes de imprimir. Esta versión se comprobó en los programas de impresión, pero todavía no con una impresión real.
 

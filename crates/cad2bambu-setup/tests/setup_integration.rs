@@ -148,12 +148,12 @@ fn sabotage_each_of_six_requirements_turns_red_with_url_and_steps() {
     assert!(r5.checks[4].manual_steps[2].contains("Bambu Lab P2S"));
 
     let mut p6 = MockSystemProbe::healthy_windows_default(install_dir);
-    p6.remove_file(&install_dir.join("orca-slicer").join("LICENSE.txt"));
+    p6.remove_file(&install_dir.join("bin").join("uv.exe"));
     let r6 = run_preflight(&p6, &base_cfg);
     assert!(!r6.checks[5].passed);
     assert_eq!(r6.checks[5].id, "bundled_tools");
     let page = r6.checks[5].official_url.as_ref().unwrap();
-    assert!(page.contains("OrcaSlicer"), "{page}");
+    assert!(page.contains("cad2bambu"), "{page}");
     assert!(!r6.checks[5].manual_steps.is_empty());
 
     let mut p7 = MockSystemProbe::healthy_windows_default(install_dir);
@@ -679,17 +679,6 @@ fn detects_bambu_env_override_and_rejects_non_agpl_or_beta_cad() {
     };
     assert!(run_preflight(&probe, &cfg).all_passed);
 
-    probe.add_file_path(
-        &install_dir.join("orca-slicer").join("LICENSE.txt"),
-        "MIT License",
-    );
-    let bad_license = run_preflight(&probe, &cfg);
-    assert!(!bad_license.checks[5].passed);
-
-    probe.add_file_path(
-        &install_dir.join("orca-slicer").join("LICENSE.txt"),
-        "GNU AFFERO GENERAL PUBLIC LICENSE",
-    );
     let cad_path = cad_exe(install_dir);
     probe.set_command_response(
         &format!("{} --version", cad_path.display()),

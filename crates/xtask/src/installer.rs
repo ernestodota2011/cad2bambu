@@ -1,41 +1,22 @@
 use std::path::{Path, PathBuf};
 
 pub const SCRIPT: &str = "installer/cad2bambu.iss";
-pub const ORCA_DIR_VAR: &str = "CAD2BAMBU_ORCA_DIR";
 pub const UV_EXE_VAR: &str = "CAD2BAMBU_UV_EXE";
 pub const ISCC_VAR: &str = "CAD2BAMBU_ISCC";
 pub const CAD_EXE_VAR: &str = "CAD2BAMBU_CAD_EXE";
 pub const UV_VERSION: &str = "0.14.0";
 pub const CAD_VERSION: &str = "0.11.30";
-const ORCA_FILES: &[&str] = &["orca-slicer.exe", "vcruntime140.dll", "LICENSE.txt"];
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 #[derive(Debug, PartialEq)]
 pub struct Sources {
-    pub orca_dir: PathBuf,
     pub uv_exe: PathBuf,
     pub cad_exe: PathBuf,
 }
 
 pub fn sources(env: Env) -> Result<Sources, String> {
     let mut missing = Vec::new();
-    let orca_dir = source_path(
-        env,
-        ORCA_DIR_VAR,
-        "la carpeta de OrcaSlicer 2.5.5 portable",
-        &mut missing,
-    );
-    if let Some(dir) = &orca_dir {
-        for file in ORCA_FILES {
-            if !dir.join(file).is_file() {
-                missing.push(format!(
-                    "{ORCA_DIR_VAR}: falta {}",
-                    dir.join(file).display()
-                ));
-            }
-        }
-    }
     let mut program = |var: &str, what: &str| {
         let exe = source_path(env, var, what, &mut missing)?;
         if !exe.is_file() {
@@ -45,12 +26,8 @@ pub fn sources(env: Env) -> Result<Sources, String> {
     };
     let uv_exe = program(UV_EXE_VAR, "uv.exe 0.14.0, el oficial");
     let cad_exe = program(CAD_EXE_VAR, "cad.exe 0.11.30, el que instala setup");
-    match (orca_dir, uv_exe, cad_exe) {
-        (Some(orca_dir), Some(uv_exe), Some(cad_exe)) if missing.is_empty() => Ok(Sources {
-            orca_dir,
-            uv_exe,
-            cad_exe,
-        }),
+    match (uv_exe, cad_exe) {
+        (Some(uv_exe), Some(cad_exe)) if missing.is_empty() => Ok(Sources { uv_exe, cad_exe }),
         _ => Err(missing.join("\n")),
     }
 }
@@ -122,7 +99,7 @@ pub fn check_installer_ran(report: &str) -> Result<(), String> {
 
 /// Lo mismo, con cada programa de verdad.
 pub fn check_real_tools_ran(report: &str) -> Result<(), String> {
-    for (module, tools) in [("cad", "cad"), ("converter", "Bambu Studio y OrcaSlicer")] {
+    for (module, tools) in [("cad", "cad"), ("converter", "Bambu Studio")] {
         let prefix = format!("test {module}::");
         let passed = |line: &str| line.starts_with(&prefix) && line.ends_with("... ok");
         if !report.lines().any(passed) {
@@ -183,17 +160,14 @@ mod tests {
     fn missing_sources_are_all_named_at_once() {
         let err = sources(&|_| None).unwrap_err();
         assert!(
-            [ORCA_DIR_VAR, UV_EXE_VAR, CAD_EXE_VAR]
+            [UV_EXE_VAR, CAD_EXE_VAR]
                 .iter()
                 .all(|var| err.contains(&format!("define {var} "))),
             "{err}"
         );
 
-        let empty = std::env::temp_dir().join("cad2bambu-orca-inexistente");
+        let empty = std::env::temp_dir().join("cad2bambu-programa-inexistente");
         let err = sources(&|_| Some(empty.to_string_lossy().into_owned())).unwrap_err();
-        for file in ORCA_FILES {
-            assert!(err.contains(file), "{err}");
-        }
         for var in [UV_EXE_VAR, CAD_EXE_VAR] {
             assert!(err.contains(&format!("{var}: no existe")), "{err}");
         }
@@ -222,10 +196,10 @@ mod tests {
         for (lines, missing) in [
             (&[][..], "cad de verdad"),
             (&[slicers], "cad de verdad"),
-            (&[cad], "Bambu Studio y OrcaSlicer de verdad"),
+            (&[cad], "Bambu Studio de verdad"),
             (
                 &[cad, "test converter::tests::the_real_slicers ... ignored"],
-                "Bambu Studio y OrcaSlicer de verdad",
+                "Bambu Studio de verdad",
             ),
         ] {
             let err = check_real_tools_ran(&report(lines)).unwrap_err();

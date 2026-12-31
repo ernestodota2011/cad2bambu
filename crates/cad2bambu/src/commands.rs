@@ -98,9 +98,17 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
             colors,
             name,
             layer_height,
+            material,
             json,
             no_notify,
         } => {
+            let printer = match PrinterSpec::bambu_p2s(material.as_deref(), colors.len()) {
+                Ok(printer) => printer,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let req = ConvertRequest {
                 job_id: None,
                 job_name: default_job_name(name, &input),
@@ -108,7 +116,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
                 output_dir: out,
                 filament_colors: colors,
                 layer_height_mm: layer_height,
-                printer: PrinterSpec::bambu_p2s_default(),
+                printer,
             };
             let notifier = select_notifier(no_notify);
             let interrupted = interrupted();
@@ -1152,17 +1160,17 @@ fn format_convert_deliverable(deliverable: &ConversionDeliverable) -> String {
             es: "Conversión Bambu Lab P2S lista ({}):",
             en: "Bambu Lab P2S conversion ready ({}):",
             if deliverable.is_multicolor {
-                tr!(es: "multicolor OrcaSlicer", en: "multicolor, OrcaSlicer")
+                tr!(es: "multicolor", en: "multicolor")
             } else {
-                tr!(es: "1 color Bambu Studio", en: "single color, Bambu Studio")
+                tr!(es: "1 color", en: "single color")
             },
         ),
         tr!(es: "  Trabajo (job_id): {}", en: "  Job (job_id): {}", deliverable.job_id),
         tr!(es: "  Manifiesto: {}", en: "  Manifest: {}", deliverable.manifest_json.display()),
-        tr!(es: "  Proyecto .3mf: {}", en: "  .3mf project: {}", deliverable.project_3mf.display()),
+        tr!(es: "  Proyecto editable: {}", en: "  Editable project: {}", deliverable.project_3mf.display()),
         tr!(
-            es: "  Laminado .gcode.3mf: {}",
-            en: "  Sliced .gcode.3mf: {}",
+            es: "  Listo para imprimir: {}",
+            en: "  Ready to print: {}",
             deliverable.sliced_gcode_3mf.display(),
         ),
     ];

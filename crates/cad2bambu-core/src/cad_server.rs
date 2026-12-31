@@ -574,7 +574,6 @@ pub(crate) mod tests {
                 uv_tool_bin_dir: None,
                 bambu_studio_exe: root.path().join("bambu-studio"),
                 bambu_profiles_dir: root.path().to_path_buf(),
-                orca_slicer_exe: root.path().join("orca-slicer"),
             };
             Self { root, toolchain }
         }

@@ -14,7 +14,6 @@ const CAD_ANSWER_LIMIT: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Component {
-    Colors,
     Designer,
     BambuStudio,
     Disk,
@@ -52,7 +51,7 @@ pub fn check(probe: &dyn SystemProbe, install_dir: &Path, component: Component) 
     match component {
         Component::Disk => disk(probe, install_dir),
         Component::BambuStudio => bambu_studio(probe),
-        Component::Colors | Component::Designer => bundled(probe, install_dir, component),
+        Component::Designer => designer(probe, install_dir),
     }
 }
 
@@ -157,16 +156,11 @@ fn bambu_studio(probe: &dyn SystemProbe) -> ComponentStatus {
     ComponentStatus::ready()
 }
 
-fn bundled(probe: &dyn SystemProbe, install_dir: &Path, component: Component) -> ComponentStatus {
+fn designer(probe: &dyn SystemProbe, install_dir: &Path) -> ComponentStatus {
     let repairs = check_bundled_tools(probe, install_dir).repairs;
-    // `packaged_tools` es lo que trae el instalador; el otro arreglo posible es cad.
-    let packaged = repairs.iter().any(|repair| repair.id == "packaged_tools");
-    if component == Component::Colors {
-        return if packaged {
-            reinstall()
-        } else {
-            ComponentStatus::ready()
-        };
+    // `packaged_tools` es lo que trae el instalador, y sin eso `setup` no puede descargar cad.
+    if repairs.iter().any(|repair| repair.id == "packaged_tools") {
+        return reinstall();
     }
     match repairs.iter().find(|repair| repair.id == CAD_STEP_ID) {
         None => ComponentStatus::ready(),
@@ -177,8 +171,6 @@ fn bundled(probe: &dyn SystemProbe, install_dir: &Path, component: Component) ->
                 en: "Press \"Repair\": it downloads and installs by itself. It needs the internet and takes a few minutes.",
             ),
         ),
-        // Sin una pieza del instalador, `setup` no puede descargar cad.
-        Some(_) if packaged => reinstall(),
         Some(_) => set_by_hand(tr!(
             es: "En los ajustes avanzados de esta PC se indicó otra copia del motor de diseño, y no funciona.",
             en: "The advanced settings of this PC point to another copy of the design engine, and it does not work.",
@@ -260,12 +252,7 @@ mod tests {
     use cad2bambu_setup::cad_tool::cad_exe;
     use cad2bambu_setup::preflight::{CommandOutput, MockSystemProbe};
 
-    const ALL: [Component; 4] = [
-        Component::Colors,
-        Component::Designer,
-        Component::BambuStudio,
-        Component::Disk,
-    ];
+    const ALL: [Component; 3] = [Component::Designer, Component::BambuStudio, Component::Disk];
 
     fn not_ready(probe: &MockSystemProbe, base: &Path) -> Vec<Component> {
         ALL.into_iter()
@@ -285,10 +272,6 @@ mod tests {
         let base = Path::new(r"C:\cad2bambu");
         for (file, component) in [
             (cad_exe(base), Component::Designer),
-            (
-                base.join("orca-slicer").join("orca-slicer.exe"),
-                Component::Colors,
-            ),
             (
                 r"C:\Program Files\Bambu Studio\bambu-studio.exe".into(),
                 Component::BambuStudio,
@@ -321,7 +304,7 @@ mod tests {
 
     /// Cada forma de fallar de cada componente, y si «Reparar» sirve para algo en ella.
     fn failures() -> Vec<(&'static str, Component, bool, Sabotage)> {
-        use Component::{BambuStudio, Colors, Designer, Disk};
+        use Component::{BambuStudio, Designer, Disk};
         vec![
             ("poco espacio", Disk, true, |probe, _| probe.free_bytes = 0),
             ("otro procesador", Disk, false, |probe, _| {
@@ -359,22 +342,10 @@ mod tests {
             ("ajustes ilegibles", BambuStudio, true, |probe, _| {
                 probe.add_file(CONF, "roto");
             }),
-            ("sin OrcaSlicer", Colors, false, |probe, base| {
-                probe.remove_file(&base.join("orca-slicer").join("orca-slicer.exe"));
-            }),
-            ("sin licencia", Colors, false, |probe, base| {
-                probe.remove_file(&base.join("orca-slicer").join("LICENSE.txt"));
-            }),
-            ("otro OrcaSlicer", Colors, false, |probe, base| {
-                probe.add_file_path(&base.join("orca-slicer").join("orca-slicer.exe"), "2.4.1");
-            }),
-            ("OrcaSlicer indicado a mano", Colors, false, |probe, _| {
-                probe.set_env("CAD2BAMBU_ORCA_EXE", r"E:\no\orca-slicer.exe");
-            }),
-            ("sin uv", Colors, false, |probe, base| {
+            ("sin uv", Designer, false, |probe, base| {
                 probe.remove_file(&base.join(r"bin\uv.exe"));
             }),
-            ("uv no arranca", Colors, false, |probe, base| {
+            ("uv no arranca", Designer, false, |probe, base| {
                 let uv = command(&base.join("bin").join("uv.exe"));
                 probe.set_command_response(&uv, Ok(failed_answer("error: entity not found")));
             }),

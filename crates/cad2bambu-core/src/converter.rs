@@ -9,8 +9,8 @@ use crate::placement::{
     require_no_airborne_body, write_assembly,
 };
 use crate::profiles::{
-    BambuIds, build_orca_profiles, flatten_bambu_profiles, format_dim, read_bambu_ids,
-    read_json_map, validate_filament_colors, write_json_map,
+    BambuIds, flatten_bambu_profiles, format_dim, read_bambu_ids, read_json_map,
+    validate_filament_colors, write_json_map,
 };
 use crate::slicer::{self, SlicerError};
 use crate::threemf::{
@@ -158,12 +158,15 @@ pub(crate) async fn convert_in_job(
         &tmp_dir.path().join("bambu_profiles"),
     )?;
     let mut process = read_json_map(&flattened_bambu.process_json)?;
+    let mut changed = Vec::new();
     if let Some(lh) = req.layer_height_mm {
         process.insert("layer_height".into(), Value::String(format_dim(lh)));
+        changed.push("layer_height");
     }
     let has_fits = known.verdict.as_ref().is_some_and(|model| model.has_fits);
     if has_fits {
         process.insert(CIRCLE_COMPENSATION.into(), Value::String("1".into()));
+        changed.push(CIRCLE_COMPENSATION);
     }
     write_json_map(&flattened_bambu.process_json, &process)?;
     let layer_height = process.get("layer_height").and_then(Value::as_str);
@@ -192,9 +195,8 @@ pub(crate) async fn convert_in_job(
     .await?;
 
     let gcode_name = relative_name(&layout.gcode_3mf);
-    let slice_dir = tmp_dir.path().join("slice");
     let colored = tmp_dir.path().join(&project_name);
-    let (project, sliced) = if is_multicolor {
+    let project = if is_multicolor {
         normalize_bambu_multicolor_3mf(
             &raw_project,
             &colored,
@@ -204,7 +206,7 @@ pub(crate) async fn convert_in_job(
         )?;
         // Bambu Studio solo reserva sitio para la torre de purga si el proyecto ya tiene sus
         // filamentos, así que el conjunto se coloca otra vez.
-        let project = run_slicer(
+        run_slicer(
             &toolchain.bambu_studio_exe,
             &["--arrange".into(), "1".into()],
             &colored,
@@ -215,58 +217,26 @@ pub(crate) async fn convert_in_job(
                 en: "Bambu Studio (layout with prime tower)",
             ),
         )
-        .await?;
-        require_single_plate(&project)?;
-        require_design_on_bed(&design, &project, &project_name, &req.printer)?;
-        let orca_profiles = build_orca_profiles(
-            &toolchain.orca_slicer_exe,
-            &flattened_bambu,
-            &req.printer,
-            &req.filament_colors,
-            &tmp_dir.path().join("orca_profiles"),
-        )
-        .await?;
-        keep_prime_tower(&project, &orca_profiles.process_json)?;
-        let orca_input = tmp_dir.path().join("orca_input.3mf");
-        prepare_orca_input_3mf(&project, &orca_input)?;
-        let sliced = run_slicer(
-            &toolchain.orca_slicer_exe,
-            &[
-                "--slice=1".into(),
-                format!(
-                    "--load-settings={};{}",
-                    orca_profiles.machine_json.display(),
-                    orca_profiles.process_json.display()
-                ),
-                format!(
-                    "--load-filaments={}",
-                    join_paths(&orca_profiles.filament_jsons)
-                ),
-            ],
-            &orca_input,
-            &slice_dir,
-            &gcode_name,
-            &tr!(es: "OrcaSlicer (laminado multicolor)", en: "OrcaSlicer (multicolor slicing)"),
-        )
-        .await
-        .map_err(|failure| explain_slicing_failure(failure, &design))?;
-        (project, sliced)
+        .await?
     } else {
         assign_project_extruders(&raw_project, &colored, &design)?;
-        require_single_plate(&colored)?;
-        require_design_on_bed(&design, &colored, &project_name, &req.printer)?;
-        let sliced = run_slicer(
-            &toolchain.bambu_studio_exe,
-            &["--slice".into(), "0".into()],
-            &colored,
-            &slice_dir,
-            &gcode_name,
-            &tr!(es: "Bambu Studio (laminado 1 color)", en: "Bambu Studio (single-color slicing)"),
-        )
-        .await
-        .map_err(|failure| explain_slicing_failure(failure, &design))?;
-        (colored, sliced)
+        colored
     };
+    let placed = project;
+    let project = tmp_dir.path().join("with_supports").join(&project_name);
+    allow_supports(&placed, &project, changed)?;
+    require_single_plate(&project)?;
+    require_design_on_bed(&design, &project, &project_name, &req.printer)?;
+    let sliced = run_slicer(
+        &toolchain.bambu_studio_exe,
+        &["--slice".into(), "0".into()],
+        &project,
+        &tmp_dir.path().join("slice"),
+        &gcode_name,
+        &tr!(es: "Bambu Studio (laminado)", en: "Bambu Studio (slicing)"),
+    )
+    .await
+    .map_err(|failure| explain_slicing_failure(failure, &design))?;
 
     let sliced = identify_printer_and_filaments(
         &sliced,
@@ -283,6 +253,8 @@ pub(crate) async fn convert_in_job(
     let to_bed = require_design_on_bed(&design, &sliced, &gcode_name, &req.printer)?;
     require_every_body_printed(&design, &to_bed, &sliced)?;
     let slice = read_slice(&sliced)?;
+    let printable = tmp_dir.path().join("printable.3mf");
+    keep_only_the_slice(&sliced, &printable)?;
     if is_multicolor {
         require_filaments_used(&req.filament_colors, &slice.used_filaments)?;
     }
@@ -292,13 +264,13 @@ pub(crate) async fn convert_in_job(
         .warnings
         .extend(conversion_warnings(req.filament_colors.len(), config));
     summary.warnings.extend(extruders.warnings());
-    if has_fits && is_multicolor {
+    summary.warnings.push(profile_warning(&req.printer));
+    if slice.has_supports {
         summary.warnings.push(tr!(
-            es: "La pieza tiene encajes. El .gcode.3mf de varios colores lo lamina OrcaSlicer, que no compensa los agujeros redondos como Bambu Studio: para imprimir, abre el .3mf en Bambu Studio y lamínalo ahí.",
-            en: "The part has fits. The multicolor .gcode.3mf is sliced by OrcaSlicer, which does not compensate round holes as Bambu Studio does: to print, open the .3mf in Bambu Studio and slice it there.",
+            es: "La pieza lleva soportes: quítalos con cuidado cuando termine la impresión.",
+            en: "The part has supports: remove them carefully when the print is done.",
         ));
     }
-    summary.warnings.push(profile_warning(&req.printer));
 
     if !source_is_job_model {
         stage.retire_previous_model(&layout, &req.source_3mf);
@@ -311,7 +283,7 @@ pub(crate) async fn convert_in_job(
         }
     }
     atomic_copy(&project, &stage.staged(&layout.project_3mf))?;
-    atomic_copy(&sliced, &stage.staged(&layout.gcode_3mf))?;
+    atomic_copy(&printable, &stage.staged(&layout.gcode_3mf))?;
     if stage.current(&layout.preview_png).is_none() {
         extract_plate_preview(&project, &stage.staged(&layout.preview_png))?;
     }
@@ -366,20 +338,6 @@ pub(crate) async fn convert_in_job(
 /// quedan más estrechos.
 const CIRCLE_COMPENSATION: &str = "enable_circle_compensation";
 
-/// Pasa a OrcaSlicer el sitio de la torre de purga del proyecto y cuánto se purga. Bambu Studio coloca el
-/// conjunto lejos de ella; con los valores de OrcaSlicer la torre puede quedar encima de las piezas, y cada
-/// cambio purga el 30 % de lo que calcula Bambu Studio y mezcla los colores.
-fn keep_prime_tower(project_3mf: &Path, orca_process: &Path) -> Result<(), CoreError> {
-    let settings = read_project_settings(&mut open_3mf(project_3mf)?)?;
-    let mut process = read_json_map(orca_process)?;
-    for key in ["wipe_tower_x", "wipe_tower_y", "flush_multiplier"] {
-        if let Some(value) = settings.get(key) {
-            process.insert(key.into(), value.clone());
-        }
-    }
-    write_json_map(orca_process, &process)
-}
-
 /// Texto para personas del fallo de un laminador, que solo da un código. Bambu Studio deja además su
 /// explicación en el `result.json` de `out_dir`.
 pub(crate) fn explain_exit_code(failure: SlicerError, label: &str, out_dir: &Path) -> SlicerError {
@@ -417,8 +375,8 @@ pub(crate) fn explain_exit_code(failure: SlicerError, label: &str, out_dir: &Pat
                 ),
             },
             tr!(
-                es: "Convierte otra vez. Si se repite, ejecuta 'cad2bambu doctor' para comprobar los laminadores.",
-                en: "Convert again. If it happens again, run 'cad2bambu doctor' to check the slicers.",
+                es: "Convierte otra vez. Si se repite, ejecuta 'cad2bambu doctor' para comprobar Bambu Studio.",
+                en: "Convert again. If it happens again, run 'cad2bambu doctor' to check Bambu Studio.",
             ),
         )
     };
@@ -442,8 +400,8 @@ fn explain_slicing_failure(failure: SlicerError, design: &[DesignBody]) -> CoreE
     }
 }
 
-/// El diseño llega entero y con sus piezas en su sitio, dentro de la cama. Bambu Studio y OrcaSlicer
-/// pueden dejar fuera un conjunto que no cabe y presentarlo como el de la primera placa.
+/// El diseño llega entero y con sus piezas en su sitio, dentro de la cama. Bambu Studio puede dejar
+/// fuera un conjunto que no cabe y presentarlo como el de la primera placa.
 fn require_design_on_bed(
     design: &[DesignBody],
     delivered: &Path,
@@ -468,7 +426,7 @@ fn require_single_plate(project_3mf: &Path) -> Result<(), CoreError> {
     )
 }
 
-/// OrcaSlicer también puede pasar piezas a otra placa: lamina solo la primera y termina con éxito.
+/// Al laminar solo se lee la primera placa, y el laminador termina con éxito aunque haya piezas en otra.
 fn require_every_piece_sliced(project_3mf: &Path, sliced_3mf: &Path) -> Result<(), CoreError> {
     let model_settings = read_zip_string(&mut open_3mf(project_3mf)?, MODEL_SETTINGS_ENTRY)?;
     let mut left_out = read_project_objects(&model_settings)?;
@@ -580,18 +538,8 @@ fn read_project_settings(zin: &mut ZipArchive<fs::File>) -> Result<Map<String, V
     })
 }
 
-fn normalize_bambu_multicolor_3mf(
-    src_3mf: &Path,
-    dst_3mf: &Path,
-    colors: &[String],
-    spec: &PrinterSpec,
-    design: &[DesignBody],
-) -> Result<(), CoreError> {
-    validate_filament_colors(colors)?;
-    let mut zin = open_3mf(src_3mf)?;
-    let mut settings = read_project_settings(&mut zin)?;
-    normalize_project_settings_map(&mut settings, colors, spec);
-    let settings = serde_json::to_string_pretty(&settings).map_err(|e| {
+fn write_project_settings(settings: &Map<String, Value>) -> Result<String, CoreError> {
+    serde_json::to_string_pretty(settings).map_err(|e| {
         CoreError::new(
             ErrorCode::ConfigError,
             tr!(
@@ -603,7 +551,49 @@ fn normalize_bambu_multicolor_3mf(
                 en: "Check the multicolor settings.",
             ),
         )
-    })?;
+    })
+}
+
+const CHANGED_SETTINGS: &str = "different_settings_to_system";
+
+/// `auto` solo los pone debajo de lo que no se sostiene. Se permiten con las piezas ya colocadas: si lo
+/// están antes, Bambu Studio reserva margen para ellos y rechaza diseños largos que no los llevan.
+fn allow_supports(src_3mf: &Path, dst_3mf: &Path, mut changed: Vec<&str>) -> Result<(), CoreError> {
+    let mut settings = read_project_settings(&mut open_3mf(src_3mf)?)?;
+    for (key, value) in [("enable_support", "1"), ("support_type", "tree(auto)")] {
+        settings.insert(key.into(), Value::String(value.into()));
+        changed.push(key);
+    }
+    // Al abrir el proyecto, la ventana de Bambu Studio devuelve a su valor de fábrica lo que cambia del
+    // perfil y no está en el primer texto de esta lista.
+    let mut lists = match settings.remove(CHANGED_SETTINGS) {
+        Some(Value::Array(lists)) if !lists.is_empty() => lists,
+        _ => vec![Value::Null],
+    };
+    lists[0] = Value::String(changed.join(";"));
+    settings.insert(CHANGED_SETTINGS.into(), Value::Array(lists));
+    let settings = write_project_settings(&settings)?;
+    rewrite_3mf(src_3mf, dst_3mf, &[], |name, bytes| {
+        Ok(Some(if name == PROJECT_SETTINGS_ENTRY {
+            settings.clone().into_bytes()
+        } else {
+            bytes
+        }))
+    })
+}
+
+fn normalize_bambu_multicolor_3mf(
+    src_3mf: &Path,
+    dst_3mf: &Path,
+    colors: &[String],
+    spec: &PrinterSpec,
+    design: &[DesignBody],
+) -> Result<(), CoreError> {
+    validate_filament_colors(colors)?;
+    let mut zin = open_3mf(src_3mf)?;
+    let mut settings = read_project_settings(&mut zin)?;
+    normalize_project_settings_map(&mut settings, colors, spec);
+    let settings = write_project_settings(&settings)?;
     let model_settings = assign_extruders_in_model_settings(
         &read_zip_string(&mut zin, MODEL_SETTINGS_ENTRY)?,
         design,
@@ -661,7 +651,7 @@ fn normalize_project_settings_map(
         .and_then(first_as_string)
         .unwrap_or_else(|| spec.filament_profile_name.clone());
 
-    let per_filament_keys: [(&str, &str); 17] = [
+    let per_filament_keys: [(&str, &str); 14] = [
         ("filament_nozzle_map", "1"),
         ("filament_volume_map", "0"),
         ("default_filament_profile", fallback_profile.as_str()),
@@ -676,12 +666,15 @@ fn normalize_project_settings_map(
         ("filament_retract_length_toolchange", "nil"),
         ("filament_retract_restart_extra_toolchange", "nil"),
         ("filament_settings_id", fallback_profile.as_str()),
-        ("filament_ids", "GFA00"),
-        ("filament_type", "PLA"),
-        ("filament_vendor", "Bambu Lab"),
     ];
+    // Dicen qué material es: sin el dato no se inventa.
+    let material_keys = ["filament_ids", "filament_type", "filament_vendor"]
+        .into_iter()
+        .filter(|key| settings.contains_key(*key))
+        .map(|key| (key, ""))
+        .collect::<Vec<_>>();
 
-    for (key, fallback) in per_filament_keys {
+    for (key, fallback) in per_filament_keys.into_iter().chain(material_keys) {
         let normalized = normalize_string_list(settings.get(key), n, fallback);
         settings.insert(
             key.into(),
@@ -912,100 +905,8 @@ fn into_utf8(writer: Writer<Cursor<Vec<u8>>>, entry: &str) -> Result<String, Cor
     })
 }
 
-/// Entrada de OrcaSlicer a partir del proyecto de Bambu Studio ya coloreado y colocado. Se quitan los
-/// metadatos de Bambu porque Orca rechaza con -24 los proyectos de una versión más nueva.
-pub fn prepare_orca_input_3mf(project_3mf: &Path, dst_3mf: &Path) -> Result<(), CoreError> {
-    let model_settings = read_zip_string(&mut open_3mf(project_3mf)?, MODEL_SETTINGS_ENTRY)?;
-    let objects = read_project_objects(&model_settings)?;
-    if objects.is_empty() {
-        return Err(CoreError::new(
-            ErrorCode::ValidationFailed,
-            tr!(
-                es: "El proyecto de Bambu Studio no contiene piezas para laminar.",
-                en: "The Bambu Studio project has no parts to slice.",
-            ),
-            tr!(
-                es: "Exporta un .3mf con al menos un objeto sólido.",
-                en: "Export a .3mf with at least one solid object.",
-            ),
-        ));
-    }
-    let orca_settings = orca_model_settings(&objects);
-    rewrite_3mf(
-        project_3mf,
-        dst_3mf,
-        &[(MODEL_SETTINGS_ENTRY, &orca_settings)],
-        |name, bytes| match name {
-            PACKAGE_RELS_ENTRY => Ok(Some(MODEL_ONLY_RELS.into())),
-            ROOT_MODEL_ENTRY => strip_model_metadata(&bytes).map(Some),
-            _ if name.starts_with("Metadata/") => Ok(None),
-            _ => Ok(Some(bytes)),
-        },
-    )
-}
-
-fn orca_model_settings(objects: &[ProjectObject]) -> String {
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
-    for object in objects {
-        xml.push_str(&format!(
-            "  <object id=\"{}\" auto_drop=\"1\">\n    <metadata key=\"name\" value=\"{}\"/>\n    <metadata key=\"extruder\" value=\"{}\"/>\n",
-            escape_xml_attr(&object.id),
-            escape_xml_attr(&object.name),
-            object.extruder.unwrap_or(1)
-        ));
-        for part in &object.parts {
-            xml.push_str(&format!(
-                "    <part id=\"{}\" subtype=\"normal_part\">\n      <metadata key=\"name\" value=\"{}\"/>\n      <metadata key=\"extruder\" value=\"{}\"/>\n    </part>\n",
-                escape_xml_attr(&part.id),
-                escape_xml_attr(&part.name),
-                part.extruder.or(object.extruder).unwrap_or(1)
-            ));
-        }
-        xml.push_str("  </object>\n");
-    }
-    xml.push_str("  <plate>\n    <metadata key=\"plater_id\" value=\"1\"/>\n");
-    for (index, object) in objects.iter().enumerate() {
-        xml.push_str(&format!(
-            "    <model_instance>\n      <metadata key=\"object_id\" value=\"{}\"/>\n      <metadata key=\"instance_id\" value=\"0\"/>\n      <metadata key=\"identify_id\" value=\"{}\"/>\n    </model_instance>\n",
-            escape_xml_attr(&object.id),
-            101 + index
-        ));
-    }
-    xml.push_str("  </plate>\n</config>\n");
-    xml
-}
-
-fn strip_model_metadata(model: &[u8]) -> Result<Vec<u8>, CoreError> {
-    let text = std::str::from_utf8(model).map_err(|e| {
-        CoreError::new(
-            ErrorCode::ArchiveError,
-            tr!(
-                es: "{ROOT_MODEL_ENTRY} no está en UTF-8: {e}",
-                en: "{ROOT_MODEL_ENTRY} is not UTF-8: {e}",
-            ),
-            tr!(es: "Vuelve a generar el archivo 3MF.", en: "Generate the 3MF file again."),
-        )
-    })?;
-    let mut reader = Reader::from_str(text);
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
-    let mut buf = Vec::new();
-    let mut skipping = false;
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if e.name().as_ref() == "metadata" => skipping = true,
-            Ok(Event::End(ref e)) if e.name().as_ref() == "metadata" => skipping = false,
-            Ok(Event::Empty(ref e)) if e.name().as_ref() == "metadata" => {}
-            Ok(Event::Eof) => return into_utf8(writer, ROOT_MODEL_ENTRY).map(String::into_bytes),
-            Ok(event) if !skipping => writer.write_event(event).map_err(xml_err)?,
-            Ok(_) => {}
-            Err(e) => return Err(invalid_xml(ROOT_MODEL_ENTRY, &e)),
-        }
-        buf.clear();
-    }
-}
-
-/// Escribe en el laminado para qué impresora y qué filamentos es. Por línea de comandos los laminadores
-/// lo dejan vacío o a medias, y Bambu Studio lo exige para enviar el archivo a la impresora.
+/// Escribe en el laminado para qué impresora y qué filamentos es. Por línea de comandos Bambu Studio lo
+/// deja vacío o a medias, y su ventana lo exige para enviar el archivo a la impresora.
 fn identify_printer_and_filaments(
     sliced: &Path,
     dst: &Path,
@@ -1024,6 +925,48 @@ fn identify_printer_and_filaments(
     Ok(dst.to_path_buf())
 }
 
+/// Quita del laminado el modelo editable. Si lo lleva, la ventana de Bambu Studio lo abre como un proyecto
+/// y pide laminarlo otra vez; sin él, muestra lo laminado y deja imprimir. Es lo mismo que guarda Bambu
+/// Studio al exportar solo la placa laminada, hecho aquí sobre el archivo que ya pasó las comprobaciones.
+fn keep_only_the_slice(sliced: &Path, dst: &Path) -> Result<(), CoreError> {
+    rewrite_3mf(sliced, dst, &[], |name, bytes| match name {
+        ROOT_MODEL_ENTRY => without_elements(&bytes, name, &["object", "item"]).map(Some),
+        MODEL_SETTINGS_ENTRY => {
+            without_elements(&bytes, name, &["object", "model_instance", "assemble"]).map(Some)
+        }
+        _ if name.starts_with("3D/") => Ok(None),
+        _ => Ok(Some(bytes)),
+    })
+}
+
+fn without_elements(xml: &[u8], entry: &str, names: &[&str]) -> Result<Vec<u8>, CoreError> {
+    let text = std::str::from_utf8(xml).map_err(|e| {
+        CoreError::new(
+            ErrorCode::ArchiveError,
+            tr!(es: "{entry} no está en UTF-8: {e}", en: "{entry} is not UTF-8: {e}"),
+            tr!(es: "Vuelve a generar el archivo 3MF.", en: "Generate the 3MF file again."),
+        )
+    })?;
+    let mut reader = Reader::from_str(text);
+    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut buf = Vec::new();
+    let mut inside = 0usize;
+    loop {
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(|e| invalid_xml(entry, &e))?;
+        match event {
+            Event::Eof => return into_utf8(writer, entry).map(String::into_bytes),
+            Event::Start(ref e) if inside > 0 || names.contains(&e.name().as_ref()) => inside += 1,
+            Event::End(_) if inside > 0 => inside -= 1,
+            Event::Empty(ref e) if names.contains(&e.name().as_ref()) => {}
+            _ if inside > 0 => {}
+            event => writer.write_event(event).map_err(xml_err)?,
+        }
+        buf.clear();
+    }
+}
+
 fn fill_slice_info(xml: &str, ids: &BambuIds, filament_count: usize) -> Result<String, CoreError> {
     // La P2S tiene una sola boquilla: todos los filamentos pedidos van a la 1.
     let nozzle_of_each = vec!["1"; filament_count].join(" ");
@@ -1039,6 +982,9 @@ fn fill_slice_info(xml: &str, ids: &BambuIds, filament_count: usize) -> Result<S
                 "metadata" => match xml_attr(e, "key")?.as_deref() {
                     Some("printer_model_id") => Some(("value", ids.printer_model.as_deref())),
                     Some("filament_maps") => Some(("value", Some(nozzle_of_each.as_str()))),
+                    // Por línea de comandos Bambu Studio no lo calcula: escribe 0 o el número que hubiera
+                    // en memoria.
+                    Some("first_layer_time") => Some(("value", Some("0"))),
                     _ => None,
                 },
                 "filament" => Some(("tray_info_idx", ids.filament.as_deref())),
@@ -1083,7 +1029,7 @@ pub fn parse_slice_summary(gcode_3mf_path: &Path) -> Result<SliceSummary, CoreEr
     Ok(read_slice(gcode_3mf_path)?.summary)
 }
 
-/// Los laminadores avisan con una clave interna, no con un texto.
+/// Bambu Studio avisa con una clave interna, no con un texto.
 fn explain_slicer_warning(key: &str) -> String {
     match key {
         "bed_temperature_too_high_than_filament" => tr!(
@@ -1099,13 +1045,10 @@ fn explain_slicer_warning(key: &str) -> String {
 
 /// Lo que todo laminado da por supuesto y la persona no ve en el archivo.
 fn profile_warning(printer: &PrinterSpec) -> String {
-    let profile = printer.filament_profile_name.as_str();
-    let material = profile
-        .split_once(" @")
-        .map_or(profile, |(material, _)| material);
+    let material = printer.material();
     tr!(
-        es: "Laminado para {material} y sin soportes. Si usas otro material o hay partes que sobresalen sin nada debajo, abre el proyecto .3mf en Bambu Studio, cámbialo y lamina otra vez.",
-        en: "Sliced for {material} and without supports. If you use another material, or some parts stick out with nothing under them, open the .3mf project in Bambu Studio, change it and slice again.",
+        es: "Laminado para {material}. Para imprimir con otro material, pide que se lamine con ese.",
+        en: "Sliced for {material}. To print with another material, ask for it to be sliced with that one.",
     )
 }
 
@@ -1153,6 +1096,7 @@ struct SliceReading {
     used_filaments: Vec<usize>,
     /// Falta el código de la impresora o el de algún filamento.
     unidentified: bool,
+    has_supports: bool,
 }
 
 fn parse_amount(text: Option<String>) -> Option<f64> {
@@ -1168,6 +1112,7 @@ fn parse_slice_info_xml(xml: &str) -> Result<SliceReading, CoreError> {
     let mut unreadable = Vec::new();
     let mut used_filaments = Vec::new();
     let mut unidentified = false;
+    let mut has_supports = false;
     let mut printer_model_id = String::new();
     let mut filament_maps = String::new();
     let mut filaments = Vec::new();
@@ -1195,6 +1140,8 @@ fn parse_slice_info_xml(xml: &str) -> Result<SliceReading, CoreError> {
                     let hex_color = xml_attr(e, "color")?.unwrap_or_default();
                     let code = xml_attr(e, "tray_info_idx")?.unwrap_or_default();
                     unidentified |= code.trim().is_empty();
+                    // `support_used` solo dice que estaban permitidos.
+                    has_supports |= xml_attr(e, "used_for_support")?.as_deref() == Some("true");
                     let used_grams = parse_amount(xml_attr(e, "used_g")?);
                     let used_meters = parse_amount(xml_attr(e, "used_m")?);
                     if used_grams.is_none() || used_meters.is_none() {
@@ -1268,6 +1215,7 @@ fn parse_slice_info_xml(xml: &str) -> Result<SliceReading, CoreError> {
         },
         unreadable,
         used_filaments,
+        has_supports,
     })
 }
 
@@ -1311,7 +1259,7 @@ fn extract_plate_preview(project_3mf: &Path, preview_png: &Path) -> Result<(), C
     write_atomic(preview_png, |out| out.write_all(&bytes).map_err(io_err))
 }
 
-/// Los dos laminadores comparten contrato: exportan `export_name` dentro de `out_dir`.
+/// Bambu Studio exporta `export_name` dentro de `out_dir`.
 async fn run_slicer(
     exe: &Path,
     options: &[String],
@@ -1539,6 +1487,53 @@ mod tests {
         );
     }
 
+    /// Lo que escribe Bambu Studio cuando no lo calcula.
+    #[test]
+    fn a_first_layer_time_read_from_garbage_is_not_delivered() {
+        let ids = BambuIds {
+            printer_model: None,
+            filament: None,
+        };
+        let xml = r#"<config><metadata key="first_layer_time" value="17406484905611381119647744.000000"/><metadata key="prediction" value="4917"/></config>"#;
+        assert_eq!(
+            fill_slice_info(xml, &ids, 1).unwrap(),
+            r#"<config><metadata key="first_layer_time" value="0"/><metadata key="prediction" value="4917"/></config>"#
+        );
+    }
+
+    /// La forma es la de `bambu-studio --min-save`, que su ventana abre lista para imprimir.
+    #[test]
+    fn the_delivered_slice_carries_no_editable_model() {
+        let tmp = TempDir::new().unwrap();
+        let [full, slim] = ["full.3mf", "slim.3mf"].map(|name| tmp.path().join(name));
+        let model = r#"<model><metadata name="Title">a &amp; ñ</metadata><resources><object id="3"><components><component objectid="1"/></components></object><object id="4"/></resources><build p:UUID="2c"><item objectid="3"/></build></model>"#;
+        let settings = r#"<config><object id="3"><metadata key="name" value="a"/><part id="1"><metadata key="extruder" value="1"/></part></object><plate><metadata key="gcode_file" value="Metadata/plate_1.gcode"/><model_instance><metadata key="object_id" value="3"/></model_instance></plate><assemble></assemble></config>"#;
+        write_zip(
+            &full,
+            &[
+                (ROOT_MODEL_ENTRY, model.as_bytes()),
+                ("3D/_rels/3dmodel.model.rels", b"<Relationships/>"),
+                ("3D/Objects/object_1.model", b"<model/>"),
+                (MODEL_SETTINGS_ENTRY, settings.as_bytes()),
+                (PLATE_GCODE_ENTRY, b"G28"),
+            ],
+        );
+        keep_only_the_slice(&full, &slim).unwrap();
+        let expected = [
+            (
+                ROOT_MODEL_ENTRY,
+                r#"<model><metadata name="Title">a &amp; ñ</metadata><resources></resources><build p:UUID="2c"></build></model>"#,
+            ),
+            (
+                MODEL_SETTINGS_ENTRY,
+                r#"<config><plate><metadata key="gcode_file" value="Metadata/plate_1.gcode"/></plate></config>"#,
+            ),
+            (PLATE_GCODE_ENTRY, "G28"),
+        ]
+        .map(|(name, text)| (name.to_string(), text.as_bytes().to_vec()));
+        assert_eq!(entries(&slim), expected);
+    }
+
     #[test]
     fn validates_layer_height_bounds() {
         assert!(validate_layer_height(None, 0.4).is_ok());
@@ -1560,44 +1555,20 @@ mod tests {
     }
 
     #[test]
-    fn project_and_orca_input_give_each_piece_the_filament_of_its_color() {
+    fn the_project_gives_each_piece_the_filament_of_its_color() {
         let tmp = TempDir::new().unwrap();
-        let [source, raw, project, orca] =
-            ["m.3mf", "raw.3mf", "p.3mf", "o.3mf"].map(|name| tmp.path().join(name));
+        let [source, raw, project] =
+            ["m.3mf", "raw.3mf", "p.3mf"].map(|name| tmp.path().join(name));
         write_source(&source);
         let design = design_of(&source, &colors()).unwrap();
         write_bambu_project(&raw, &design, "conjunto");
 
         let spec = PrinterSpec::bambu_p2s_default();
         normalize_bambu_multicolor_3mf(&raw, &project, &colors(), &spec, &design).unwrap();
-        prepare_orca_input_3mf(&project, &orca).unwrap();
 
         let expected = [("tapón ñ", 2), ("cajón & 日本", 2), ("base", 1)]
             .map(|(name, extruder)| (name.to_string(), Some(extruder)));
         assert_eq!(extruder_by_part(&project), expected);
-        assert_eq!(extruder_by_part(&orca), expected);
-    }
-
-    #[test]
-    fn orca_input_carries_nothing_of_the_bambu_project() {
-        let tmp = TempDir::new().unwrap();
-        let [source, project, orca] = ["m.3mf", "p.3mf", "o.3mf"].map(|name| tmp.path().join(name));
-        write_source(&source);
-        let design = design_of(&source, &colors()).unwrap();
-        write_bambu_project(&project, &design, "conjunto");
-        prepare_orca_input_3mf(&project, &orca).unwrap();
-
-        let mut zip = open_3mf(&orca).unwrap();
-        let names: Vec<String> = (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
-            .collect();
-        assert_eq!(
-            names,
-            [PACKAGE_RELS_ENTRY, ROOT_MODEL_ENTRY, MODEL_SETTINGS_ENTRY]
-        );
-        let model = read_zip_string(&mut zip, ROOT_MODEL_ENTRY).unwrap();
-        assert!(!model.contains("Bambu"), "{model}");
-        assert!(model.contains("<components>"), "{model}");
     }
 
     #[test]
@@ -1632,13 +1603,14 @@ mod tests {
             "filament_retract_length_toolchange",
             "filament_retract_restart_extra_toolchange",
             "filament_settings_id",
-            "filament_ids",
-            "filament_type",
-            "filament_vendor",
         ] {
             let values = settings[key].as_array().unwrap();
             assert_eq!(values.len(), 2, "{key}");
             assert!(values.iter().all(Value::is_string), "{key}");
+        }
+        // Lo que el proyecto no dice del material no se inventa.
+        for key in ["filament_ids", "filament_type", "filament_vendor"] {
+            assert!(!settings.contains_key(key), "{key}");
         }
     }
 
@@ -1753,13 +1725,13 @@ mod tests {
                     "La cama caliente puede ablandar el filamento y atascar la boquilla: mantén la impresora ventilada, por ejemplo con la puerta abierta.",
                     "2 colores y 2 cambios de filamento: al enviar la impresión, comprueba que cada color salga de la ranura del AMS donde lo cargaste. El peso ya incluye el plástico que se purga en cada cambio.",
                     "cad2bambu no revisó este modelo al construirlo. El laminador pudo girarlo o bajarlo a la cama: compara la placa con tu diseño en Bambu Studio.",
-                    "Laminado para Bambu PLA Basic y sin soportes. Si usas otro material o hay partes que sobresalen sin nada debajo, abre el proyecto .3mf en Bambu Studio, cámbialo y lamina otra vez.",
+                    "Laminado para Bambu PLA Basic. Para imprimir con otro material, pide que se lamine con ese.",
                 ],
                 Language::En => [
                     "The hot bed can soften the filament and clog the nozzle: keep the printer ventilated, for example with the front door open.",
                     "2 colors and 2 filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it. The weight already includes the plastic purged at each change.",
                     "cad2bambu did not check this model when it was built. The slicer may have turned it or lowered it to the bed: compare the plate with your design in Bambu Studio.",
-                    "Sliced for Bambu PLA Basic and without supports. If you use another material, or some parts stick out with nothing under them, open the .3mf project in Bambu Studio, change it and slice again.",
+                    "Sliced for Bambu PLA Basic. To print with another material, ask for it to be sliced with that one.",
                 ],
             }
         };
@@ -1844,6 +1816,33 @@ mod tests {
         assert!(used("0.00", "0.00").is_empty());
     }
 
+    #[tokio::test]
+    async fn supports_are_told_only_when_the_slice_has_them() {
+        for (attribute, told) in [("true", true), ("false", false)] {
+            let _language = use_in_this_thread(Language::Es);
+            let mut studio = FakeStudio::new();
+            studio.filament_colors = colors();
+            studio.second_filament_grams = if told {
+                r#"10.42" used_for_support="true"#
+            } else {
+                r#"10.42" used_for_support="false"#
+            };
+            let source = studio.root.path().join("origen.3mf");
+            write_source(&source);
+            let done = studio.convert(&source, "pieza").await.unwrap();
+            let warnings = done.summary.warnings;
+            let count = warnings.iter().filter(|w| w.contains("lleva soportes"));
+            assert_eq!(
+                count.count(),
+                usize::from(told),
+                "{attribute}: {warnings:?}"
+            );
+        }
+        // Permitirlos no es ponerlos.
+        let allowed = r#"<metadata key="support_used" value="true"/>"#;
+        assert!(!parse_slice_info_xml(allowed).unwrap().has_supports);
+    }
+
     /// Lo que puede salir mal en un laminador que termina con éxito.
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Defect {
@@ -1859,8 +1858,7 @@ mod tests {
 
     /// Bambu Studio de mentira: guarda la primera entrada en `received.3mf` y entrega los archivos que se
     /// dejen en su carpeta `out`, salvo el que ya le den hecho. Como el real, sale con -3 si la entrada no
-    /// existe vista desde su carpeta de trabajo. Al laminar guarda el proceso que recibe OrcaSlicer y
-    /// ejecuta `slice_fails.cmd`, si está.
+    /// existe vista desde su carpeta de trabajo. Al laminar ejecuta `slice_fails.cmd`, si está.
     struct FakeStudio {
         root: TempDir,
         toolchain: ToolchainPaths,
@@ -1885,7 +1883,6 @@ mod tests {
                  echo %*>>\"%~dp0log\"\r\n\
                  for %%A in (%*) do set \"last=%%~A\"\r\n\
                  for %%A in (%*) do (for /f \"delims==\" %%B in (\"%%~A\") do if \"%%B\"==\"--slice\" set slicing=1)\r\n\
-                 if defined slicing if exist ..\\orca_profiles copy /y ..\\orca_profiles\\process.json \"%~dp0process.json\" >nul\r\n\
                  if defined slicing if exist \"%~dp0slice_fails.cmd\" \"%~dp0slice_fails.cmd\"\r\n\
                  if exist ..\\bambu_profiles copy /y ..\\bambu_profiles\\process.json \"%~dp0bambu_process.json\" >nul\r\n\
                  if not exist \"%last%\" exit /b -3\r\n\
@@ -1898,7 +1895,7 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let script = "#!/bin/sh\nhere=$(dirname \"$0\")\necho \"$@\" >> \"$here/log\"\nfor last; do :; done\n[ -f \"$last\" ] || exit 253\nif [ -d ../orca_profiles ]; then cp ../orca_profiles/process.json \"$here/\"; fi\ncp ../bambu_profiles/process.json \"$here/bambu_process.json\"\n[ -f \"$here/received.3mf\" ] || cp \"$last\" \"$here/received.3mf\"\ncp \"$here\"/out/* .\nif [ -f \"$(basename \"$last\")\" ]; then cp \"$last\" . || :; fi\n";
+                let script = "#!/bin/sh\nhere=$(dirname \"$0\")\necho \"$@\" >> \"$here/log\"\nfor last; do :; done\n[ -f \"$last\" ] || exit 253\ncp ../bambu_profiles/process.json \"$here/bambu_process.json\"\n[ -f \"$here/received.3mf\" ] || cp \"$last\" \"$here/received.3mf\"\ncp \"$here\"/out/* .\nif [ -f \"$(basename \"$last\")\" ]; then cp \"$last\" . || :; fi\n";
                 fs::write(&exe, script).unwrap();
                 fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
             }
@@ -1924,11 +1921,9 @@ mod tests {
                 uv_tool_dir: None,
                 uv_cache_dir: None,
                 uv_tool_bin_dir: None,
-                bambu_studio_exe: exe.clone(),
+                bambu_studio_exe: exe,
                 bambu_profiles_dir: root.path().join("BBL"),
-                orca_slicer_exe: exe,
             };
-            fs::write(root.path().join("out").join("tpl.json"), "{}").unwrap();
             Self {
                 root,
                 toolchain,
@@ -2266,6 +2261,11 @@ mod tests {
             assert_eq!(before.len(), after.len());
             for ((name, before), (same, after)) in before.iter().zip(after) {
                 assert_eq!(*name, same);
+                if [ROOT_MODEL_ENTRY, MODEL_SETTINGS_ENTRY].contains(&name.as_str()) {
+                    let after = String::from_utf8(after).unwrap();
+                    assert!(!after.contains("<object"), "{name}: {after}");
+                    continue;
+                }
                 if name != SLICE_INFO_ENTRY {
                     assert_eq!(*before, after, "{name}");
                     continue;
@@ -2303,20 +2303,6 @@ mod tests {
             .map(|line| line.contains("--load-settings"))
             .collect();
         assert_eq!(arranged, [true, false], "{log}");
-    }
-
-    #[tokio::test]
-    async fn orca_purges_as_much_as_the_project_and_in_the_same_place() {
-        let mut studio = FakeStudio::new();
-        studio.filament_colors = colors();
-        let source = studio.root.path().join("origen.3mf");
-        write_source(&source);
-        studio.convert(&source, "pieza").await.unwrap();
-
-        let process = read_json_map(&studio.root.path().join("process.json")).unwrap();
-        assert_eq!(process["wipe_tower_x"], json!(["164.864"]));
-        assert_eq!(process["wipe_tower_y"], json!(["217.697"]));
-        assert_eq!(process["flush_multiplier"], json!(["1"]));
     }
 
     #[tokio::test]
@@ -2363,18 +2349,8 @@ mod tests {
     #[tokio::test]
     async fn a_slicing_failure_says_what_happened_and_what_to_do() {
         let why = r#"echo {"error_string": "Bad preset."}>result.json"#;
-        for (filament_colors, es, en) in [
-            (
-                vec![COLORS[0].to_string()],
-                "Bambu Studio (laminado 1 color)",
-                "Bambu Studio (single-color slicing)",
-            ),
-            (
-                colors(),
-                "OrcaSlicer (laminado multicolor)",
-                "OrcaSlicer (multicolor slicing)",
-            ),
-        ] {
+        let (es, en) = ("Bambu Studio (laminado)", "Bambu Studio (slicing)");
+        for filament_colors in [vec![COLORS[0].to_string()], colors()] {
             let mut studio = FakeStudio::new();
             studio.filament_colors = filament_colors;
             let source = studio.root.path().join("origen.3mf");
@@ -2437,15 +2413,9 @@ mod tests {
         fs::write(&broken, "@exit /b -5\r\n").unwrap();
         let _language = use_in_this_thread(Language::En);
 
-        let works = std::mem::replace(&mut studio.toolchain.orca_slicer_exe, broken.clone());
-        let err = studio.convert(&source, "pieza").await.unwrap_err();
-        let failed = "failed (code -5).";
-        assert_eq!(err.message, format!("OrcaSlicer (key template) {failed}"));
-
-        studio.toolchain.orca_slicer_exe = works;
         studio.toolchain.bambu_studio_exe = broken;
         let err = studio.convert(&source, "pieza").await.unwrap_err();
-        assert_eq!(err.message, format!("Bambu Studio (3MF project) {failed}"));
+        assert_eq!(err.message, "Bambu Studio (3MF project) failed (code -5).");
     }
 
     #[tokio::test]
@@ -2500,7 +2470,7 @@ mod tests {
         let model = format!(
             r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>{objects}</resources><build>{items}</build></model>"#
         );
-        write_zip(path, &[(ROOT_MODEL_ENTRY, model.as_bytes())]);
+        write_package(path, &model);
     }
 
     fn distinct_colors(count: usize) -> Vec<String> {
@@ -2626,7 +2596,7 @@ mod tests {
         write_source(&source);
         let beside = studio.root.path().join("validation.json");
         let job_dir = studio.root.path().join("Diseños de prueba/pieza");
-        let overhang = "Voladizo de 0°: activa los soportes en Bambu Studio.".to_string();
+        let overhang = "Voladizo de 0°: puede necesitar soportes.".to_string();
         let findings = std::slice::from_ref(&overhang);
 
         ModelVerdict::new(&source, false, findings, None)
@@ -2687,11 +2657,10 @@ mod tests {
 
     #[tokio::test]
     async fn round_holes_are_compensated_only_in_a_part_with_fits() {
-        let _language = use_in_this_thread(Language::Es);
-        for (has_fits, filament_colors, told) in [
-            (false, colors(), 0),
-            (true, colors(), 1),
-            (true, vec![COLORS[0].to_string()], 0),
+        for (has_fits, filament_colors) in [
+            (false, colors()),
+            (true, colors()),
+            (true, vec![COLORS[0].to_string()]),
         ] {
             let mut studio = FakeStudio::new();
             studio.filament_colors = filament_colors;
@@ -2703,12 +2672,13 @@ mod tests {
             let process = read_json_map(&studio.root.path().join("bambu_process.json")).unwrap();
             let compensation = process.get(CIRCLE_COMPENSATION).and_then(Value::as_str);
             assert_eq!(compensation, has_fits.then_some("1"));
-            let warnings = done.summary.warnings;
-            let about_fits = warnings
-                .iter()
-                .filter(|w| w.starts_with("La pieza tiene encajes"));
-            assert_eq!(about_fits.count(), told, "{warnings:?}");
-
+            let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
+            let kept = if has_fits {
+                "enable_circle_compensation;enable_support;support_type"
+            } else {
+                "enable_support;support_type"
+            };
+            assert_eq!(project[CHANGED_SETTINGS][0], kept);
             // El modelo entregado conserva el dato para la próxima conversión.
             let beside = done.project_3mf.with_file_name("validation.json");
             let kept: ModelVerdict = serde_json::from_slice(&fs::read(beside).unwrap()).unwrap();
@@ -2801,7 +2771,7 @@ mod tests {
         walls
     }
 
-    /// 3MF que aceptan los laminadores reales.
+    /// 3MF que acepta Bambu Studio real.
     fn write_package(path: &Path, model: &str) {
         let types = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>"#;
         write_zip(
@@ -2829,7 +2799,7 @@ mod tests {
 
     /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
     #[tokio::test]
-    #[ignore = "lamina con Bambu Studio y OrcaSlicer reales"]
+    #[ignore = "lamina con Bambu Studio real"]
     async fn the_real_slicers_print_every_part_where_the_design_puts_it() {
         let toolchain = ToolchainPaths::discover().unwrap();
         let tmp = TempDir::new().unwrap();
@@ -2894,7 +2864,107 @@ mod tests {
 
     /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
     #[tokio::test]
-    #[ignore = "lamina con Bambu Studio y OrcaSlicer reales"]
+    #[ignore = "lamina con Bambu Studio real"]
+    async fn the_real_slicers_add_supports_only_where_they_are_needed() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover().unwrap();
+        let tmp = TempDir::new().unwrap();
+        // Un techo de 40 mm sobre una columna de 10 mm, o sobre una base de su mismo tamaño.
+        for (name, base, at, needed) in [
+            ("mesa", [10.0, 10.0, 15.0], "15 5 0", true),
+            ("bloque", [40.0, 20.0, 15.0], "0 0 0", false),
+        ] {
+            let source = tmp.path().join(format!("{name}.cad.3mf"));
+            let model = format!(
+                r##"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>
+<basematerials id="1"><base name="a" displaycolor="#4A6FA5FF"/><base name="n" displaycolor="#D9822BFF"/></basematerials>
+<object id="2" type="model" name="base" pid="1" pindex="0">{}</object>
+<object id="3" type="model" name="techo" pid="1" pindex="1">{}</object>
+</resources><build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 {at}"/><item objectid="3" transform="1 0 0 0 1 0 0 0 1 0 0 15"/></build></model>"##,
+                box_xml(base),
+                box_xml([40.0, 20.0, 3.0]),
+            );
+            write_package(&source, &model);
+            for filament_colors in [colors(), vec![COLORS[0].to_string()]] {
+                let mut req = real_request(&source, filament_colors);
+                req.output_dir = tmp
+                    .path()
+                    .join(name)
+                    .join(req.filament_colors.len().to_string());
+                let config = tmp.path().join("config.json");
+                let done = convert_with_config(&toolchain, &req, Some(&config))
+                    .await
+                    .unwrap();
+                let mut zin = open_3mf(&done.sliced_gcode_3mf).unwrap();
+                let gcode = read_zip_string(&mut zin, PLATE_GCODE_ENTRY).unwrap();
+                assert_eq!(gcode.contains("; FEATURE: Support"), needed, "{name}");
+                let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap());
+                let changed = project.unwrap()[CHANGED_SETTINGS][0].clone();
+                assert_eq!(changed, "enable_support;support_type");
+                let warnings = &done.summary.warnings;
+                let told = warnings.iter().any(|w| w.contains("lleva soportes"));
+                assert_eq!(told, needed, "{name}: {warnings:?}");
+            }
+        }
+    }
+
+    /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
+    #[tokio::test]
+    #[ignore = "lamina con Bambu Studio real"]
+    async fn the_real_slices_use_the_profile_of_each_material() {
+        let toolchain = ToolchainPaths::discover().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("dos.cad.3mf");
+        let config = tmp.path().join("config.json");
+        write_one_part_per_color(&source, 2);
+        let slice = async |material: &str, count: usize| {
+            let printer = match PrinterSpec::bambu_p2s(Some(material), count) {
+                Ok(printer) => printer,
+                Err(err) => {
+                    assert!(material.contains("TPU") && count > 1, "{err}");
+                    return;
+                }
+            };
+            let mut req = real_request(&source, distinct_colors(2)[..count].to_vec());
+            req.output_dir = tmp.path().join(format!("{material} {count}"));
+            req.printer = printer;
+            let done = convert_with_config(&toolchain, &req, Some(&config)).await;
+            let done = done.unwrap_or_else(|err| panic!("{material} en {count}: {err}"));
+
+            let out = tmp.path().join(format!("perfil de {material} {count}"));
+            let profiles = &toolchain.bambu_profiles_dir;
+            let profile =
+                flatten_bambu_profiles(profiles, &req.printer, &req.filament_colors, &out);
+            let profile = read_json_map(&profile.unwrap().filament_jsons[0]).unwrap();
+            let first = |key: &str| crate::profiles::first_text(&profile[key]).unwrap();
+            let mut sliced = open_3mf(&done.sliced_gcode_3mf).unwrap();
+            let slice_info = read_zip_string(&mut sliced, SLICE_INFO_ENTRY).unwrap();
+            let gcode = read_zip_string(&mut sliced, PLATE_GCODE_ENTRY).unwrap();
+            for (key, value) in [
+                ("tray_info_idx", first("filament_id")),
+                ("type", first("filament_type")),
+            ] {
+                let said = slice_info.matches(&format!(r#" {key}="{value}""#)).count();
+                assert_eq!(said, count, "{material}: {slice_info}");
+            }
+            let hot = format!("; nozzle_temperature = {}", first("nozzle_temperature"));
+            assert!(gcode.contains(&hot), "{material}: {hot}");
+            let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
+            for key in ["filament_type", "filament_vendor"] {
+                let expected = vec![first(key); count];
+                assert_eq!(project[key], json!(expected), "{material}");
+            }
+        };
+        // De cuatro en cuatro, para no ocupar toda la PC.
+        for group in crate::MATERIALS.chunks(2) {
+            let [a, b] = group else { unreachable!() };
+            tokio::join!(slice(a, 1), slice(a, 2), slice(b, 1), slice(b, 2));
+        }
+    }
+
+    /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
+    #[tokio::test]
+    #[ignore = "lamina con Bambu Studio real"]
     async fn the_real_slices_purge_and_identify_themselves_as_bambu_studio_does() {
         let toolchain = ToolchainPaths::discover().unwrap();
         let tmp = TempDir::new().unwrap();
@@ -2995,46 +3065,50 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let source = tmp.path().join("anillo.cad.3mf");
         let model = format!(
-            r##"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><basematerials id="1"><base name="a" displaycolor="#4A6FA5FF"/></basematerials><object id="2" type="model" name="anillo" pid="1" pindex="0">{}</object></resources><build><item objectid="2"/></build></model>"##,
+            r##"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><basematerials id="1"><base name="a" displaycolor="#4A6FA5FF"/><base name="n" displaycolor="#D9822BFF"/></basematerials><object id="2" type="model" name="anillo" pid="1" pindex="0">{}</object><object id="3" type="model" name="tapa" pid="1" pindex="1">{}</object></resources><build><item objectid="2"/><item objectid="3" transform="1 0 0 0 1 0 0 0 1 0 0 3"/></build></model>"##,
+            ring_xml(),
             ring_xml()
         );
         write_package(&source, &model);
-        let mut diameters = Vec::new();
-        for has_fits in [false, true] {
-            save_verdict(&source, has_fits);
-            let req = real_request(&source, vec![COLORS[0].to_string()]);
-            let config = tmp.path().join("config.json");
-            let done = convert_with_config(&toolchain, &req, Some(&config))
-                .await
-                .unwrap();
-            let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
-            let expected = if has_fits { "1" } else { "0" };
-            assert_eq!(project[CIRCLE_COMPENSATION], expected);
+        for filament_colors in [colors(), vec![COLORS[0].to_string()]] {
+            let mut diameters = Vec::new();
+            for has_fits in [false, true] {
+                save_verdict(&source, has_fits);
+                let req = real_request(&source, filament_colors.clone());
+                let config = tmp.path().join("config.json");
+                let done = convert_with_config(&toolchain, &req, Some(&config))
+                    .await
+                    .unwrap();
+                let project =
+                    read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
+                let expected = if has_fits { "1" } else { "0" };
+                assert_eq!(project[CIRCLE_COMPENSATION], expected);
 
-            let walls = outer_walls(&done.sliced_gcode_3mf);
-            let points = || walls.iter().map(|(_, at)| at).filter(|at| at[2] > 1.0);
-            let middle = [0, 1].map(|axis| {
-                let low = points().map(|at| at[axis]).fold(f64::INFINITY, f64::min);
-                let high = points()
-                    .map(|at| at[axis])
-                    .fold(f64::NEG_INFINITY, f64::max);
-                (low + high) / 2.0
-            });
-            let radii: Vec<f64> = points()
-                .map(|at| (at[0] - middle[0]).hypot(at[1] - middle[1]))
-                .filter(|radius| *radius < 15.0)
-                .collect();
-            let radius = radii.iter().sum::<f64>() / radii.len() as f64;
-            diameters.push(2.0 * radius);
+                let walls = outer_walls(&done.sliced_gcode_3mf);
+                let points = || walls.iter().map(|(_, at)| at).filter(|at| at[2] > 1.0);
+                let middle = [0, 1].map(|axis| {
+                    let low = points().map(|at| at[axis]).fold(f64::INFINITY, f64::min);
+                    let high = points()
+                        .map(|at| at[axis])
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    (low + high) / 2.0
+                });
+                let radii: Vec<f64> = points()
+                    .map(|at| (at[0] - middle[0]).hypot(at[1] - middle[1]))
+                    .filter(|radius| *radius < 15.0)
+                    .collect();
+                let radius = radii.iter().sum::<f64>() / radii.len() as f64;
+                diameters.push(2.0 * radius);
+            }
+            println!("centro de la pared del agujero: {diameters:?}");
+            let wider = diameters[1] - diameters[0];
+            assert!((0.02..0.5).contains(&wider), "{diameters:?}");
         }
-        println!("centro de la pared del agujero: {diameters:?}");
-        let wider = diameters[1] - diameters[0];
-        assert!((0.02..0.5).contains(&wider), "{diameters:?}");
     }
 
     /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
     #[tokio::test]
-    #[ignore = "lamina con Bambu Studio y OrcaSlicer reales"]
+    #[ignore = "lamina con Bambu Studio real"]
     async fn the_real_slicers_take_a_long_design_and_a_lid_with_clearance() {
         let toolchain = ToolchainPaths::discover().unwrap();
         let tmp = TempDir::new().unwrap();
@@ -3056,11 +3130,11 @@ mod tests {
             convert_with_config(&toolchain, &req, Some(&config)).await
         };
 
-        // Solo cabe en diagonal, y la torre de purga por defecto de OrcaSlicer queda en su camino.
+        // Solo cabe en diagonal, con la torre de purga a un lado.
         let done = convert("300 0 0", None, colors()).await.unwrap();
         assert!(done.sliced_gcode_3mf.is_file());
         for filament_colors in [colors(), vec![COLORS[0].to_string()]] {
-            // Hasta 0,2 mm los dos laminadores la imprimen apoyada, también con capas finas.
+            // Hasta 0,2 mm se imprime apoyada, también con capas finas.
             for layer in [None, Some(0.08)] {
                 convert("10 10 2.2", layer, filament_colors.clone())
                     .await

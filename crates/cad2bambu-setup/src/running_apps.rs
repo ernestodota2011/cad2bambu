@@ -183,7 +183,6 @@ struct OpenApp {
 enum Obstacle {
     Working,
     OtherWindow,
-    Slicer,
 }
 
 #[derive(Debug, Default)]
@@ -485,9 +484,6 @@ impl RunningApps {
                 Some("cad2bambu-panel.exe") if process.pid != std::process::id() => {
                     found.obstacle = Some(Obstacle::OtherWindow);
                 }
-                _ if program.starts_with("orca-slicer") => {
-                    found.obstacle = Some(Obstacle::Slicer);
-                }
                 _ => {}
             }
         }
@@ -761,16 +757,6 @@ fn in_the_way(obstacle: Obstacle) -> CoreError {
                 en: "Close it and try again.",
             ),
         ),
-        Obstacle::Slicer => (
-            tr!(
-                es: "El OrcaSlicer que viene con cad2bambu está abierto.",
-                en: "The OrcaSlicer that comes with cad2bambu is open.",
-            ),
-            tr!(
-                es: "Guarda lo que tengas en él, ciérralo y vuelve a intentarlo.",
-                en: "Save what you have in it, close it and try again.",
-            ),
-        ),
     };
     CoreError::new(ErrorCode::Busy, message, remedy)
 }
@@ -916,10 +902,6 @@ mod tests {
             ..process(10, 1, SERVER)
         };
         for (blocker, expected) in [
-            (
-                process(10, 1, r"Q:\cad2bambu\orca-slicer\orca-slicer.exe"),
-                Obstacle::Slicer,
-            ),
             (
                 process(10, 1, r"Q:\cad2bambu\cad2bambu-panel.exe"),
                 Obstacle::OtherWindow,

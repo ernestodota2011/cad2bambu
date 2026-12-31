@@ -7,6 +7,7 @@ use crate::fits::fit_findings;
 use crate::job::{EXTRA_VIEWS, JobLease, absolute, is_same_file};
 use crate::manifest::relative_name;
 use crate::mesh::count_bodies;
+use crate::placement::read_color_zones;
 use crate::profiles::format_dim;
 use crate::threemf::io_err;
 use crate::validation::{ModelVerdict, owns_script, sha256_of};
@@ -365,8 +366,12 @@ async fn build_with_server(
         top
     )?;
 
-    let (dfm_passed, dfm_findings) = dfm::read_report(&dfm)?;
     let geom = inspect_3mf_geometry(&staged_3mf, printer)?;
+    let design = dfm::Design {
+        zones: read_color_zones(&staged_3mf)?,
+        has_expected_bodies: req.expected_bodies == Some(geom.body_count),
+    };
+    let (dfm_passed, dfm_findings) = dfm::read_report(&dfm, &design)?;
     let mut findings = geom.findings;
     findings.extend(dfm_findings);
     let mut missing = expected_geometry_findings(
@@ -1609,7 +1614,7 @@ mod tests {
         ] {
             let _language = use_in_this_thread(language);
             for err in [
-                dfm::read_report(&dfm).unwrap_err(),
+                dfm::read_report(&dfm, &dfm::Design::default()).unwrap_err(),
                 cad_failed("cad run", &run, "Revisa el script."),
             ] {
                 assert_eq!(err.code, ErrorCode::ProcessFailed);

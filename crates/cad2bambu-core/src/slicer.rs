@@ -10,8 +10,8 @@ use std::time::Duration;
 
 const SLICER_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Carpeta de trabajo para los laminadores. Aceptan cualquier carácter en la entrada, la salida y
-/// el nombre, pero fallan con -13 si `TEMP` lleva alguno que no cabe en la página de códigos de
+/// Carpeta de trabajo para Bambu Studio. Acepta cualquier carácter en la entrada, la salida y
+/// el nombre, pero falla con -13 si `TEMP` lleva alguno que no cabe en la página de códigos de
 /// Windows (un usuario «Łukasz» en un Windows en español), y eso cambia de una PC a otra.
 pub(crate) fn work_dir() -> Result<TrackedDir, CoreError> {
     let shared = env::var_os("ProgramData").map(PathBuf::from);
@@ -157,20 +157,20 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let exe = endless_program(dir.path());
         let limit = Duration::from_secs(3);
-        let failure = run_within(&exe, &[], dir.path(), "OrcaSlicer", limit)
+        let failure = run_within(&exe, &[], dir.path(), "Bambu Studio", limit)
             .await
             .unwrap_err();
         assert_eq!(failure.exit_code, None);
         assert_eq!(failure.error.code, ErrorCode::ProcessTimeout);
         assert_eq!(
             failure.error.message,
-            "OrcaSlicer no terminó en 3 s y se detuvo."
+            "Bambu Studio no terminó en 3 s y se detuvo."
         );
         assert!(its_child_is_dead(dir.path()));
 
         let quick = dir.path().join("rapido.cmd");
         fs::write(&quick, "@exit /b 0\r\n").unwrap();
-        run_within(&quick, &[], dir.path(), "OrcaSlicer", limit)
+        run_within(&quick, &[], dir.path(), "Bambu Studio", limit)
             .await
             .unwrap();
     }

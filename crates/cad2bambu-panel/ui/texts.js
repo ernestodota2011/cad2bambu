@@ -48,7 +48,6 @@ const TEXTS = {
     dims: ['largo', 'ancho', 'alto'], colors: n => n === 1 ? '1 color' : `${n} colores`,
     openBambu: 'Abrir en Bambu Studio', openFolder: 'Abrir carpeta',
     components: {
-      colors: ['Varios colores', 'Listo, incluido con cad2bambu'],
       designer: ['Motor de diseño 3D', 'Listo, crea la pieza que describes'],
       bambu_studio: ['Bambu Studio', 'Listo, prepara la pieza para tu P2S'],
       disk: ['Espacio en disco', 'Hay suficiente'],
@@ -110,7 +109,6 @@ const TEXTS = {
     dims: ['long', 'wide', 'high'], colors: n => n === 1 ? '1 color' : `${n} colors`,
     openBambu: 'Open in Bambu Studio', openFolder: 'Open folder',
     components: {
-      colors: ['Several colors', 'Ready, included with cad2bambu'],
       designer: ['3D design engine', 'Ready, creates the part you describe'],
       bambu_studio: ['Bambu Studio', 'Ready, prepares the part for your P2S'],
       disk: ['Disk space', 'There is enough'],
