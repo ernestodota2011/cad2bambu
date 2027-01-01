@@ -2496,8 +2496,86 @@ if __name__ == "__main__":
             panic!("{:?}", found.measures);
         };
         assert!(pocket.profile.matches(&Profile::round(12.0, 1.0)));
+        let overhang = |said: &String| said.starts_with("Voladizo");
+        assert!(!found.findings.iter().any(overhang), "{:?}", found.findings);
+        assert!(!says_too_close(&found), "{:?}", found.findings);
         assert_eq!(pocket.centers_mm[0].map(f64::round), [-15.0, 0.0, 3.0]);
         build("cambiada", &changed, [60.0, 40.0, 5.0]).await;
+    }
+
+    fn says_too_close(report: &ModelValidationReport) -> bool {
+        let mut said = report.findings.iter();
+        said.any(|said| said.starts_with("Partes demasiado juntas"))
+    }
+
+    /// Un proyecto como los de Bambu Studio: dos cubos que se tocan, cada uno con su filamento.
+    fn write_touching_cubes(path: &Path, filaments: [&str; 2]) {
+        let corners = (0..8).map(|at| [at & 1, at >> 1 & 1, at >> 2].map(|side| side * 20));
+        let vertices: String = corners
+            .map(|[x, y, z]| format!(r#"<vertex x="{x}" y="{y}" z="{z}"/>"#))
+            .collect();
+        let faces = [
+            [0, 2, 1],
+            [1, 2, 3],
+            [4, 5, 6],
+            [5, 7, 6],
+            [0, 1, 4],
+            [1, 5, 4],
+            [2, 6, 3],
+            [3, 6, 7],
+            [0, 4, 2],
+            [2, 4, 6],
+            [1, 3, 5],
+            [3, 7, 5],
+        ];
+        let triangles: String = faces
+            .map(|[a, b, c]| format!(r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#))
+            .concat();
+        let mesh = format!(
+            "<mesh><vertices>{vertices}</vertices><triangles>{triangles}</triangles></mesh>"
+        );
+        let model = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>
+<object id="1" type="model">{mesh}</object><object id="2" type="model">{mesh}</object>
+<object id="3" type="model"><components><component objectid="1"/><component objectid="2" transform="1 0 0 0 1 0 0 0 1 20 5 0"/></components></object>
+</resources><build><item objectid="3"/></build></model>"#
+        );
+        let parts = r#"<config><object id="3"><metadata key="extruder" value="1"/><part id="1" subtype="normal_part"/><part id="2" subtype="normal_part"><metadata key="extruder" value="2"/></part></object></config>"#;
+        let project = serde_json::json!({ "filament_colour": filaments }).to_string();
+        let extra = [
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#,
+            ),
+            ("Metadata/model_settings.config", parts),
+            ("Metadata/project_settings.config", &project),
+        ];
+        write_synthetic_3mf(path, &model, &extra);
+    }
+
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real"]
+    async fn a_real_project_says_bodies_are_too_close_only_in_the_same_color() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cubos.3mf");
+        for (filaments, is_said) in [
+            (["#1F4E79", "#FFFFFF"], false),
+            (["#1F4E79", "#1F4E79"], true),
+        ] {
+            write_touching_cubes(&path, filaments);
+            let (path, unit) = (path.clone(), PartUnit::Millimeters);
+            let found = inspect_part(&toolchain, &PartRequest { path, unit }).await;
+            let found = found.unwrap().report;
+            assert_eq!(found.body_count, 2);
+            assert_eq!(says_too_close(&found), is_said, "{:?}", found.findings);
+        }
     }
 
     /// Dos imanes redondos y una tuerca, cada uno en su hueco cerrado, y una tapa de otro color.

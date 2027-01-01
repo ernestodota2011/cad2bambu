@@ -85,10 +85,10 @@ fn script_for(path: &Path, unit: PartUnit) -> String {
     let unit = unit.name();
     format!(
         "from cad import model\n\
-        from cad2bambu import load_part\n\n\n\
+        from cad2bambu import colored_part\n\n\n\
         @model\n\
         def {JOB_NAME}():\n\
-        \x20   return load_part({path}, unit=\"{unit}\")\n\n\n\
+        \x20   return colored_part({path}, unit=\"{unit}\")\n\n\n\
         if __name__ == \"__main__\":\n\
         \x20   {JOB_NAME}()\n"
     )
@@ -119,7 +119,7 @@ mod tests {
     fn the_script_opens_any_path_with_its_unit() {
         let script = script_for(Path::new(r#"C:\Íñigo "3D"\asa.stl"#), PartUnit::Inches);
         assert!(
-            script.contains(r#"return load_part("C:\\Íñigo \"3D\"\\asa.stl", unit="in")"#),
+            script.contains(r#"return colored_part("C:\\Íñigo \"3D\"\\asa.stl", unit="in")"#),
             "{script}"
         );
     }

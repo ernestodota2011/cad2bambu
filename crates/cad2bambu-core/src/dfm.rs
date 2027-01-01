@@ -61,6 +61,30 @@ impl Design {
         kept.collect()
     }
 
+    /// Quita los voladizos de las caras que descansan sobre otro cuerpo.
+    fn without_held_faces(&self, findings: &[Value]) -> Vec<Value> {
+        const FACE: &str = "overhang_angle";
+        let code =
+            |finding: &Value| topic(finding["code"].as_str().unwrap_or_default()).to_string();
+        if self.triangles.is_empty() || !findings.iter().any(|finding| code(finding) == FACE) {
+            return findings.to_vec();
+        }
+        let undersides = Undersides::new(&self.triangles);
+        let rests = |finding: &Value| {
+            let at = place(finding["location"].as_str().unwrap_or_default());
+            at.is_some_and(|at| undersides.rest_on_material(at))
+        };
+        let kept = findings
+            .iter()
+            .flat_map(|finding| match code(finding).as_str() {
+                FACE => without(finding, limit_of(findings, FACE), &rests),
+                // Da el total de todas las caras, también de las que se quitan.
+                "overhangs" => Vec::new(),
+                _ => vec![finding.clone()],
+            });
+        kept.collect()
+    }
+
     fn is_multicolor(&self) -> bool {
         let mut colors = self.zones.iter().map(|(color, _)| color);
         let first = colors.next();
@@ -80,32 +104,18 @@ impl Design {
         colors.any(|color| Some(color) != first)
     }
 
-    /// Quita los avisos que solo dicen que las zonas de color son cuerpos, se tocan o descansan una en otra.
+    /// Quita los avisos que solo dicen que las zonas de color son cuerpos o se tocan.
     fn without_color_zones(&self, findings: &[Value]) -> Vec<Value> {
         if !self.is_multicolor() {
             return findings.to_vec();
         }
         let code =
             |finding: &Value| topic(finding["code"].as_str().unwrap_or_default()).to_string();
-        let limit_of = |topic: &str| {
-            let same = findings.iter().filter(|finding| code(finding) == topic);
-            same.filter_map(|finding| finding["limit"].as_f64()).next()
-        };
         let is_contact = |finding: &Value| {
             let at = place(finding["location"].as_str().unwrap_or_default());
             finding["value"].as_f64().is_some_and(|gap| gap < 0.005)
                 && at.is_some_and(|at| self.zones_touch_at(at))
         };
-        let undersides = (!self.triangles.is_empty()).then(|| Undersides::new(&self.triangles));
-        let rests = |finding: &Value| {
-            let at = place(finding["location"].as_str().unwrap_or_default());
-            at.zip(undersides.as_ref())
-                .is_some_and(|(at, undersides)| undersides.rest_on_material(at))
-        };
-        // Sin los voladizos que se quitan, el total que da `overhangs` ya no es cierto.
-        let faces_are_judged = findings
-            .iter()
-            .any(|finding| code(finding) == "overhang_angle");
         let mut kept = Vec::new();
         let mut overlap_is_said = false;
         for finding in findings {
@@ -122,16 +132,22 @@ impl Design {
             }
             match code(finding).as_str() {
                 "several_solids" if self.has_expected_bodies => {}
-                "overhangs" if faces_are_judged => {}
-                "clearance" => kept.extend(without(finding, limit_of("clearance"), &is_contact)),
-                "overhang_angle" => {
-                    kept.extend(without(finding, limit_of("overhang_angle"), &rests));
-                }
+                "clearance" => kept.extend(without(
+                    finding,
+                    limit_of(findings, "clearance"),
+                    &is_contact,
+                )),
                 _ => kept.push(finding.clone()),
             }
         }
         kept
     }
+}
+
+fn limit_of(findings: &[Value], wanted: &str) -> Option<f64> {
+    let code = |finding: &&Value| topic(finding["code"].as_str().unwrap_or_default()) == wanted;
+    let same = findings.iter().filter(code);
+    same.filter_map(|finding| finding["limit"].as_f64()).next()
 }
 
 /// Lo que queda de un aviso al quitar los casos que están bien. El resumen trae cada caso, que se mira
@@ -184,7 +200,8 @@ pub(crate) fn read_report(
 
     let mut findings = report["findings"]
         .as_array()
-        .map(|findings| describe(&design.without_color_zones(&design.without_pockets(findings))))
+        .map(|findings| design.without_held_faces(&design.without_pockets(findings)))
+        .map(|findings| describe(&design.without_color_zones(&findings)))
         .unwrap_or_default();
     if let Some(problem) = report["error"].as_str().filter(|text| !text.is_empty()) {
         findings.push(tr!(
@@ -604,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn a_color_zone_that_rests_on_another_is_not_an_overhang() {
+    fn a_body_that_rests_on_another_is_not_an_overhang() {
         let _language = use_in_this_thread(Language::Es);
         // Lo que responde cad 0.11.30 a una zona apoyada en otra: un aviso por triángulo y el total.
         let overhang = |at: &str| json!({"severity": "warning", "code": "printing.overhang_angle", "message": "down-facing surface angle from horizontal 0 deg is under the 45 deg recommended minimum", "location": at, "value": 0.0, "limit": 45.0});
@@ -618,9 +635,16 @@ mod tests {
             ]),
             ..zones()
         };
+        // Un archivo ya hecho se abre sin sus colores.
+        let without_colors = |far: f64| Design {
+            zones: Vec::new(),
+            ..on_base(far)
+        };
         let said = |design: &Design| report_of(design, 0, findings.clone()).1;
-        assert_eq!(said(&on_base(10.0)), [""; 0]);
-        for design in [on_base(12.0), zones()] {
+        for design in [on_base(10.0), without_colors(10.0)] {
+            assert_eq!(said(&design), [""; 0]);
+        }
+        for design in [on_base(12.0), without_colors(12.0), zones()] {
             let said = said(&design);
             assert!(
                 said.len() == 1 && said[0].contains("en 1 sitio más"),

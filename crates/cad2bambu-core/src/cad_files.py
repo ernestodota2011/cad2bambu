@@ -373,9 +373,19 @@ def _stl(path):
     return np.array(numbers, dtype=float).reshape(-1, 3, 3)
 
 
+def _filaments(package):
+    """El color de cada filamento de un proyecto de Bambu Studio, por su número. Lo que no se entiende se queda sin
+    color: la pieza se puede abrir igual."""
+    try:
+        colors = json.loads(package.read("Metadata/project_settings.config"))["filament_colour"]
+        return {str(at): color[:7] for at, color in enumerate(colors, 1) if re.match("#[0-9A-Fa-f]{6}", color)}
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
 def _3mf(path):
-    """Los triángulos de cada malla de un .3mf en mm, en su sitio. No cuenta lo que Bambu Studio no imprime tal
-    cual: los modificadores, las piezas negativas y los bloqueadores de soporte."""
+    """Los triángulos de cada malla de un .3mf en mm, en su sitio, y su color. No cuenta lo que Bambu Studio no
+    imprime tal cual: los modificadores, las piezas negativas y los bloqueadores de soporte."""
     import lib3mf
 
     model = lib3mf.Wrapper().CreateModel()
@@ -383,21 +393,47 @@ def _3mf(path):
     with zipfile.ZipFile(path) as package:
         settings = "Metadata/model_settings.config"
         text = package.read(settings) if settings in package.namelist() else b"<config/>"
+        filaments = _filaments(package)
+    objects = list(ElementTree.fromstring(text).iter("object"))
     printed = {item.get("id"): [part.get("subtype", "normal_part") == "normal_part" for part in item.iter("part")]
-               for item in ElementTree.fromstring(text).iter("object")}
+               for item in objects}
+
+    def filament(node, inherited=None):
+        """El color del filamento que Bambu Studio le pone; una parte sin el suyo usa el de su objeto."""
+        number = next((data.get("value") for data in node.findall("metadata") if data.get("key") == "extruder"), None)
+        return filaments.get(number, inherited)
+
+    used = {}
+    for item in objects:
+        own = filament(item)
+        used[item.get("id")] = own, [filament(part, own) for part in item.iter("part")]
     found = []
+
+    def drawn(item):
+        """El color que el propio 3MF le da a una malla."""
+        group, at, has_one = item.GetObjectLevelProperty()
+        kind = model.GetPropertyTypeByID(group) if has_one else None
+        if kind == lib3mf.PropertyType.BaseMaterial:
+            color = model.GetBaseMaterialGroupByID(group).GetDisplayColor(at)
+        elif kind == lib3mf.PropertyType.Colors:
+            color = model.GetColorGroupByID(group).GetColor(at)
+        else:
+            return None
+        return _hex((color.Red, color.Green, color.Blue))
 
     def place(points, transform):
         fields = np.array([list(row) for row in transform.Fields])
         return points @ fields[:3] + fields[3]
 
-    def read(item, moves):
+    def read(item, moves, color=None):
+        own, colors = used.get(str(item.GetModelResourceID()), (None, []))
+        color = color or own
         if item.IsMeshObject():
             points = np.array([list(vertex.Coordinates) for vertex in item.GetVertices()], float).reshape(-1, 3)
             for move in moves:
                 points = place(points, move)
             faces = np.array([list(face.Indices) for face in item.GetTriangleIndices()], int).reshape(-1, 3)
-            found.append(points[faces])
+            found.append((points[faces], color or drawn(item)))
             return
         count = item.GetComponentCount()
         kept = printed.get(str(item.GetModelResourceID()), [])
@@ -405,14 +441,23 @@ def _3mf(path):
             if keep:
                 component = item.GetComponent(at)
                 move = [component.GetTransform()] if component.HasTransform() else []
-                read(component.GetObjectResource(), move + moves)
+                read(component.GetObjectResource(), move + moves, colors[at] if len(colors) == count else color)
 
     items = model.GetBuildItems()
     while items.MoveNext():
         item = items.GetCurrent()
         read(item.GetObjectResource(), [item.GetObjectTransform()] if item.HasObjectTransform() else [])
     scale = {"MicroMeter": 0.001, "CentiMeter": 10, "Inch": 25.4, "Foot": 304.8, "Meter": 1000}
-    return [mesh * scale.get(model.GetUnit().name, 1) for mesh in found]
+    return [(mesh * scale.get(model.GetUnit().name, 1), color) for mesh, color in found]
+
+
+def _step(path):
+    import build123d as bd
+
+    content = bd.import_step(path)
+    solids = list(content.solids())
+    colors = [leaf.color for leaf in content.leaves for _ in leaf.solids()]
+    return list(zip(solids, colors if len(colors) == len(solids) else [None] * len(solids)))
 
 
 def _pieces(corners):
@@ -515,10 +560,8 @@ def _solids(corners):
     return solids
 
 
-@announced
-def load_part(path, unit="mm"):
-    """The solid in an STL, 3MF or STEP file, resting on z = 0 and centered on the Z axis; a Compound if it has
-    several. An STL does not say its unit: pass "in", "cm" or "m" if it is not in millimeters."""
+def _bodies(path, unit):
+    """Cada cuerpo del archivo, ya en su sitio, y su color o `None`."""
     import build123d as bd
 
     if unit not in UNITS_MM:
@@ -526,7 +569,7 @@ def load_part(path, unit="mm"):
     kind = os.path.splitext(path)[1].lower()
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
-    read = {".stl": _stl, ".3mf": _3mf, ".step": bd.import_step, ".stp": bd.import_step}.get(kind)
+    read = {".stl": _stl, ".3mf": _3mf, ".step": _step, ".stp": _step}.get(kind)
     if read is None:
         raise CannotUse("part_unreadable", f"{path} is not an STL, 3MF or STEP file")
     try:
@@ -534,22 +577,48 @@ def load_part(path, unit="mm"):
     except Exception as error:
         raise CannotUse("part_unreadable", f"{path} is not a part that can be read: {error}") from error
     if kind in (".step", ".stp"):
-        solids = list(content.solids())
-        if not solids:
+        bodies = content
+        if not bodies:
             raise CannotUse("part_empty", f"{path} has no solids")
     else:
-        meshes = [content * UNITS_MM[unit]] if kind == ".stl" else content
-        triangles = sum(map(len, meshes))
+        meshes = [(content * UNITS_MM[unit], None)] if kind == ".stl" else content
+        triangles = sum(len(mesh) for mesh, _ in meshes)
         if triangles > MOST_TRIANGLES:
             raise CannotUse("part_heavy", f"{path} has {triangles} triangles, more than {MOST_TRIANGLES}")
         # Malla por malla: dos colores que se tocan comparten bordes, y juntos parecerían una malla rota.
-        solids = [solid for mesh in meshes for solid in _solids(mesh)]
-        if not solids:
+        bodies = [(solid, color) for mesh, color in meshes for solid in _solids(mesh)]
+        if not bodies:
             raise CannotUse("part_empty", f"{path} has nothing solid")
-    box = bd.Compound(solids).bounding_box()
-    solids = [solid.moved(bd.Location((-box.center().X, -box.center().Y, -box.min.Z))) for solid in solids]
+    box = bd.Compound([solid for solid, _ in bodies]).bounding_box()
+    center = bd.Location((-box.center().X, -box.center().Y, -box.min.Z))
+    return [(solid.moved(center), color) for solid, color in bodies]
+
+
+def _together(solids):
+    import build123d as bd
+
     # Como hijos, cada cuerpo sale de `cad` en su propia malla: los que se tocan, en una sola, contarían como uno.
     return solids[0] if len(solids) == 1 else bd.Compound(children=solids)
+
+
+@announced
+def load_part(path, unit="mm"):
+    """The solid in an STL, 3MF or STEP file, resting on z = 0 and centered on the Z axis; a Compound if it has
+    several. An STL does not say its unit: pass "in", "cm" or "m" if it is not in millimeters."""
+    return _together([solid for solid, _ in _bodies(path, unit)])
+
+
+@announced
+def colored_part(path, unit="mm"):
+    """Lo mismo que `load_part`, con los colores del archivo: así la revisión distingue dos colores que se tocan de
+    dos cuerpos que saldrían pegados. Un script no la usa, porque esos colores pueden no ser los que pide la persona."""
+    import build123d as bd
+
+    bodies = _bodies(path, unit)
+    if all(color for _, color in bodies):
+        for solid, color in bodies:
+            solid.color = bd.Color(color) if isinstance(color, str) else color
+    return _together([solid for solid, _ in bodies])
 
 
 def _inspect(request):
