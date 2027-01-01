@@ -320,14 +320,14 @@ impl ServerHandler for Cad2BambuMcpServer {
             "check_environment" => {
                 let params: CheckEnvironmentParams = match parse_params(args) {
                     Ok(p) => p,
-                    Err(err_res) => return Ok(err_res.into()),
+                    Err(err_res) => return Ok((*err_res).into()),
                 };
                 Ok(handle_check_environment(params).await.into())
             }
             "build_parametric_model" => {
                 let params: BuildParametricModelParams = match parse_params(args) {
                     Ok(p) => p,
-                    Err(err_res) => return Ok(err_res.into()),
+                    Err(err_res) => return Ok((*err_res).into()),
                 };
                 Ok(handle_build_parametric_model(
                     params,
@@ -340,7 +340,7 @@ impl ServerHandler for Cad2BambuMcpServer {
             "convert_to_bambu_p2s" => {
                 let params: ConvertToBambuP2sParams = match parse_params(args) {
                     Ok(p) => p,
-                    Err(err_res) => return Ok(err_res.into()),
+                    Err(err_res) => return Ok((*err_res).into()),
                 };
                 Ok(handle_convert_to_bambu_p2s(
                     params,
@@ -354,7 +354,7 @@ impl ServerHandler for Cad2BambuMcpServer {
             "design_and_convert_p2s" => {
                 let params: DesignAndConvertP2sParams = match parse_params(args) {
                     Ok(p) => p,
-                    Err(err_res) => return Ok(err_res.into()),
+                    Err(err_res) => return Ok((*err_res).into()),
                 };
                 Ok(handle_design_and_convert_p2s(
                     params,
@@ -437,12 +437,12 @@ pub fn default_install_dir() -> PathBuf {
 
 fn parse_params<T: for<'de> Deserialize<'de>>(
     args: serde_json::Map<String, Value>,
-) -> Result<T, CallToolResult> {
+) -> Result<T, Box<CallToolResult>> {
     serde_json::from_value(Value::Object(args)).map_err(|e| {
-        CallToolResult::error(vec![ContentBlock::text(tr!(
+        Box::new(CallToolResult::error(vec![ContentBlock::text(tr!(
             es: "Parámetros inválidos: {e}",
             en: "Invalid parameters: {e}",
-        ))])
+        ))]))
     })
 }
 

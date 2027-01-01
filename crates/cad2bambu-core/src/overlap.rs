@@ -1,4 +1,4 @@
-//! Si los cuerpos de un diseño ocupan de verdad el mismo sitio o solo se tocan.
+//! Cómo se tocan los cuerpos de un diseño: si ocupan el mismo sitio y si uno descansa sobre otro.
 
 use crate::cad::PlacedMesh;
 
@@ -20,13 +20,7 @@ pub(crate) enum Overlap {
 
 /// Cruza el diseño con rectas en las tres direcciones y cuenta en cuántos cuerpos está cada tramo.
 pub(crate) fn find_overlap(meshes: &[PlacedMesh]) -> Overlap {
-    let triangles: Vec<Triangle> = meshes
-        .iter()
-        .flat_map(|mesh| {
-            let corners = |face: &[usize; 3]| face.map(|at| mesh.vertices[at]);
-            mesh.triangles.iter().map(corners)
-        })
-        .collect();
+    let triangles = triangles(meshes);
     if triangles.is_empty() {
         return Overlap::Unknown;
     }
@@ -63,7 +57,72 @@ fn thick_in_every(views: &[View<'_>], place: [f64; 3]) -> Option<bool> {
     Some(true)
 }
 
-type Triangle = [[f64; 3]; 3];
+pub(crate) type Triangle = [[f64; 3]; 3];
+
+pub(crate) fn triangles(meshes: &[PlacedMesh]) -> Vec<Triangle> {
+    let of_mesh = |mesh: &PlacedMesh| {
+        let corners = |face: &[usize; 3]| face.map(|at| mesh.vertices[at]);
+        mesh.triangles.iter().map(corners).collect::<Vec<_>>()
+    };
+    meshes.iter().flat_map(of_mesh).collect()
+}
+
+/// Para saber si una cara que mira hacia abajo descansa sobre otro cuerpo. `cad` mide cada uno por su
+/// cuenta y llama voladizo a la cara.
+pub(crate) struct Undersides<'a>(View<'a>);
+
+impl<'a> Undersides<'a> {
+    pub fn new(triangles: &'a [Triangle]) -> Self {
+        Self(View::new(2, triangles))
+    }
+
+    /// Si los triángulos que miran hacia abajo en `place` tienen material debajo en toda su superficie,
+    /// y no solo en ese punto. Lo que sobresale menos que una línea de plástico no cuenta.
+    pub fn rest_on_material(&self, [x, y, z]: [f64; 3]) -> bool {
+        const TOLERANCE_MM: f64 = 0.01;
+        let at = [x, y];
+        let [column, row] = self.0.cell(at);
+        let mut faces = self.0.cells[row * self.0.side + column]
+            .iter()
+            .map(|&index| &self.0.triangles[index as usize])
+            .filter(|triangle| {
+                let crossing = self.0.crossing(triangle, at);
+                crossing.is_some_and(|(depth, step)| step > 0 && (depth - z).abs() < TOLERANCE_MM)
+            })
+            .peekable();
+        faces.peek().is_some() && faces.all(|face| self.is_held(face))
+    }
+
+    fn is_held(&self, [a, b, c]: &Triangle) -> bool {
+        const MOST_PARTS: usize = 200;
+        let length = |p: &[f64; 3], q: &[f64; 3]| (q[0] - p[0]).hypot(q[1] - p[1]);
+        let longest = length(a, b).max(length(b, c)).max(length(c, a));
+        let parts = ((longest / STEP_MM).ceil() as usize).clamp(1, MOST_PARTS);
+        (0..parts).all(|i| {
+            (0..parts - i).all(|j| {
+                let [u, v] = [i, j].map(|index| (index as f64 + 1.0 / 3.0) / parts as f64);
+                let [x, y, z] =
+                    [0, 1, 2].map(|axis| a[axis] * (1.0 - u - v) + b[axis] * u + c[axis] * v);
+                let near = [0.0, STEP_MM, -STEP_MM];
+                near.iter().any(|dx| {
+                    near.iter()
+                        .any(|dy| self.has_material([x + dx, y + dy], z - THINNEST_MM))
+                })
+            })
+        })
+    }
+
+    fn has_material(&self, at: [f64; 2], z: f64) -> bool {
+        let [column, row] = self.0.cell(at);
+        let depth: i32 = self.0.cells[row * self.0.side + column]
+            .iter()
+            .filter_map(|&index| self.0.crossing(&self.0.triangles[index as usize], at))
+            .filter(|(depth, _)| *depth <= z)
+            .map(|(_, step)| step)
+            .sum();
+        depth > 0
+    }
+}
 
 /// Los triángulos vistos a lo largo de un eje, repartidos en casillas para no mirarlos todos.
 struct View<'a> {
@@ -206,7 +265,7 @@ impl<'a> View<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Prisma recto sobre un contorno en sentido antihorario.
@@ -229,7 +288,7 @@ mod tests {
         }
     }
 
-    fn cube(low: [f64; 3], high: [f64; 3]) -> PlacedMesh {
+    pub(crate) fn cube(low: [f64; 3], high: [f64; 3]) -> PlacedMesh {
         let ([x, y, z], [far_x, far_y, top]) = (low, high);
         prism(&[[x, y], [far_x, y], [far_x, far_y], [x, far_y]], z, top)
     }
@@ -316,6 +375,62 @@ mod tests {
                 panic!("de lado, eje {axis}");
             };
             assert!((19.9..=20.0).contains(&place[axis]), "{place:?}");
+        }
+    }
+
+    #[test]
+    fn a_face_rests_only_when_there_is_material_under_all_of_it() {
+        let inlay = || cube([7.0, 7.0, 2.0], [13.0, 13.0, 4.0]);
+        let disc = |sides, low| prism(&circle(6.0, sides), low, 4.0);
+        let on_top = |low: [f64; 2], high: [f64; 2]| {
+            let top = cube([low[0], low[1], 4.0], [high[0], high[1], 6.0]);
+            vec![base(), top]
+        };
+        let inside = [9.0, 11.0, 2.0];
+        let center = [9.0, 11.0, 4.0];
+        for (name, meshes, place, rests) in [
+            (
+                "embutido",
+                vec![without(base(), inlay()), inlay()],
+                inside,
+                true,
+            ),
+            (
+                "hueco cerrado",
+                vec![without(base(), cube([7.0, 7.0, 1.0], [13.0, 13.0, 3.0]))],
+                [9.0, 11.0, 3.0],
+                false,
+            ),
+            (
+                "curvo",
+                vec![
+                    without(prism(&circle(12.0, 60), 0.0, 4.0), disc(90, 2.0)),
+                    disc(62, 2.0),
+                ],
+                [1.0, 0.5, 2.0],
+                true,
+            ),
+            ("apoyado", on_top([2.0; 2], [18.0; 2]), center, true),
+            (
+                "asoma una línea",
+                on_top([-0.3; 2], [20.3; 2]),
+                center,
+                true,
+            ),
+            // El punto que se mira está apoyado, y los bordes de la misma cara cuelgan.
+            ("seta", on_top([-9.0; 2], [29.0; 2]), center, false),
+            ("repisa", on_top([2.0; 2], [24.0, 18.0]), center, false),
+            (
+                "separado",
+                vec![base(), cube([2.0, 2.0, 4.3], [18.0, 18.0, 6.0])],
+                [9.0, 11.0, 4.3],
+                false,
+            ),
+            ("sin cara ahí", vec![base()], [9.0, 11.0, 3.0], false),
+        ] {
+            let triangles = triangles(&meshes);
+            let undersides = Undersides::new(&triangles);
+            assert_eq!(undersides.rest_on_material(place), rests, "{name}");
         }
     }
 

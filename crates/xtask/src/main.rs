@@ -101,20 +101,23 @@ fn dist() -> Outcome {
         (workspace.target_dir.clone(), "target"),
     ];
     local.extend(workspace.cargo_homes.iter().map(|d| (d.clone(), "cargo")));
-    run(
-        "cargo",
-        &[
-            "build",
-            "--locked",
-            "--release",
-            "--package",
-            "cad2bambu",
-            "--package",
-            "cad2bambu-panel",
-            "--config",
-            &rustflags::release(&local),
-        ],
-    )?;
+    let flags = rustflags::release(&local);
+    // Por separado: juntos, la ventana le activa a `serde_json` otro orden de claves y cambiaría lo que
+    // contesta cad2bambu.exe.
+    for package in ["cad2bambu", "cad2bambu-panel"] {
+        run(
+            "cargo",
+            &[
+                "build",
+                "--locked",
+                "--release",
+                "--package",
+                package,
+                "--config",
+                &flags,
+            ],
+        )?;
+    }
     fs::create_dir_all("dist").map_err(|e| e.to_string())?;
     let secrets = leaks::secrets(&home, &user, &workspace.root);
     for name in ["cad2bambu.exe", "cad2bambu-panel.exe"] {

@@ -5,7 +5,7 @@
 #ifndef IdApp
   #define IdApp "{{8D6B5A3C-4B3D-4F55-9D5E-8B59B4E2A711}"
 #endif
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "AetherLogik"
 #define MyAppURL "https://github.com/ernestodota2011/cad2bambu"
 #define MyAppExeName "cad2bambu.exe"
@@ -123,6 +123,8 @@ Name: "client_agy_cli"; Description: "Antigravity CLI"; GroupDescription: "{cm:A
 [InstallDelete]
 Type: files; Name: "{app}\is-*.tmp"
 Type: files; Name: "{app}\bin\is-*.tmp"
+; Hasta la 0.4.0 la ventana usaba WebView2. Solo esa carpeta: al lado está la actualización en curso.
+Type: filesandordirs; Name: "{#DatosPanel}\EBWebView"
 
 [Files]
 Source: "{#Requerido(AddBackslash(SourcePath) + "..\dist\cad2bambu.exe")}"; DestDir: "{app}"; Flags: ignoreversion
@@ -151,7 +153,7 @@ Filename: "{app}\{#PanelExeName}"; Description: "{cm:OpenPanel}"; Flags: postins
 Filename: "{app}\{#MyAppExeName}"; Parameters: "stop-cad-server"; RunOnceId: "StopCadServer"; Flags: runhidden waituntilterminated skipifdoesntexist
 
 [UninstallDelete]
-; Lo que guarda WebView2 para la ventana.
+; Lo que guarda la ventana: las actualizaciones y, si viene de la 0.4.0, los restos de WebView2.
 Type: filesandordirs; Name: "{#DatosPanel}"
 ; La lista de piezas recientes y los turnos entre programas. Las piezas están donde las guardó la persona.
 Type: filesandordirs; Name: "{code:StateDir}"

@@ -6,21 +6,24 @@ license.workspace = true
 publish.workspace = true
 
 [build-dependencies]
-tauri-build = { version = "2.8.1", features = [] }
+embed-resource = "3.0.12"
 
 [dependencies]
-base64.workspace = true
 cad2bambu-core = { path = "../cad2bambu-core" }
 cad2bambu-mcp = { path = "../cad2bambu-mcp" }
 cad2bambu-setup = { path = "../cad2bambu-setup" }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+quick-xml.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-# Sin `custom-protocol`, que suele poner la herramienta de Tauri, el ejecutable sale en modo de
-# desarrollo y guarda dentro la carpeta donde se compiló.
-tauri = { version = "2.13.1", features = ["custom-protocol"] }
 tokio.workspace = true
+# La versión que ya trae GPUI.
+windows = { version = "0.62.2", features = ["UI_ViewManagement"] }
+zip.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

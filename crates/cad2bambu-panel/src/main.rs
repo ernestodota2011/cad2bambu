@@ -1,117 +1,86 @@
 // En release no debe abrirse una consola detrás de la ventana.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod commands;
+mod apps;
+mod art;
+mod background;
 mod components;
+mod desk;
+mod figure;
 mod launch;
+mod logic;
+mod look;
+mod model;
+mod notice;
+mod options;
+mod parts;
 mod pieces;
+mod scene;
+mod solids;
+mod status;
+mod texts;
+mod updating;
 
-use std::path::PathBuf;
+use std::sync::Arc;
 
-use cad2bambu_core::update::Updates;
-use cad2bambu_mcp::default_install_dir;
-use cad2bambu_setup::running_apps::RunningApps;
-use tauri::webview::PageLoadEvent;
-use tauri::{LogicalSize, Manager, WebviewWindow, WindowEvent};
+use gpui::{
+    App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
+use windows::UI::ViewManagement::UISettings;
+
+use crate::desk::Desk;
+use crate::look::{Appearance, HEIGHT, WIDTH};
+use crate::notice::Told;
+
+/// La carpeta de datos de todas las versiones: ahí puede haber una actualización a medias.
+const IDENTIFIER: &str = "com.aetherlogik.cad2bambu";
 
 fn main() {
     cad2bambu_core::lang::init();
-    let context = tauri::generate_context!();
-    let folder = updates_folder(&context.config().identifier);
-    let closed_apps = folder.join("closed-apps.json");
-    let updates = Updates::new(folder, own_folder());
+    let (updates, apps) = logic::updates(IDENTIFIER);
     // Otra ventana abierta ahora no dejaría cambiar los archivos.
     if updates.is_installing() {
         launch::show_updating();
         return;
     }
-    let started = tauri::Builder::default()
-        .manage(updates)
-        .manage(RunningApps::on_this_pc(default_install_dir(), closed_apps))
-        .setup(|app| {
-            if let Some(window) = app.get_webview_window("main") {
-                fit_to_screen(&window)?;
-                // Con el fondo translúcido de Windows 11, la barra de título conserva el color anterior
-                // al cambiar de tema y sus botones dejan de verse.
-                window.set_effects(None)?;
-                commands::apply_saved_theme(&window)?;
-            }
-            Ok(())
-        })
-        // Se muestra ya pintada, para que no aparezca antes un cuadro en blanco.
-        .on_page_load(|webview, page| {
-            if page.event() == PageLoadEvent::Finished
-                && let Err(why) = webview.window().show()
-            {
-                launch::show_startup_error(&why.to_string());
-                webview.app_handle().exit(1);
-            }
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                commands::reopen_apps_before_leaving(window, api);
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
-            commands::settings,
-            commands::set_language,
-            commands::set_theme,
-            commands::set_filaments,
-            commands::set_notifications,
-            commands::connections,
-            commands::connect,
-            commands::disconnect,
-            commands::connection_data,
-            commands::component,
-            commands::repair,
-            commands::recent,
-            commands::preview,
-            commands::open_folder,
-            commands::open_in_bambu,
-            commands::open_help,
-            commands::search_update,
-            commands::download_update,
-            commands::update_progress,
-            commands::cancel_update,
-            commands::install_update,
-            commands::reopen_apps,
-            commands::open_releases,
-        ])
-        .run(context);
-    if let Err(why) = started {
-        launch::show_startup_error(&why.to_string());
-        std::process::exit(1);
-    }
-}
-
-fn own_folder() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(PathBuf::from))
-        .unwrap_or_else(default_install_dir)
-}
-
-/// Junto a lo que WebView2 guarda para la ventana, que el desinstalador también borra.
-fn updates_folder(identifier: &str) -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join(identifier)
-        .join("updates")
-}
-
-/// En portátiles pequeños con la escala de Windows al 125 % o más, el tamaño normal no cabe.
-fn fit_to_screen(window: &WebviewWindow) -> tauri::Result<()> {
-    let Some(monitor) = window.current_monitor()? else {
-        return Ok(());
-    };
-    let screen = monitor
-        .work_area()
-        .size
-        .to_logical::<f64>(monitor.scale_factor());
-    let factor = (screen.width / 1080.0).min((screen.height - 40.0) / 690.0);
-    if factor < 1.0 {
-        window.set_size(LogicalSize::new(1080.0 * factor, 690.0 * factor))?;
-        window.center()?;
-    }
-    Ok(())
+    launch::tell_if_it_stops();
+    let (updates, apps) = (Arc::new(updates), Arc::new(apps));
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            desk::bind_keys(cx);
+            parts::bind_keys(cx);
+            cx.set_global(Appearance::new(logic::saved_theme(), cx));
+            cx.set_global(Told::default());
+            // Si Windows no contesta, se mueve: es lo que trae de fábrica.
+            let moves = UISettings::new().and_then(|windows| windows.AnimationsEnabled());
+            cx.set_reduce_motion(!moves.unwrap_or(true));
+            let room = cx.primary_display().map_or(1.0, |display| {
+                let screen = display.bounds().size;
+                // La barra de tareas también ocupa.
+                let high = (screen.height - px(60.0)) / px(HEIGHT);
+                f32::min(screen.width / px(WIDTH), high).min(1.0)
+            });
+            let bounds = Bounds::centered(None, size(px(WIDTH * room), px(HEIGHT * room)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.0), px(460.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("cad2bambu".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let opened = cx.open_window(options, |window, cx| {
+                cx.new(|cx| Desk::new(updates, apps, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(why) = opened.await {
+                    launch::show_window_error(&why.to_string());
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+        });
 }

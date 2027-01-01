@@ -440,6 +440,11 @@ fn updating_from_0_1_0_and_uninstalling_leaves_nothing_behind() {
     let config = pc.path("app/config.json");
     fs::write(&config, "{\n  \"language\": \"en\",\n  \"suyo\": 1\n}\n").unwrap();
     let theirs = fs::read(&config).unwrap();
+    let under_way = pc.path("datos-panel/updates/state.json");
+    for kept in [&under_way, &pc.path("datos-panel/EBWebView/Default/Cache")] {
+        fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        fs::write(kept, "{}").unwrap();
+    }
 
     // Como la lanzaría un gestor de programas: sin idioma ni tareas, que se recuerdan.
     let dir = format!("/DIR={}", pc.app());
@@ -457,7 +462,7 @@ fn updating_from_0_1_0_and_uninstalling_leaves_nothing_behind() {
     assert!(!pc.path("app/orca-slicer").exists());
     let shortcut = pc.shortcut();
     assert!(shortcut.is_file(), "{}", shortcut.display());
-    fs::create_dir(pc.path("datos-panel")).unwrap();
+    assert!(under_way.is_file() && !pc.path("datos-panel/EBWebView").exists());
     let state = pc.path("home/cad2bambu");
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("pieces.json"), "[]").unwrap();

@@ -1,7 +1,7 @@
 //! Lo que `cad threemf dfm --json` encuentra, dicho en el idioma elegido y con qué hacer.
 
 use crate::cad_cli::{CadOutput, cad_failed};
-use crate::overlap::Overlap;
+use crate::overlap::{Overlap, Triangle, Undersides};
 use crate::placement::ColorZone;
 use crate::profiles::format_dim;
 use crate::{CoreError, tr};
@@ -26,6 +26,7 @@ pub(crate) struct Design {
     /// Tiene los cuerpos que se dijo antes de construirlo.
     pub has_expected_bodies: bool,
     pub overlap: Overlap,
+    pub triangles: Vec<Triangle>,
 }
 
 impl Design {
@@ -48,22 +49,32 @@ impl Design {
         colors.any(|color| Some(color) != first)
     }
 
-    /// Quita los avisos que solo dicen que las zonas de color son cuerpos y se tocan.
+    /// Quita los avisos que solo dicen que las zonas de color son cuerpos, se tocan o descansan una en otra.
     fn without_color_zones(&self, findings: &[Value]) -> Vec<Value> {
         if !self.is_multicolor() {
             return findings.to_vec();
         }
         let code =
             |finding: &Value| topic(finding["code"].as_str().unwrap_or_default()).to_string();
-        let limit = findings
-            .iter()
-            .filter(|finding| code(finding) == "clearance")
-            .find_map(|finding| finding["limit"].as_f64());
+        let limit_of = |topic: &str| {
+            let same = findings.iter().filter(|finding| code(finding) == topic);
+            same.filter_map(|finding| finding["limit"].as_f64()).next()
+        };
         let is_contact = |finding: &Value| {
             let at = place(finding["location"].as_str().unwrap_or_default());
             finding["value"].as_f64().is_some_and(|gap| gap < 0.005)
                 && at.is_some_and(|at| self.zones_touch_at(at))
         };
+        let undersides = (!self.triangles.is_empty()).then(|| Undersides::new(&self.triangles));
+        let rests = |finding: &Value| {
+            let at = place(finding["location"].as_str().unwrap_or_default());
+            at.zip(undersides.as_ref())
+                .is_some_and(|(at, undersides)| undersides.rest_on_material(at))
+        };
+        // Sin los voladizos que se quitan, el total que da `overhangs` ya no es cierto.
+        let faces_are_judged = findings
+            .iter()
+            .any(|finding| code(finding) == "overhang_angle");
         let mut kept = Vec::new();
         let mut overlap_is_said = false;
         for finding in findings {
@@ -80,29 +91,38 @@ impl Design {
             }
             match code(finding).as_str() {
                 "several_solids" if self.has_expected_bodies => {}
-                "clearance" => {
-                    let items = finding["items"].as_array().map_or(&[][..], Vec::as_slice);
-                    // El resumen trae cada caso, que se mira como los demás.
-                    if more_of_the_same(finding["message"].as_str().unwrap_or_default())
-                        == Some(items.len())
-                    {
-                        kept.extend(items.iter().filter(|item| !is_contact(item)).map(|item| {
-                            let mut one = finding.clone();
-                            one["message"] = "".into();
-                            one["location"] = item["location"].clone();
-                            one["value"] = item["value"].clone();
-                            one["limit"] = limit.into();
-                            one
-                        }));
-                    } else if !is_contact(finding) {
-                        kept.push(finding.clone());
-                    }
+                "overhangs" if faces_are_judged => {}
+                "clearance" => kept.extend(without(finding, limit_of("clearance"), &is_contact)),
+                "overhang_angle" => {
+                    kept.extend(without(finding, limit_of("overhang_angle"), &rests));
                 }
                 _ => kept.push(finding.clone()),
             }
         }
         kept
     }
+}
+
+/// Lo que queda de un aviso al quitar los casos que están bien. El resumen trae cada caso, que se mira
+/// como los demás; si no los trae todos, se deja entero.
+fn without(finding: &Value, limit: Option<f64>, is_fine: &dyn Fn(&Value) -> bool) -> Vec<Value> {
+    let items = finding["items"].as_array().map_or(&[][..], Vec::as_slice);
+    let message = finding["message"].as_str().unwrap_or_default();
+    if more_of_the_same(message) != Some(items.len()) {
+        let is_kept = !is_fine(finding);
+        return is_kept.then(|| finding.clone()).into_iter().collect();
+    }
+    let others = items.iter().filter(|item| !is_fine(item));
+    others
+        .map(|item| {
+            let mut one = finding.clone();
+            one["message"] = "".into();
+            one["location"] = item["location"].clone();
+            one["value"] = item["value"].clone();
+            one["limit"] = limit.into();
+            one
+        })
+        .collect()
 }
 
 /// El noveno aviso de una regla resume los demás: «12 more of the same».
@@ -407,6 +427,8 @@ mod tests {
     use super::*;
     use crate::ErrorCode;
     use crate::lang::{Language, use_in_this_thread};
+    use crate::overlap::tests::cube;
+    use crate::overlap::triangles;
     use serde_json::json;
 
     fn output(code: i32, stdout: &str) -> CadOutput {
@@ -439,6 +461,7 @@ mod tests {
             ],
             has_expected_bodies: true,
             overlap: Overlap::Unknown,
+            triangles: Vec::new(),
         }
     }
 
@@ -508,6 +531,32 @@ mod tests {
         let mut one_color = with(Overlap::Nowhere);
         one_color.zones.truncate(1);
         assert_eq!(report_of(&one_color, 0, findings).1.len(), 1);
+    }
+
+    #[test]
+    fn a_color_zone_that_rests_on_another_is_not_an_overhang() {
+        let _language = use_in_this_thread(Language::Es);
+        // Lo que responde cad 0.11.30 a una zona apoyada en otra: un aviso por triángulo y el total.
+        let overhang = |at: &str| json!({"severity": "warning", "code": "printing.overhang_angle", "message": "down-facing surface angle from horizontal 0 deg is under the 45 deg recommended minimum", "location": at, "value": 0.0, "limit": 45.0});
+        let total = json!({"severity": "info", "code": "overhangs", "message": "100 mm2 faces down at under 45 deg from horizontal, off the plate, 2 triangles", "location": "6.67, 3.33, 2", "value": null, "limit": null});
+        let rest = json!({"severity": "warning", "code": "printing.overhang_angle", "message": "1 more of the same (measurements.rules lists every one)", "location": "measurements.rules", "value": null, "limit": null, "items": [{"location": "3.3333, 6.6667, 2", "value": 0.0}]});
+        let findings = json!([overhang("6.6667, 3.3333, 2"), rest, total]);
+        let on_base = |far: f64| Design {
+            triangles: triangles(&[
+                cube([0.0; 3], [10.0, 10.0, 2.0]),
+                cube([0.0, 0.0, 2.0], [far, 10.0, 4.0]),
+            ]),
+            ..zones()
+        };
+        let said = |design: &Design| report_of(design, 0, findings.clone()).1;
+        assert_eq!(said(&on_base(10.0)), [""; 0]);
+        for design in [on_base(12.0), zones()] {
+            let said = said(&design);
+            assert!(
+                said.len() == 1 && said[0].contains("en 1 sitio más"),
+                "{said:?}"
+            );
+        }
     }
 
     #[test]

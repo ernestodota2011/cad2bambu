@@ -1,6 +1,0 @@
-{
-  "identifier": "main-capability",
-  "description": "La ventana solo usa las órdenes propias del panel",
-  "windows": ["main"],
-  "permissions": []
-}

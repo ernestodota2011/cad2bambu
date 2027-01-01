@@ -41,13 +41,26 @@ fn setup_line(cad2bambu_exe: &Path) -> String {
     format!(r#"/D /C ""{}" setup & pause""#, cad2bambu_exe.display())
 }
 
-/// Sin WebView2 no hay ventana donde contarlo: se usa un cuadro de Windows.
-pub fn show_startup_error(why: &str) {
+/// Sin ventana donde contarlo, se usa un cuadro de Windows.
+pub fn show_window_error(why: &str) {
     let text = tr!(
-        es: "No se pudo abrir el panel de cad2bambu. Instala o repara «Microsoft Edge WebView2 Runtime» desde la web de Microsoft y vuelve a abrirlo. Tus apps de IA siguen funcionando sin el panel.",
-        en: "The cad2bambu panel could not be opened. Install or repair \"Microsoft Edge WebView2 Runtime\" from the Microsoft website and open it again. Your AI apps keep working without the panel.",
+        es: "La ventana de cad2bambu no puede abrirse o seguir abierta. Reinicia Windows y ábrela otra vez. Si pasa de nuevo, actualiza el controlador de tu tarjeta gráfica. Tus apps de IA siguen funcionando sin la ventana.",
+        en: "The cad2bambu window cannot open or stay open. Restart Windows and open it again. If it happens again, update your graphics card driver. Your AI apps keep working without the window.",
     );
     message_box(&format!("{text}\n\n{why}"));
+}
+
+/// GPUI no devuelve sus fallos graves, como quedarse sin gráficos: se detiene. Sin consola, la ventana
+/// desaparecería sin decir nada.
+pub fn tell_if_it_stops() {
+    let window = std::thread::current().id();
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |stopped| {
+        before(stopped);
+        if std::thread::current().id() == window {
+            show_window_error(stopped.payload_as_str().unwrap_or_default());
+        }
+    }));
 }
 
 pub fn show_updating() {

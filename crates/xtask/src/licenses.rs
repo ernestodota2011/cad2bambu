@@ -28,19 +28,62 @@ const RUST_TEXTS: [(&str, &str); 2] = [
     ),
 ];
 
-/// Crates publicadas sin el texto de su licencia: es el de su repositorio.
-const MISSING_TEXTS: [(&str, &str); 3] = [
+/// Nombres y textos que comparten un repositorio.
+type FromRepository = (
+    &'static [&'static str],
+    &'static [(&'static str, &'static str)],
+);
+
+/// Crates publicadas sin el texto de su licencia: es el de su repositorio. Si da a elegir, MIT.
+const MISSING_TEXTS: [FromRepository; 6] = [
     (
-        "alloc-stdlib",
-        include_str!("../../../licenses/alloc-stdlib/LICENSE"),
+        &["accesskit", "accesskit_consumer", "accesskit_windows"],
+        &[
+            (
+                "LICENSE-MIT",
+                include_str!("../../../licenses/accesskit/LICENSE-MIT"),
+            ),
+            (
+                "AUTHORS",
+                include_str!("../../../licenses/accesskit/AUTHORS"),
+            ),
+            (
+                "LICENSE.chromium",
+                include_str!("../../../licenses/accesskit/LICENSE.chromium"),
+            ),
+        ],
     ),
     (
-        "webview2-com",
-        include_str!("../../../licenses/webview2-rs/LICENSE"),
+        &["lyon_geom", "lyon_path"],
+        &[(
+            "LICENSE-MIT",
+            include_str!("../../../licenses/lyon/LICENSE-MIT"),
+        )],
     ),
     (
-        "webview2-com-sys",
-        include_str!("../../../licenses/webview2-rs/LICENSE"),
+        &["profiling"],
+        &[(
+            "LICENSE-MIT",
+            include_str!("../../../licenses/profiling/LICENSE-MIT"),
+        )],
+    ),
+    (
+        &["seahash"],
+        &[
+            ("LICENSE", include_str!("../../../licenses/seahash/LICENSE")),
+            (
+                "LICENSE-tfs",
+                include_str!("../../../licenses/seahash/LICENSE-tfs"),
+            ),
+        ],
+    ),
+    (
+        &["svg_fmt"],
+        &[("LICENSE", include_str!("../../../licenses/svg_fmt/LICENSE"))],
+    ),
+    (
+        &["taffy"],
+        &[("LICENSE", include_str!("../../../licenses/taffy/LICENSE"))],
     ),
 ];
 
@@ -145,8 +188,13 @@ fn texts(package: &Package) -> Result<Option<Vec<(String, String)>>, String> {
                 .any(|part| starts_with_any(part, &LICENSE_NAMES))
     };
     if !files.iter().any(is_license) {
-        let known = MISSING_TEXTS.iter().find(|(name, _)| *name == package.name);
-        return Ok(known.map(|(_, text)| vec![("LICENSE".to_string(), clean(text))]));
+        let known = MISSING_TEXTS
+            .iter()
+            .find(|(names, _)| names.contains(&package.name.as_str()));
+        return Ok(known.map(|(_, texts)| {
+            let owned = |(name, text): &(&str, &str)| (name.to_string(), clean(text));
+            texts.iter().map(owned).collect()
+        }));
     }
     files
         .iter()

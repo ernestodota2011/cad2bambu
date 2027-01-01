@@ -7,7 +7,7 @@ use crate::fits::fit_findings;
 use crate::job::{EXTRA_VIEWS, JobLease, absolute, is_same_file};
 use crate::manifest::relative_name;
 use crate::mesh::count_bodies;
-use crate::overlap::find_overlap;
+use crate::overlap::{find_overlap, triangles};
 use crate::placement::read_color_zones;
 use crate::profiles::format_dim;
 use crate::threemf::io_err;
@@ -368,10 +368,12 @@ async fn build_with_server(
     )?;
 
     let geom = inspect_3mf_geometry(&staged_3mf, printer)?;
+    let meshes = read_placed_meshes(&staged_3mf)?;
     let design = dfm::Design {
         zones: read_color_zones(&staged_3mf)?,
         has_expected_bodies: req.expected_bodies == Some(geom.body_count),
-        overlap: find_overlap(&read_placed_meshes(&staged_3mf)?),
+        overlap: find_overlap(&meshes),
+        triangles: triangles(&meshes),
     };
     let (dfm_passed, dfm_findings) = dfm::read_report(&dfm, &design)?;
     let mut findings = geom.findings;

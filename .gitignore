@@ -3,4 +3,3 @@
 *.env
 .DS_Store
 Thumbs.db
-/crates/cad2bambu-panel/gen/

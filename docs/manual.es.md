@@ -62,12 +62,12 @@ Windows 10 u 11 x64, con al menos 2,5 GiB libres en la unidad donde se instala c
 
 ## Instalación
 
-Descarga `cad2bambu-setup-0.4.0-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Descarga `cad2bambu-setup-0.5.0-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 El instalador no lleva la firma que busca Windows, así que SmartScreen puede mostrarte un aviso. Antes, compara el archivo con el SHA-256 publicado en la página de la versión. En PowerShell, desde la carpeta donde lo guardaste:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.4.0-x64.exe
+Get-FileHash .\cad2bambu-setup-0.5.0-x64.exe
 ```
 
 Si los dos valores coinciden, elige **Más información** y luego **Ejecutar de todas formas**. Si no coinciden, no ejecutes el archivo.
@@ -145,11 +145,11 @@ El instalador pregunta si quieres español o inglés y guarda la elección en `c
 Ábrela desde el menú Inicio con **cad2bambu**. Tiene cuatro partes:
 
 - **Conexiones.** Conecta, repara o desconecta Claude, ChatGPT/Codex y Antigravity. **Copiar datos de conexión** copia lo que necesita otra app compatible con MCP. No hay clave ni contraseña: tu app de IA ejecuta cad2bambu en esta PC. Después de un cambio, cierra la app de IA por completo y vuelve a abrirla.
-- **Piezas.** Muestra las últimas piezas, con sus medidas y colores, y botones para abrir cada una en Bambu Studio o abrir su carpeta. Solo salen las piezas creadas desde la versión 0.2.0.
+- **Piezas.** Muestra las últimas piezas, con sus medidas, colores, tiempo y peso, y botones para abrir cada una en Bambu Studio, abrir su carpeta o verla de cerca. Arrastra por la regla de capas para ver el corte a cualquier altura. Solo salen las piezas creadas desde la versión 0.2.0.
 - **Estado.** Comprueba lo que cad2bambu necesita en esta PC y ofrece **Reparar** en lo que falte.
 - **Ajustes.** Filamentos que puedes cargar, idioma, apariencia (clara, oscura o como Windows) y avisos de Windows.
 
-Tus apps de IA y los comandos funcionan igual con la ventana cerrada. La ventana usa Microsoft Edge WebView2, que Windows 11 ya incluye.
+Tus apps de IA y los comandos funcionan igual con la ventana cerrada. La ventana dibuja con la tarjeta gráfica, a través de DirectX 11, y también funciona sin ella.
 
 ## Uso
 
@@ -398,8 +398,8 @@ Requisitos: el toolchain de Rust fijado en `rust-toolchain.toml`, y para el inst
 
 - `cargo xtask check`: revisa las reglas del repositorio (archivos obligatorios, versiones de dependencias y comentarios) y luego ejecuta `cargo fmt --check`, `cargo clippy --workspace --all-targets` y `cargo test --workspace`.
 - `cargo xtask dist`: ejecuta `check` y luego compila `cad2bambu.exe` y `cad2bambu-panel.exe` en modo release con el runtime de C estático, en `dist\`, sustituyendo las rutas locales por nombres fijos, y genera `dist\THIRD_PARTY_LICENSES.txt`. Falla si un binario aún necesita `VCRUNTIME140.dll`, si contiene tu carpeta de usuario, tu nombre de usuario o la ruta del repositorio, o si una crate enlazada no trae el texto de su licencia.
-- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad` y Bambu Studio de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.4.0-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
-- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.4.0-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
+- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad` y Bambu Studio de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.5.0-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
+- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.5.0-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
 
 `cargo xtask installer` necesita estas variables:
 
