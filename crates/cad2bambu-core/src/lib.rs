@@ -8,6 +8,7 @@ mod cad_cli;
 pub mod cad_guard;
 mod cad_server;
 mod cad_watch;
+mod callouts;
 pub mod config;
 pub mod converter;
 mod dfm;
@@ -20,12 +21,17 @@ pub mod handoff;
 pub mod history;
 pub mod job;
 pub mod lang;
+mod logo;
 pub mod manifest;
 mod materials;
+mod measure;
 mod mesh;
 pub mod notifier;
 mod overlap;
+mod part;
+mod person_files;
 mod placement;
+mod pockets;
 mod prepare;
 mod process;
 pub mod profiles;
@@ -42,19 +48,23 @@ mod validation;
 
 pub use cad::{GeometryInspection, build_and_validate_script, inspect_3mf_geometry};
 pub use cad_server::{CadServerStop, guard_cad_job, stop_owned_cad_server};
+pub use callouts::{PartMeasure, Side, View};
 pub use converter::{convert_for_printer, parse_slice_summary, validate_layer_height};
 pub use engine::{ConversionEngine, LocalConversionEngine};
 pub use expected::validate_expected_geometry;
 pub use extruders::{ItemExtruders, plan_item_extruders};
-pub use fits::ExpectedFit;
+pub use fits::{ExpectedDistance, ExpectedFit};
 pub use job::{JobLease, unless_cancelled, validate_job_name};
 pub use lang::Language;
+pub use logo::{LogoReport, LogoRequest, LogoZone, inspect_logo};
 pub use manifest::{JobManifest, MANIFEST_SCHEMA_VERSION, ManifestFiles, ManifestPrinter};
 pub use materials::MATERIALS;
+pub use measure::{FitShape, Profile};
 pub use notifier::{
     NoopNotifier, Notice, NoticeKind, Notifier, WindowsToastNotifier, deliver_notice,
     select_notifier,
 };
+pub use part::{InspectedPart, PartRequest, PartUnit, inspect_part};
 pub use prepare::{CAD_FIRST_USE_MB, is_cad_prepared, prepare_cad};
 pub use profiles::{FlattenedBambuProfiles, flatten_bambu_profiles, validate_filament_colors};
 pub use strength::Strength;
@@ -159,9 +169,11 @@ pub struct ModelBuildRequest {
     pub expected_size_mm: Option<[f64; 3]>,
     #[serde(default)]
     pub expected_bodies: Option<usize>,
-    /// Agujeros donde entra otra pieza, uno por cada uno; vacío no se comprueba.
+    /// Agujeros y espigas que encajan con otra pieza, uno por cada uno; vacío no se comprueba.
     #[serde(default)]
     pub expected_fits: Vec<ExpectedFit>,
+    #[serde(default)]
+    pub expected_distances: Vec<ExpectedDistance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +187,12 @@ pub struct ModelValidationReport {
     pub bounds_mm: Option<[f64; 3]>,
     pub fits_bed: bool,
     pub snapshot_paths: Vec<PathBuf>,
+    /// Agujeros y espigas con la letra que llevan en las vistas.
+    #[serde(default)]
+    pub measures: Vec<PartMeasure>,
+    /// Los que no caben en las vistas y se quedan sin letra.
+    #[serde(default)]
+    pub unlettered: usize,
     pub findings: Vec<String>,
     pub source_3mf: PathBuf,
 }
@@ -211,6 +229,21 @@ pub struct SliceSummary {
     pub warnings: Vec<String>,
     pub printer_model_id: String,
     pub filament_maps: String,
+}
+
+impl ModelValidationReport {
+    /// Una línea por cada letra de las vistas.
+    pub fn measure_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.measures.iter().map(PartMeasure::text).collect();
+        if self.unlettered > 0 {
+            lines.push(tr!(
+                es: "Sin letra: {} agujeros o espigas más, de otras medidas",
+                en: "Without a letter: {} more holes or pegs, of other sizes",
+                self.unlettered,
+            ));
+        }
+        lines
+    }
 }
 
 /// Un 0 del laminado nunca es una medida: o no se pudo leer o no llega a lo que se muestra.

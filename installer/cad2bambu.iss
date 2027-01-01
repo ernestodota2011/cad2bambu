@@ -5,7 +5,7 @@
 #ifndef IdApp
   #define IdApp "{{8D6B5A3C-4B3D-4F55-9D5E-8B59B4E2A711}"
 #endif
-#define MyAppVersion "0.5.0"
+#define MyAppVersion "0.6.0"
 #define MyAppPublisher "AetherLogik"
 #define MyAppURL "https://github.com/ernestodota2011/cad2bambu"
 #define MyAppExeName "cad2bambu.exe"
@@ -554,7 +554,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Path: String;
+  Path, Reason: String;
 begin
   if CurStep <> ssPostInstall then
     exit;
@@ -562,6 +562,9 @@ begin
   SaveLanguage;
   if WizardIsTaskSelected('add_to_path') and not ReadUserPath(Path) then
     Warn(FmtMessage(CustomMessage('PathNotChanged'), [ExpandConstant('{app}')]));
+  { Una actualización silenciosa no pasa por setup, y la guía de las apps de IA se quedaría en la anterior. }
+  if RunApp('refresh-skill', Reason) <> 0 then
+    Warn(Reason);
   if HasChosenClients then
     InstallChosenClients;
 end;

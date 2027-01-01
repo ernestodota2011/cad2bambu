@@ -1,14 +1,17 @@
 use crate::cad_cli::{CAD_FIRST_USE_TIMEOUT, CAD_TIMEOUT, cad_failed, run_cad, run_cad_with};
 use crate::cad_server::CadServerSession;
 use crate::cad_watch::{CadWatch, PartBuilder, not_watched};
+use crate::callouts::{View, part_measures, view_lines};
 use crate::dfm;
 use crate::expected::{expected_geometry_findings, validate_expected_geometry};
 use crate::fits::fit_findings;
-use crate::job::{EXTRA_VIEWS, JobLease, absolute, is_same_file};
+use crate::job::{JobLease, absolute, is_same_file};
 use crate::manifest::relative_name;
+use crate::measure::{Feature, measure_part};
 use crate::mesh::count_bodies;
 use crate::overlap::{find_overlap, triangles};
 use crate::placement::read_color_zones;
+use crate::pockets::sealed_pockets;
 use crate::profiles::format_dim;
 use crate::threemf::io_err;
 use crate::validation::{ModelVerdict, owns_script, sha256_of};
@@ -150,6 +153,7 @@ pub(crate) async fn build_in_job(
         req.expected_size_mm,
         req.expected_bodies,
         &req.expected_fits,
+        &req.expected_distances,
     )?;
     let script = absolute(&req.script_path)?;
     if !script.is_file() {
@@ -312,79 +316,88 @@ async fn build_with_server(
     .map(format_dim)
     .join("x");
     let nozzle = format_dim(printer.nozzle_mm);
-    let dfm_args = |kind, source| {
-        [
-            kind,
-            "dfm",
-            source,
-            "--process",
-            "printing",
-            "--technology",
-            "fdm",
-            "--build-volume",
-            &build_volume,
-            "--nozzle",
-            &nozzle,
-            "--json",
-        ]
-    };
-    let mesh_args = dfm_args("threemf", source_arg.as_str());
-    let exact_args = model_id
-        .as_deref()
-        .filter(|_| !req.expected_fits.is_empty())
-        .map(|id| dfm_args("model", id));
-    // La malla no dice qué es un agujero: los encajes se miden en el modelo del que sale.
-    let measure_fits = async {
-        match &exact_args {
-            Some(args) => run_cad(toolchain, args, &run_dir, CAD_FIRST_USE_TIMEOUT)
-                .await
-                .map(Some),
-            None => Ok(None),
-        }
-    };
-    let mut views = vec![("iso", layout.preview_png.clone())];
-    views.extend(
-        EXTRA_VIEWS
-            .iter()
-            .map(|view| (*view, layout.view_png(view))),
-    );
-    let [iso, front, right, top] = [0, 1, 2, 3].map(|index| {
-        let (camera, target) = &views[index];
-        snapshot(
-            toolchain,
-            &run_dir,
-            &source_arg,
-            camera,
-            stage.staged(target),
-        )
-    });
-    let (dfm, exact, ..) = tokio::try_join!(
-        run_cad(toolchain, &mesh_args, &run_dir, CAD_FIRST_USE_TIMEOUT),
-        measure_fits,
-        iso,
-        front,
-        right,
-        top
-    )?;
-
+    let dfm_args = [
+        "threemf",
+        "dfm",
+        &source_arg,
+        "--process",
+        "printing",
+        "--technology",
+        "fdm",
+        "--build-volume",
+        &build_volume,
+        "--nozzle",
+        &nozzle,
+        "--json",
+    ];
     let geom = inspect_3mf_geometry(&staged_3mf, printer)?;
     let meshes = read_placed_meshes(&staged_3mf)?;
+    let view = |camera, measures, target: PathBuf| {
+        let target = stage.staged(&target);
+        snapshot(toolchain, &run_dir, &source_arg, camera, measures, target)
+    };
+    // La malla no dice qué es un agujero: se miden en el modelo del que sale, y las vistas llevan sus
+    // medidas.
+    let measured_views = async {
+        let measured = match &model_id {
+            Some(id) => Some(measure_part(toolchain, id, watch.path()).await),
+            None => None,
+        };
+        let features = measured.as_ref().and_then(|found| found.as_ref().ok());
+        let features = features.map(Vec::as_slice).unwrap_or_default();
+        let marked = part_measures(features);
+        let [low, high] = corners(&meshes);
+        let [front, right, top] = [View::Front, View::Right, View::Top].map(|side| {
+            let lines = view_lines(side, low, high, &marked.measures, features);
+            let camera = side.camera();
+            let file = watch.path().join(format!("{camera}.json"));
+            async {
+                let (lines, file) = (lines, file);
+                fs::write(&file, lines.to_string()).map_err(io_err)?;
+                view(camera, Some(file), layout.view_png(camera)).await
+            }
+        });
+        tokio::try_join!(front, right, top)?;
+        Ok((measured, marked))
+    };
+    let (dfm, (measured, marked), ()) = tokio::try_join!(
+        run_cad(toolchain, &dfm_args, &run_dir, CAD_FIRST_USE_TIMEOUT),
+        measured_views,
+        view("iso", None, layout.preview_png.clone()),
+    )?;
+    let features: Option<&[Feature]> = measured
+        .as_ref()
+        .and_then(|measured| measured.as_deref().ok());
+    let sealed = sealed_pockets(&req.expected_fits, features.unwrap_or_default());
     let design = dfm::Design {
         zones: read_color_zones(&staged_3mf)?,
         has_expected_bodies: req.expected_bodies == Some(geom.body_count),
         overlap: find_overlap(&meshes),
         triangles: triangles(&meshes),
+        pockets: sealed.pockets.clone(),
     };
     let (dfm_passed, dfm_findings) = dfm::read_report(&dfm, &design)?;
     let mut findings = geom.findings;
     findings.extend(dfm_findings);
+    if let Some(Err(e)) = &measured {
+        findings.push(tr!(
+            es: "No se pudieron medir los agujeros de la pieza, y las vistas van sin sus letras: {}",
+            en: "The holes of the part could not be measured, and the views have no letters for them: {}",
+            e.message,
+        ));
+    }
     let mut missing = expected_geometry_findings(
         req.expected_size_mm,
         req.expected_bodies,
         geom.bounds_mm,
         geom.body_count,
     );
-    missing.extend(fit_findings(&req.expected_fits, exact.as_ref()));
+    missing.extend(fit_findings(
+        &req.expected_fits,
+        &req.expected_distances,
+        features,
+    ));
+    missing.extend(sealed.impossible);
     let passed = geom.fits_bed
         && geom.has_closed_mesh
         && geom.object_count > 0
@@ -401,7 +414,7 @@ async fn build_with_server(
         .transpose()
         .map_err(io_err)?;
     ModelVerdict::new(&staged_3mf, passed, &findings, script_sha256)?
-        .with_fits(!req.expected_fits.is_empty())
+        .with_fits(!req.expected_fits.is_empty(), sealed.pockets)
         .save(&stage.staged(&layout.validation_json))?;
     stage.adopt_run_files(layout)?;
 
@@ -412,7 +425,12 @@ async fn build_with_server(
         body_count: geom.body_count,
         bounds_mm: geom.bounds_mm,
         fits_bed: geom.fits_bed,
-        snapshot_paths: views.into_iter().map(|(_, path)| path).collect(),
+        snapshot_paths: [layout.preview_png.clone()]
+            .into_iter()
+            .chain(layout.extra_views())
+            .collect(),
+        measures: marked.measures,
+        unlettered: marked.unlettered,
         findings,
         source_3mf: layout.cad_3mf.clone(),
     })
@@ -427,26 +445,18 @@ async fn snapshot(
     cwd: &Path,
     source: &str,
     camera: &str,
+    measures: Option<PathBuf>,
     target: PathBuf,
 ) -> Result<(), CoreError> {
-    let out = run_cad(
-        toolchain,
-        &[
-            "threemf",
-            "snapshot",
-            source,
-            &target.to_string_lossy(),
-            "--camera",
-            camera,
-            "--width",
-            VIEW_SIZE[0],
-            "--height",
-            VIEW_SIZE[1],
-        ],
-        cwd,
-        CAD_TIMEOUT,
-    )
-    .await?;
+    let target_arg = target.to_string_lossy();
+    let measures = measures.map(|file| file.to_string_lossy().into_owned());
+    let [width, height] = VIEW_SIZE;
+    let mut args = vec!["threemf", "snapshot", source, &target_arg];
+    args.extend(["--camera", camera, "--width", width, "--height", height]);
+    if let Some(file) = &measures {
+        args.extend(["--measurements", file]);
+    }
+    let out = run_cad(toolchain, &args, cwd, CAD_TIMEOUT).await?;
     if out.success() && target.is_file() {
         return Ok(());
     }
@@ -461,6 +471,19 @@ async fn snapshot(
             en: "Check that the .3mf is valid and that the cad graphics engine is available.",
         ),
     ))
+}
+
+/// Las dos esquinas de la caja que encierra la pieza.
+fn corners(meshes: &[PlacedMesh]) -> [[f64; 3]; 2] {
+    let first = meshes.iter().find_map(|mesh| mesh.vertices.first());
+    let mut corners = [first.copied().unwrap_or_default(); 2];
+    for vertex in meshes.iter().flat_map(|mesh| &mesh.vertices) {
+        for (axis, value) in vertex.iter().enumerate() {
+            corners[0][axis] = corners[0][axis].min(*value);
+            corners[1][axis] = corners[1][axis].max(*value);
+        }
+    }
+    corners
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1356,11 +1379,17 @@ mod tests {
     use crate::cad_server::tests::{FakeCad, Worker, turn_on_with};
     use crate::cad_watch::WATCH_PREFIX;
     use crate::cad_watch::tests::{ARMED, BROKEN};
-    use crate::fits::tests::{BEARING_SEAT, exact_report, hole};
+    use crate::fits::tests::BEARING_SEAT;
     use crate::job::STAGE_PREFIX;
     use crate::lang::{Language, use_in_this_thread};
+    use crate::measure::tests::{answer, hole};
     use crate::prepare::CAD_FIRST_USE_MB;
     use crate::temp_dirs::TrackedDir;
+    use crate::threemf::{open_3mf, read_zip_string};
+    use crate::{
+        ExpectedDistance, ExpectedFit, FitShape, LogoRequest, PartRequest, PartUnit, Profile,
+        inspect_logo, inspect_part,
+    };
     use std::io::Write;
     use tempfile::TempDir;
     use zip::ZipWriter;
@@ -1695,6 +1724,7 @@ mod tests {
             expected_size_mm: None,
             expected_bodies: None,
             expected_fits: Vec::new(),
+            expected_distances: Vec::new(),
         }
     }
 
@@ -1889,13 +1919,13 @@ mod tests {
             let path = cad.root.path().join("out/caja/validation.json");
             serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()
         };
-        build(&cad, BUILT, ARMED, |_| {}).await.unwrap();
-        assert_eq!(cad.calls("model dfm"), 0, "sin encajes no hay qué medir");
+        let plain = build(&cad, BUILT, ARMED, |_| {}).await.unwrap();
+        assert!(plain.measures.is_empty());
         assert_eq!(cad.calls("--tolerance 0.02"), 1, "la malla sale fina");
         assert!(verdict().get("has_fits").is_none());
 
         for (diameter, passes) in [(22.2, true), (21.0, false)] {
-            cad.prepare_exact_dfm(&exact_report(&[hole(diameter, 7.0, 0.0, true)]));
+            cad.prepare_measures(&answer(&[hole(diameter, 7.0, [50.0, 10.0, 16.5], true)]));
             let report = build(&cad, BUILT, ARMED, |req| {
                 req.expected_fits = vec![BEARING_SEAT]
             })
@@ -1904,6 +1934,7 @@ mod tests {
             assert_eq!(report.passed, passes, "{report:?}");
             assert_eq!(verdict()["passed"], passes);
             assert_eq!(verdict()["has_fits"], true);
+            assert_eq!(report.measures[0].letter, 'A');
             if !passes {
                 assert!(
                     report.findings[0].starts_with("Encaje distinto"),
@@ -1912,13 +1943,34 @@ mod tests {
             }
         }
         assert_eq!(
-            cad.calls("model dfm d23f0824-128b-5f33-ac5c-7fd0a6a3a450"),
-            2
+            cad.calls("model export d23f0824-128b-5f33-ac5c-7fd0a6a3a450"),
+            6,
+            "la malla y la geometría exacta de las tres piezas"
         );
+        assert_eq!(
+            cad.calls("--camera top --width 1200 --height 900 --measurements"),
+            3
+        );
+        assert_eq!(cad.calls("--camera iso"), 3);
+        assert_eq!(
+            cad.calls("--measurements"),
+            9,
+            "la de la ventana va sin medidas"
+        );
+
+        // Sin encajes pedidos, no poder medir se dice, pero no tumba la pieza.
+        cad.prepare_measures("{");
+        for (fits, passes) in [(Vec::new(), true), (vec![BEARING_SEAT], false)] {
+            let report = build(&cad, BUILT, ARMED, |req| req.expected_fits = fits)
+                .await
+                .unwrap();
+            assert_eq!(report.passed, passes, "{report:?}");
+            let said = |finding: &String| finding.contains("las vistas van sin sus letras");
+            assert!(report.findings.iter().any(said), "{report:?}");
+        }
 
         // Un script que guarda su propio .3mf no deja geometría exacta.
         write_four_bodies(&cad.written_by_the_script().join("caja.3mf"));
-        cad.prepare_exact_dfm(&exact_report(&[hole(22.2, 7.0, 0.0, true)]));
         let report = build(&cad, "caja.3mf\n", ARMED, |req| {
             req.expected_fits = vec![BEARING_SEAT];
         })
@@ -2108,6 +2160,47 @@ mod tests {
     }
 
     const BROKEN_CAT: &str = include_str!("../tests/fixtures/gato_defectuoso.py");
+    /// Ninguno de los intentos de reparación sirve con este corte.
+    const BROKEN_RING: &str = r#"import build123d as bd
+from cad import model
+
+@model
+def anillo():
+    pieza = bd.Torus(20, 6)
+    pieza -= bd.Pos(1.3559, 25.8719, 1.05) * bd.Sphere(2.2)
+    return pieza
+
+if __name__ == "__main__":
+    anillo()
+"#;
+    /// El motor da esta unión por hecha y deja la bola suelta.
+    const LOOSE_BALL: &str = r#"import build123d as bd
+from cad import model
+
+@model
+def perilla():
+    return bd.Cylinder(15, 30) + bd.Pos(0, 15, 0) * bd.Sphere(3)
+
+if __name__ == "__main__":
+    perilla()
+"#;
+    /// Un motor que dice haber hecho el taladro y devuelve la pieza sin tocar. El taladro es mucho más largo.
+    const UNDRILLED: &str = r#"import build123d as bd
+from cad import model
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+
+@model
+def taco():
+    taco = bd.Solid.make_box(20, 20, 20)
+    class Unwilling(BRepAlgoAPI_Cut):
+        def Shape(self):
+            return taco.wrapped
+    drill = bd.Solid.make_cylinder(2, 400, bd.Plane((10, 10, -190)))
+    return taco._bool_op([taco], [drill], Unwilling())
+
+if __name__ == "__main__":
+    taco()
+"#;
     const PASSIVE_WATCH: &str = r#"import os, pathlib
 note = pathlib.Path(__file__).with_name(f"{os.getpid()}.jsonl")
 note.write_text('{"event": "armed", "worker": true}\n', encoding="utf-8")
@@ -2116,7 +2209,7 @@ note.write_text('{"event": "armed", "worker": true}\n', encoding="utf-8")
     /// Uso: `CAD2BAMBU_CAD_EXE=<cad.exe>` y `--ignored`. Arranca y apaga el servidor de cad del usuario.
     #[tokio::test]
     #[ignore = "ejecuta el cad real y tarda alrededor de un minuto"]
-    async fn the_cat_that_lost_its_body_is_stopped_by_each_defense_alone() {
+    async fn a_real_cut_that_breaks_the_part_is_repaired_or_stopped() {
         let _language = use_in_this_thread(Language::Es);
         let toolchain = ToolchainPaths::discover_cad().unwrap();
         let root = tempfile::Builder::new()
@@ -2143,12 +2236,17 @@ note.write_text('{"event": "armed", "worker": true}\n', encoding="utf-8")
             built
         };
 
-        let stopped = build("vigilado", BROKEN_CAT, false).await.unwrap_err();
+        let repaired = build("vigilado", BROKEN_CAT, false).await.unwrap();
+        assert!(repaired.passed, "{:?}", repaired.findings);
+        assert_eq!(repaired.body_count, 1);
+
+        let stopped = build("anillo", BROKEN_RING, false).await.unwrap_err();
         assert_eq!(stopped.code, ErrorCode::ValidationFailed, "{stopped}");
-        assert!(stopped.message.contains("línea 10"), "{stopped}");
-        // La superficie también queda rota: sin mirar el motivo, no se sabría si se midió el volumen.
-        assert!(stopped.message.contains("fuera de lo posible"), "{stopped}");
-        assert!(!root.path().join("vigilado/vigilado.cad.3mf").exists());
+        assert!(
+            stopped.message.contains("línea 7 de anillo.py"),
+            "{stopped}"
+        );
+        assert!(!root.path().join("anillo/anillo.cad.3mf").exists());
 
         let rejected = build("medido", BROKEN_CAT, true).await.unwrap();
         assert!(!rejected.passed);
@@ -2160,18 +2258,328 @@ note.write_text('{"event": "armed", "worker": true}\n', encoding="utf-8")
                 rejected.findings
             );
         }
+    }
 
-        let mut advised = BROKEN_CAT.to_string();
-        for x in ["-5", "5"] {
-            advised = advised.replace(
-                &format!("bd.Pos({x}, -14, 32) *"),
-                &format!("bd.Plane(origin=({x}, -14, 32), z_dir=({x}, -12, 1)).location *"),
-            );
-        }
-        assert_eq!(advised.matches("z_dir").count(), 2);
-        let healthy = build("corregido", &advised, false).await.unwrap();
-        assert!(healthy.passed, "{:?}", healthy.findings);
-        assert_eq!(healthy.body_count, 1);
+    /// Uso: como la anterior.
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real"]
+    async fn a_real_hole_that_was_not_drilled_is_stopped() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = TempDir::new().unwrap();
+        let script = root.path().join("taco.py");
+        fs::write(&script, UNDRILLED).unwrap();
+        let req = ModelBuildRequest {
+            job_name: "taco".into(),
+            ..request(&script, root.path())
+        };
+        let stopped = build_and_validate_script(&toolchain, &req)
+            .await
+            .unwrap_err();
+        assert!(stopped.message.contains("línea 12 de taco.py"), "{stopped}");
+    }
+
+    /// Uso: como la anterior.
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real"]
+    async fn a_real_join_that_was_not_done_is_repaired() {
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = TempDir::new().unwrap();
+        let script = root.path().join("perilla.py");
+        fs::write(&script, LOOSE_BALL).unwrap();
+        let req = ModelBuildRequest {
+            job_name: "perilla".into(),
+            expected_size_mm: Some([30.0, 33.0, 30.0]),
+            expected_bodies: Some(1),
+            ..request(&script, root.path())
+        };
+        let report = build_and_validate_script(&toolchain, &req).await.unwrap();
+        assert!(report.passed, "{:?}", report.findings);
+    }
+
+    #[tokio::test]
+    #[ignore = "ejecuta el cad y el Bambu Studio reales"]
+    async fn a_real_logo_comes_out_in_its_colors() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("Íñigo Peña logo ")
+            .tempdir()
+            .unwrap();
+        let logo = root.path().join("señal.png");
+        fs::write(&logo, include_bytes!("../tests/fixtures/logo.png")).unwrap();
+        let colors = ["#1F4E79", "#D9822B"].map(String::from);
+        let asked = LogoRequest {
+            path: logo.clone(),
+            width_mm: 60.0,
+            colors: colors.to_vec(),
+            keep_background: false,
+        };
+        let report = inspect_logo(&toolchain, &asked).await.unwrap();
+        // El aro y la barra azules, y el triángulo y la barra naranjas; la raya fina se pierde. Los dos
+        // azules se cortan juntos y casi se tocan, como dos letras.
+        let bodies = report.zones.iter().map(|zone| zone.bodies);
+        assert_eq!(bodies.collect::<Vec<_>>(), [2, 2], "{report:?}");
+        assert_eq!(report.background.as_deref(), Some("#FFFFFF"));
+        assert!(
+            matches!(report.findings.as_slice(), [lost] if lost.contains("más finos")),
+            "{:?}",
+            report.findings
+        );
+
+        let script = root.path().join("placa.py");
+        let source = format!(
+            r##"import build123d as bd
+from cad import model
+from cad2bambu import logo
+
+@model
+def placa():
+    plate = bd.Pos(0, 0, 1.5) * bd.Box(70, 36, 3)
+    plate.label, plate.color = "placa", bd.Color("#FFFFFF")
+    zones = logo(r"{}", 60, colors=["#1F4E79", "#D9822B"])
+    inlays = [bd.Pos(0, 0, 2) * zone for zone in zones.values()]
+    for inlay in inlays:
+        plate -= inlay
+    return bd.Compound(children=[plate, *inlays])
+
+if __name__ == "__main__":
+    placa()
+"##,
+            logo.display()
+        );
+        fs::write(&script, source).unwrap();
+        let req = ModelBuildRequest {
+            job_name: "placa".into(),
+            expected_size_mm: Some([70.0, 36.0, 3.0]),
+            expected_bodies: Some(5),
+            ..request(&script, root.path())
+        };
+        let report = build_and_validate_script(&toolchain, &req).await.unwrap();
+        assert!(report.passed, "{:?}", report.findings);
+
+        let req = crate::ConvertRequest {
+            job_id: None,
+            source_3mf: report.source_3mf,
+            output_dir: root.path().to_path_buf(),
+            job_name: "placa".into(),
+            filament_colors: [&["#FFFFFF".into()], &colors[..]].concat(),
+            layer_height_mm: None,
+            strength: crate::Strength::Normal,
+            printer: PrinterSpec::bambu_p2s_default(),
+        };
+        let done = crate::converter::convert_for_printer(&toolchain, &req)
+            .await
+            .unwrap();
+        let used = &done.summary.filaments;
+        assert!(used.len() == 3 && used.iter().all(|one| one.used_grams > 0.0));
+    }
+
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real"]
+    async fn a_real_stl_is_measured_and_changed() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("Íñigo Peña soporte ")
+            .tempdir()
+            .unwrap();
+        let mesh = include_bytes!("../tests/fixtures/soporte.stl");
+        let [whole, torn] = ["señal.stl", "rota.stl"].map(|name| root.path().join(name));
+        fs::write(&whole, mesh).unwrap();
+        // El mismo archivo con un triángulo menos.
+        let [header, triangles] = [&mesh[..80], &mesh[84..mesh.len() - 50]];
+        let count = u32::try_from(triangles.len() / 50).unwrap().to_le_bytes();
+        fs::write(&torn, [header, &count, triangles].concat()).unwrap();
+
+        let unit = PartUnit::Millimeters;
+        let inspect = async |path: &Path| {
+            let path = path.to_path_buf();
+            inspect_part(&toolchain, &PartRequest { path, unit }).await
+        };
+        let found = inspect(&whole).await.unwrap().report;
+        let size = found.bounds_mm.unwrap().map(f64::round);
+        assert_eq!((size, found.body_count), ([40.0, 30.0, 8.0], 1));
+        let [hole] = found.measures.as_slice() else {
+            panic!("{:?}", found.measures);
+        };
+        assert!(hole.through && hole.profile.matches(&Profile::round(6.0, 8.0)));
+        let center = hole.centers_mm[0].map(|value| (value * 100.0).round() / 100.0);
+        assert_eq!(center, [10.0, 0.0, 4.0]);
+        let error = inspect(&torn).await.unwrap_err();
+        assert!(error.message.contains("malla rota"), "{error}");
+
+        let script = root.path().join("ancho.py");
+        let source = format!(
+            r##"import build123d as bd
+from cad import model
+from cad2bambu import load_part
+
+@model
+def ancho():
+    part = load_part(r"{}")
+    part -= bd.Pos(10, 0, 4) * bd.Cylinder(4.1, 8)
+    part += bd.Pos(-10, 0, 10) * bd.Box(6, 6, 4)
+    return part
+
+if __name__ == "__main__":
+    ancho()
+"##,
+            whole.display()
+        );
+        fs::write(&script, source).unwrap();
+        let req = ModelBuildRequest {
+            job_name: "ancho".into(),
+            expected_size_mm: Some([40.0, 30.0, 12.0]),
+            expected_bodies: Some(1),
+            expected_fits: vec![ExpectedFit::round_hole(8.2, 8.0)],
+            ..request(&script, root.path())
+        };
+        let report = build_and_validate_script(&toolchain, &req).await.unwrap();
+        assert!(report.passed, "{:?}", report.findings);
+    }
+
+    /// Dos imanes redondos y una tuerca, cada uno en su hueco cerrado, y una tapa de otro color.
+    const MAGNETS: &str = r##"import build123d as bd
+from cad import model
+
+@model
+def iman():
+    up = (bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    base = bd.Cylinder(20, 4.4, align=up)
+    for x in (-10, 10):
+        base -= bd.Pos(x, 0, 1.2) * bd.Cylinder(3.1, 2.3, align=up)
+    base -= bd.Pos(0, 10, 1.2) * bd.extrude(bd.RegularPolygon(2.85, 6, major_radius=False), 3.2)
+    lid = bd.Pos(0, 0, 4.4) * bd.Cylinder(20, 1.6, align=up)
+    base.color, lid.color = bd.Color("#4A6FA5"), bd.Color("#D9822B")
+    base.label, lid.label = "base", "tapa"
+    return bd.Compound(children=[base, lid])
+
+if __name__ == "__main__":
+    iman()
+"##;
+
+    /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
+    #[tokio::test]
+    #[ignore = "ejecuta el cad y el Bambu Studio reales"]
+    async fn a_real_magnet_goes_in_with_the_print_stopped_and_no_supports() {
+        let toolchain = ToolchainPaths::discover().unwrap();
+        let root = TempDir::new().unwrap();
+        let script = root.path().join("iman.py");
+        fs::write(&script, MAGNETS).unwrap();
+        let nut = Profile {
+            shape: FitShape::Hexagon,
+            diameter_mm: None,
+            width_mm: Some(5.7),
+            length_mm: None,
+            depth_mm: 3.2,
+        };
+        let nut = ExpectedFit {
+            profile: nut,
+            peg: false,
+        };
+        let magnet = ExpectedFit::round_hole(6.2, 2.3);
+        let req = ModelBuildRequest {
+            job_name: "iman".into(),
+            expected_size_mm: Some([40.0, 40.0, 6.0]),
+            expected_bodies: Some(2),
+            expected_fits: vec![magnet, magnet, nut],
+            ..request(&script, root.path())
+        };
+        let report = build_and_validate_script(&toolchain, &req).await.unwrap();
+        assert!(report.passed, "{:?}", report.findings);
+        assert!(
+            !report.findings.iter().any(|said| said.contains("hueco")),
+            "{:?}",
+            report.findings
+        );
+        let req = crate::ConvertRequest {
+            job_id: None,
+            source_3mf: report.source_3mf,
+            output_dir: root.path().to_path_buf(),
+            job_name: "iman".into(),
+            filament_colors: vec!["#4A6FA5".into(), "#D9822B".into()],
+            layer_height_mm: None,
+            strength: crate::Strength::Normal,
+            printer: PrinterSpec::bambu_p2s_default(),
+        };
+        let done = crate::converter::convert_for_printer(&toolchain, &req)
+            .await
+            .unwrap();
+        let mut sliced = open_3mf(&done.sliced_gcode_3mf).unwrap();
+        let gcode = read_zip_string(&mut sliced, "Metadata/plate_1.gcode").unwrap();
+        assert_eq!(crate::pockets::read_pauses(&gcode), [3.8, 4.6]);
+        assert!(!gcode.contains("; FEATURE: Support"));
+    }
+
+    /// Un agujero de cada forma, una cavidad cerrada, una espiga y un taladro por la izquierda.
+    const EVERY_SHAPE: &str = r#"import build123d as bd
+from cad import model
+
+@model
+def formas():
+    part = bd.Pos(0, 0, 10) * bd.Box(80, 50, 20)
+    part -= bd.Pos(25, 0, 0) * bd.extrude(bd.RegularPolygon(2.75, 6, major_radius=False), 20)
+    part -= bd.Pos(0, 12, 15) * bd.extrude(bd.SlotOverall(20, 5), 10)
+    part -= bd.Pos(0, -12, 15) * bd.extrude(bd.Rectangle(12, 8), 10)
+    part -= bd.Pos(-25, 0, 14) * (bd.Cylinder(3, 12) & bd.Pos(-1, 0, 0) * bd.Box(6, 9, 20))
+    part -= bd.Pos(25, 15, 8) * bd.Cylinder(5, 3)
+    part -= bd.Pos(-37, -18, 10) * bd.Rot(0, 90, 0) * bd.Cylinder(2, 6)
+    part += bd.Pos(0, 0, 22) * bd.Cylinder(3, 4)
+    return part
+
+if __name__ == "__main__":
+    formas()
+"#;
+
+    /// Uso: como la anterior.
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real"]
+    async fn a_real_part_has_every_shape_measured_and_lettered() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("Íñigo Peña formas ")
+            .tempdir()
+            .unwrap();
+        let script = root.path().join("formas.py");
+        fs::write(&script, EVERY_SHAPE).unwrap();
+        let hexagon = ExpectedFit {
+            profile: Profile {
+                shape: FitShape::Hexagon,
+                diameter_mm: None,
+                width_mm: Some(5.5),
+                length_mm: None,
+                depth_mm: 20.0,
+            },
+            peg: false,
+        };
+        let req = ModelBuildRequest {
+            job_name: "formas".into(),
+            expected_size_mm: Some([80.0, 50.0, 24.0]),
+            expected_bodies: Some(1),
+            expected_fits: vec![hexagon, ExpectedFit::round_hole(10.0, 3.0)],
+            expected_distances: vec![ExpectedDistance {
+                from: 1,
+                to: 2,
+                mm: 15.0,
+            }],
+            ..request(&script, root.path())
+        };
+        let report = build_and_validate_script(&toolchain, &req).await.unwrap();
+        assert!(report.passed, "{:?}", report.findings);
+        assert_eq!(
+            report.measure_lines(),
+            [
+                "A: agujero redondo de 10 mm de diámetro y 3 mm de profundidad, cerrado por dentro. Centro en (25, 15, 8)",
+                "B: ranura de 20 x 5 mm y 5 mm de profundidad. Centro en (0, 12, 17.5)",
+                "C: agujero en D de 6 mm de diámetro, 5 mm en la cara plana y 12 mm de profundidad. Centro en (-25, 0, 14)",
+                "D: agujero hexagonal de 5.5 mm entre caras y 20 mm de profundidad, pasante. Centro en (25, 0, 10)",
+                "E: hueco rectangular de 12 x 8 mm y 5 mm de profundidad. Centro en (0, -12, 17.5)",
+                "F: agujero redondo de 4 mm de diámetro y 6 mm de profundidad, por la izquierda. Centro en (-37, -18, 10)",
+                "G: espiga redonda de 6 mm de diámetro y 4 mm de largo. Centro en (0, 0, 22)",
+            ]
+        );
     }
 
     /// Un spinner con el asiento de un rodamiento repartido en dos colores.
@@ -2259,8 +2667,18 @@ if __name__ == "__main__":
         let session = CadServerSession::open(&toolchain).await.unwrap();
         for (name, diameter, depth, finding) in [
             ("bien", "22.2", "7", None),
-            ("estrecho", "21.0", "7", Some("miden 21 x 7 mm")),
-            ("corto", "22.2", "5", Some("miden 22.2 x 5 mm")),
+            (
+                "estrecho",
+                "21.0",
+                "7",
+                Some("redondo de 21 mm de diámetro y 7 mm de"),
+            ),
+            (
+                "corto",
+                "22.2",
+                "5",
+                Some("redondo de 22.2 mm de diámetro y 5 mm de"),
+            ),
         ] {
             let script = root.path().join(format!("{name}.py"));
             let source = SPINNER

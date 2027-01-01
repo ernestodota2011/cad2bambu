@@ -1,7 +1,9 @@
 use cad2bambu_core::Strength;
 use cad2bambu_core::cad_guard::{GUARD_COMMAND, GUARD_WAIT};
 use cad2bambu_core::filaments::{MAX_FILAMENTS, slots_from_text};
-use cad2bambu_core::{ExpectedFit, Language, tr, validate_expected_geometry};
+use cad2bambu_core::{
+    ExpectedDistance, ExpectedFit, FitShape, Language, Profile, tr, validate_expected_geometry,
+};
 use cad2bambu_setup::AgentClientKind;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +28,7 @@ pub enum CliCommand {
         expected_size_mm: Option<[f64; 3]>,
         expected_bodies: Option<usize>,
         expected_fits: Vec<ExpectedFit>,
+        expected_distances: Vec<ExpectedDistance>,
         json: bool,
     },
     Convert {
@@ -54,6 +57,8 @@ pub enum CliCommand {
     },
     /// Lo usa el instalador antes de reemplazar o borrar archivos; no sale en la ayuda.
     StopCadServer,
+    /// Lo usa el instalador después de actualizar; no sale en la ayuda.
+    RefreshSkill,
     /// Uso interno: vigila un trabajo por si cad2bambu termina a la fuerza.
     GuardCadJob {
         record: PathBuf,
@@ -81,9 +86,11 @@ pub fn help_text() -> String {
         \x20                                                  Termina con 0 si todo está listo, 1 si algo falló y 2 si queda algo pendiente\n\
         \x20 install                                          Lo mismo que 'setup'\n\
         \x20 register-mcp [--exe <ruta>]                      Solo conecta cad2bambu a tus apps de IA\n\
-        \x20 build --script <ruta.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]\n\
+        \x20 build --script <ruta.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--expected-distance <N,N,mm>]... [--json]\n\
         \x20                                                  Compila script build123d/cad, genera PNG y valida cama, medidas (mm), cuerpos separados\n\
-        \x20                                                  y agujeros donde entra otra pieza (diámetro,profundidad en mm)\n\
+        \x20                                                  y agujeros donde entra otra pieza (diámetro,profundidad en mm). Otras formas: hexagon:entre caras,profundidad;\n\
+        \x20                                                  slot: o rectangle:largo,ancho,profundidad; d:diámetro,ancho,profundidad. Para una espiga, pon peg: delante.\n\
+        \x20                                                  --expected-distance: de qué encaje a cuál, por su orden desde 1, y cuántos mm de centro a centro\n\
         \x20 convert --input <ruta.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--material <nombre>] [--strength <normal|strong>] [--json] [--no-notify]\n\
         \x20                                                  Empaqueta proyecto .3mf P2S y lamina .gcode.3mf\n\
         \x20 mcp [--no-notify]                                Inicia el servidor MCP stdio para clientes IA\n\
@@ -112,9 +119,11 @@ pub fn help_text() -> String {
         \x20                                                  Ends with 0 if everything is ready, 1 if something failed and 2 if something is pending\n\
         \x20 install                                          Same as 'setup'\n\
         \x20 register-mcp [--exe <path>]                      Only connects cad2bambu to your AI apps\n\
-        \x20 build --script <path.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]\n\
+        \x20 build --script <path.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--expected-distance <N,N,mm>]... [--json]\n\
         \x20                                                  Runs a build123d/cad script, creates PNGs and checks the bed, size (mm), separate bodies\n\
-        \x20                                                  and holes another part goes into (diameter,depth in mm)\n\
+        \x20                                                  and holes another part goes into (diameter,depth in mm). Other shapes: hexagon:across flats,depth;\n\
+        \x20                                                  slot: or rectangle:length,width,depth; d:diameter,width,depth. For a peg, put peg: in front.\n\
+        \x20                                                  --expected-distance: from which fit to which one, by their order from 1, and how many mm from center to center\n\
         \x20 convert --input <path.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--material <name>] [--strength <normal|strong>] [--json] [--no-notify]\n\
         \x20                                                  Packages a P2S .3mf project and slices the .gcode.3mf\n\
         \x20 mcp [--no-notify]                                Starts the MCP stdio server for AI clients\n\
@@ -173,6 +182,7 @@ where
             parse_clients(&rest[0]).map(|clients| CliCommand::InstallClients { clients })
         }
         "stop-cad-server" if rest.is_empty() => Ok(CliCommand::StopCadServer),
+        "refresh-skill" if rest.is_empty() => Ok(CliCommand::RefreshSkill),
         "unregister-mcp" if rest.is_empty() => Ok(CliCommand::UnregisterMcp),
         GUARD_COMMAND if rest.len() == 1 || (rest.len() == 2 && rest[1] == GUARD_WAIT) => {
             Ok(CliCommand::GuardCadJob {
@@ -277,6 +287,7 @@ fn parse_build(args: &[String]) -> Result<CliCommand, String> {
     let mut expected_size_mm: Option<[f64; 3]> = None;
     let mut expected_bodies: Option<usize> = None;
     let mut expected_fits = Vec::new();
+    let mut expected_distances = Vec::new();
     let mut json = false;
 
     let mut idx = 0;
@@ -323,8 +334,17 @@ fn parse_build(args: &[String]) -> Result<CliCommand, String> {
                 let val = next_value(args, &mut idx, "--expected-fit")?;
                 expected_fits.push(parse_expected_fit(&val).ok_or_else(|| {
                     tr!(
-                        es: "--expected-fit necesita el diámetro y la profundidad de un agujero en milímetros, separados por una coma; por ejemplo 22.2,7 (recibido: '{val}').",
-                        en: "--expected-fit needs the diameter and depth of a hole in millimeters, separated by a comma; for example 22.2,7 (received: '{val}').",
+                        es: "--expected-fit necesita las medidas de un agujero en milímetros, separadas por comas: el diámetro y la profundidad, como 22.2,7, o la forma delante, como hexagon:5.5,2.5 o peg:d:6,5,10 (recibido: '{val}').",
+                        en: "--expected-fit needs the sizes of a hole in millimeters, separated by commas: the diameter and the depth, such as 22.2,7, or the shape in front, such as hexagon:5.5,2.5 or peg:d:6,5,10 (received: '{val}').",
+                    )
+                })?);
+            }
+            "--expected-distance" => {
+                let val = next_value(args, &mut idx, "--expected-distance")?;
+                expected_distances.push(parse_expected_distance(&val).ok_or_else(|| {
+                    tr!(
+                        es: "--expected-distance necesita dos encajes, por su orden desde 1, y los milímetros de centro a centro; por ejemplo 1,2,31 (recibido: '{val}').",
+                        en: "--expected-distance needs two fits, by their order from 1, and the millimeters from center to center; for example 1,2,31 (received: '{val}').",
                     )
                 })?);
             }
@@ -352,6 +372,10 @@ fn parse_build(args: &[String]) -> Result<CliCommand, String> {
             en: "The required argument --out <dir> is missing.",
         )
     })?;
+    validate_expected_geometry(None, None, &expected_fits, &[])
+        .map_err(|e| format!("--expected-fit: {e}"))?;
+    validate_expected_geometry(None, None, &expected_fits, &expected_distances)
+        .map_err(|e| format!("--expected-distance: {e}"))?;
     Ok(CliCommand::Build {
         script,
         out,
@@ -359,24 +383,70 @@ fn parse_build(args: &[String]) -> Result<CliCommand, String> {
         expected_size_mm,
         expected_bodies,
         expected_fits,
+        expected_distances,
         json,
     })
 }
 
 fn parse_expected_size(raw: &str) -> Option<[f64; 3]> {
     let size = parse_measures(raw)?;
-    validate_expected_geometry(Some(size), None, &[]).ok()?;
+    validate_expected_geometry(Some(size), None, &[], &[]).ok()?;
     Some(size)
 }
 
 fn parse_expected_fit(raw: &str) -> Option<ExpectedFit> {
-    let [diameter_mm, depth_mm] = parse_measures(raw)?;
-    let fit = ExpectedFit {
+    let (peg, rest) = match raw.trim().strip_prefix("peg:") {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    let (shape, sizes) = match rest.split_once(':') {
+        Some((name, sizes)) => {
+            let name = name.trim();
+            let shape = FitShape::ALL
+                .into_iter()
+                .find(|shape| shape.name() == name)?;
+            (shape, sizes)
+        }
+        None => (FitShape::Round, rest),
+    };
+    let (diameter_mm, width_mm, length_mm, depth_mm) = match shape {
+        FitShape::Round => {
+            let [diameter, depth] = parse_measures(sizes)?;
+            (Some(diameter), None, None, depth)
+        }
+        FitShape::Hexagon => {
+            let [width, depth] = parse_measures(sizes)?;
+            (None, Some(width), None, depth)
+        }
+        FitShape::Slot | FitShape::Rectangle => {
+            let [length, width, depth] = parse_measures(sizes)?;
+            (None, Some(width), Some(length), depth)
+        }
+        FitShape::D => {
+            let [diameter, width, depth] = parse_measures(sizes)?;
+            (Some(diameter), Some(width), None, depth)
+        }
+    };
+    let profile = Profile {
+        shape,
         diameter_mm,
+        width_mm,
+        length_mm,
         depth_mm,
     };
-    validate_expected_geometry(None, None, &[fit]).ok()?;
+    let fit = ExpectedFit { profile, peg };
+    validate_expected_geometry(None, None, &[fit], &[]).ok()?;
     Some(fit)
+}
+
+fn parse_expected_distance(raw: &str) -> Option<ExpectedDistance> {
+    let mut parts = raw.split(',').map(str::trim);
+    let distance = ExpectedDistance {
+        from: parts.next()?.parse().ok()?,
+        to: parts.next()?.parse().ok()?,
+        mm: parts.next()?.parse().ok()?,
+    };
+    parts.next().is_none().then_some(distance)
 }
 
 fn parse_measures<const N: usize>(raw: &str) -> Option<[f64; N]> {
@@ -646,7 +716,12 @@ mod tests {
                 assert!(help.contains(&format!("\n  {name} ")), "{name}");
             }
         }
-        for internal in ["stop-cad-server", "unregister-mcp", GUARD_COMMAND] {
+        for internal in [
+            "stop-cad-server",
+            "refresh-skill",
+            "unregister-mcp",
+            GUARD_COMMAND,
+        ] {
             assert!(!format!("{spanish}{english}").contains(internal));
         }
     }
@@ -850,6 +925,7 @@ mod tests {
                 expected_size_mm: None,
                 expected_bodies: None,
                 expected_fits: Vec::new(),
+                expected_distances: Vec::new(),
                 json: true,
             }
         );
@@ -862,6 +938,7 @@ mod tests {
                 expected_size_mm: None,
                 expected_bodies: None,
                 expected_fits: Vec::new(),
+                expected_distances: Vec::new(),
                 json: false,
             }
         );
@@ -907,16 +984,65 @@ mod tests {
     }
 
     #[test]
-    fn build_accepts_one_expected_fit_per_hole() {
-        let options = ["--expected-fit", "22.2,7", "--expected-fit", "6.1, 2"];
-        let Ok(CliCommand::Build { expected_fits, .. }) = build_with(&options) else {
+    fn build_accepts_one_expected_fit_per_hole_and_the_distances_between_them() {
+        let values = [
+            "22.2,7",
+            "round: 6.1, 2",
+            "hexagon:5.5,2.5",
+            "slot:12,4,3",
+            "peg:rectangle:20,10,5",
+            "peg:d:6,5,10",
+        ];
+        let mut options: Vec<&str> = values
+            .iter()
+            .flat_map(|value| ["--expected-fit", value])
+            .collect();
+        options.extend(["--expected-distance", "1, 2,31.5"]);
+        let Ok(CliCommand::Build {
+            expected_fits,
+            expected_distances,
+            ..
+        }) = build_with(&options)
+        else {
             panic!("{options:?}");
         };
-        let sizes: Vec<[f64; 2]> = expected_fits
-            .iter()
-            .map(|fit| [fit.diameter_mm, fit.depth_mm])
-            .collect();
-        assert_eq!(sizes, [[22.2, 7.0], [6.1, 2.0]]);
+        let fit = |shape, sizes: [Option<f64>; 3], depth_mm, peg| {
+            let [diameter_mm, width_mm, length_mm] = sizes;
+            let profile = Profile {
+                shape,
+                diameter_mm,
+                width_mm,
+                length_mm,
+                depth_mm,
+            };
+            ExpectedFit { profile, peg }
+        };
+        assert_eq!(
+            expected_fits,
+            [
+                ExpectedFit::round_hole(22.2, 7.0),
+                ExpectedFit::round_hole(6.1, 2.0),
+                fit(FitShape::Hexagon, [None, Some(5.5), None], 2.5, false),
+                fit(FitShape::Slot, [None, Some(4.0), Some(12.0)], 3.0, false),
+                fit(
+                    FitShape::Rectangle,
+                    [None, Some(10.0), Some(20.0)],
+                    5.0,
+                    true
+                ),
+                fit(FitShape::D, [Some(6.0), Some(5.0), None], 10.0, true),
+            ]
+        );
+        let apart = ExpectedDistance {
+            from: 1,
+            to: 2,
+            mm: 31.5,
+        };
+        assert_eq!(expected_distances, [apart]);
+
+        let beyond = ["--expected-fit", "3.4,5", "--expected-distance", "1,2,31"];
+        let err = build_with(&beyond).unwrap_err();
+        assert!(err.starts_with("--expected-distance"), "{err}");
     }
 
     #[test]
@@ -939,8 +1065,23 @@ mod tests {
             (
                 "--expected-fit",
                 &[
-                    "22.2", "22.2,0", "-22.2,7", "22.2,7,1", "22.2x7", "NaN,7", "",
+                    "22.2",
+                    "22.2,0",
+                    "-22.2,7",
+                    "22.2,7,1",
+                    "22.2x7",
+                    "NaN,7",
+                    "",
+                    "star:5,3",
+                    "peg:",
+                    "hexagon:5.5",
+                    "slot:4,12,3",
+                    "d:5,6,10",
                 ],
+            ),
+            (
+                "--expected-distance",
+                &["1,2", "1,2,0", "1,1,5", "1.5,2,5", "1,2,5,6", "a,b,c", ""],
             ),
         ] {
             for value in values {

@@ -631,6 +631,10 @@ fn a_silent_update_does_not_install_the_ai_apps_again() {
             !calls.iter().any(|call| call.contains("clients")),
             "{time}: {calls:?}"
         );
+        assert!(
+            calls.iter().any(|call| call == "refresh-skill"),
+            "{time}: {calls:?}"
+        );
     }
 }
 
@@ -673,6 +677,10 @@ fn an_update_from_the_window_changes_everything_or_nothing_and_opens_it_again() 
     let calls = pc.calls_until_the_window_opens();
     assert!(
         !calls.iter().any(|call| call.contains("clients")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| call == "refresh-skill"),
         "{calls:?}"
     );
     assert_eq!(fs::read(pc.path("app/bin/uv.exe")).unwrap(), b"uv.exe");

@@ -3,6 +3,7 @@
 use crate::cad_cli::{CadOutput, cad_failed};
 use crate::overlap::{Overlap, Triangle, Undersides};
 use crate::placement::ColorZone;
+use crate::pockets::Pocket;
 use crate::profiles::format_dim;
 use crate::{CoreError, tr};
 use serde_json::Value;
@@ -27,9 +28,39 @@ pub(crate) struct Design {
     pub has_expected_bodies: bool,
     pub overlap: Overlap,
     pub triangles: Vec<Triangle>,
+    /// Huecos cerrados a propósito, que se imprimen sin soportes.
+    pub pockets: Vec<Pocket>,
 }
 
 impl Design {
+    /// Quita los avisos de que un hueco acordado está cerrado y de que su techo queda en el aire.
+    fn without_pockets(&self, findings: &[Value]) -> Vec<Value> {
+        const MARGIN_MM: f64 = 0.05;
+        if self.pockets.is_empty() {
+            return findings.to_vec();
+        }
+        let is_inside = |finding: &Value| {
+            let at = place(finding["location"].as_str().unwrap_or_default());
+            at.is_some_and(|at| {
+                self.pockets.iter().any(|Pocket { low, high }| {
+                    (0..3).all(|axis| {
+                        (low[axis] - MARGIN_MM..=high[axis] + MARGIN_MM).contains(&at[axis])
+                    })
+                })
+            })
+        };
+        let kept = findings.iter().flat_map(|finding| {
+            let code = topic(finding["code"].as_str().unwrap_or_default());
+            let is_expected = matches!(code, "internal_void" | "bridge_length" | "overhang_angle");
+            if is_expected && finding["severity"] != "error" {
+                without(finding, finding["limit"].as_f64(), &is_inside)
+            } else {
+                vec![finding.clone()]
+            }
+        });
+        kept.collect()
+    }
+
     fn is_multicolor(&self) -> bool {
         let mut colors = self.zones.iter().map(|(color, _)| color);
         let first = colors.next();
@@ -153,7 +184,7 @@ pub(crate) fn read_report(
 
     let mut findings = report["findings"]
         .as_array()
-        .map(|findings| describe(&design.without_color_zones(findings)))
+        .map(|findings| describe(&design.without_color_zones(&design.without_pockets(findings))))
         .unwrap_or_default();
     if let Some(problem) = report["error"].as_str().filter(|text| !text.is_empty()) {
         findings.push(tr!(
@@ -403,8 +434,8 @@ fn explain_shape(group: &Group, at: &str) -> Option<String> {
             en: "Some rounded edges touch the bed{at} and sag on the first layers. A 45° chamfer comes out cleaner.",
         ),
         "internal_void" => tr!(
-            es: "La pieza tiene un hueco cerrado por dentro{at}. Se imprime igual; si no lo querías, rellénalo.",
-            en: "The part has a closed hollow inside{at}. It prints anyway; if you did not want it, fill it.",
+            es: "La pieza tiene un hueco cerrado por dentro{at}. Si ahí va un imán, una tuerca u otra pieza, añádelo a expected_fits para que la impresora se detenga a tiempo de meterla; si no lo querías, rellénalo.",
+            en: "The part has a closed hollow inside{at}. If a magnet, a nut or another part goes there, add it to expected_fits so that the printer stops in time to put it in; if you did not want it, fill it.",
         ),
         "build_volume" => tr!(
             es: "La pieza no cabe en el espacio de impresión. Redúcela, gírala o divídela.",
@@ -462,6 +493,7 @@ mod tests {
             has_expected_bodies: true,
             overlap: Overlap::Unknown,
             triangles: Vec::new(),
+            pockets: Vec::new(),
         }
     }
 
@@ -478,6 +510,44 @@ mod tests {
                 {"location": "5, 5, 4", "value": 0.3}
             ]}
         ])
+    }
+
+    #[test]
+    fn an_agreed_pocket_is_not_a_problem_and_another_hollow_is() {
+        let _language = use_in_this_thread(Language::Es);
+        let one = |code: &str, at: &str, severity: &str| json!({"severity": severity, "code": code, "message": "", "location": at, "value": 6.2, "limit": 5.0});
+        let findings = json!([
+            one("internal_void", "0, 0, 4.1", "warning"),
+            one("printing.bridge_length", "-3.0, 0.1, 5.2", "warning"),
+        ]);
+        let pocket = Pocket {
+            low: [-3.1, -3.1, 3.0],
+            high: [3.1, 3.1, 5.2],
+        };
+        let design = Design {
+            zones: Vec::new(),
+            pockets: vec![pocket],
+            ..zones()
+        };
+        assert_eq!(report_of(&design, 0, findings.clone()).1, [""; 0]);
+        let unknown = Design {
+            pockets: Vec::new(),
+            ..design
+        };
+        let said = report_of(&unknown, 0, findings).1;
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("añádelo a expected_fits"), "{said:?}");
+
+        let design = Design {
+            pockets: vec![pocket],
+            ..unknown
+        };
+        let others = json!([
+            one("internal_void", "20, 0, 4.1", "warning"),
+            one("internal_void", "0, 0, 4.1", "error"),
+            one("printing.wall_thickness", "0, 0, 4.1", "warning"),
+        ]);
+        assert!(!report_of(&design, 0, others).1.is_empty());
     }
 
     #[test]

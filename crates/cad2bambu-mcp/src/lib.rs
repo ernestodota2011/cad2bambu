@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,10 +8,11 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD as BASE64;
 use cad2bambu_core::{
     ConversionDeliverable, ConversionEngine, ConvertRequest, CoreError, ErrorCode as CoreErrorCode,
-    ExpectedFit, JobLease, LocalConversionEngine, ModelBuildRequest, ModelValidationReport, Notice,
-    Notifier, PrinterSpec, Strength, ToolchainPaths, deliver_notice, filaments, handoff,
-    slice_amount_text, tr, unless_cancelled, validate_expected_geometry, validate_filament_colors,
-    validate_job_name, validate_layer_height,
+    ExpectedDistance, ExpectedFit, FitShape, InspectedPart, JobLease, LocalConversionEngine,
+    LogoReport, LogoRequest, LogoZone, ModelBuildRequest, ModelValidationReport, Notice, Notifier,
+    PartRequest, PartUnit, PrinterSpec, Profile, Strength, ToolchainPaths, deliver_notice,
+    filaments, handoff, slice_amount_text, tr, unless_cancelled, validate_expected_geometry,
+    validate_filament_colors, validate_job_name, validate_layer_height,
 };
 use cad2bambu_setup::preflight::{
     PreflightConfig, PreflightReport, WindowsSystemProbe, run_preflight,
@@ -53,23 +55,129 @@ impl From<StrengthParam> for Strength {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum FitShapeParam {
+    #[default]
+    Round,
+    Hexagon,
+    Slot,
+    Rectangle,
+    D,
+}
+
+impl From<FitShapeParam> for FitShape {
+    fn from(param: FitShapeParam) -> Self {
+        match param {
+            FitShapeParam::Round => Self::Round,
+            FitShapeParam::Hexagon => Self::Hexagon,
+            FitShapeParam::Slot => Self::Slot,
+            FitShapeParam::Rectangle => Self::Rectangle,
+            FitShapeParam::D => Self::D,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedFitParams {
-    /// Diameter of the hole in millimeters, with the allowance already added.
-    pub diameter_mm: f64,
-    /// Depth of the straight wall of the hole in millimeters, without chamfers or rounded edges. In a hole that goes through, the thickness it crosses.
+    /// Outline: "round" takes diameter_mm; "hexagon" (nuts) takes width_mm; "slot" (round ends) and "rectangle" take width_mm and length_mm; "d" (motor shafts) takes diameter_mm and width_mm. Defaults to round.
+    #[serde(default)]
+    pub shape: FitShapeParam,
+    /// true for a peg or shaft of this part that goes into another one. Defaults to false, a hole.
+    #[serde(default)]
+    pub peg: bool,
+    /// Diameter in millimeters, with the allowance already included. In a "d", that of its circle.
+    pub diameter_mm: Option<f64>,
+    /// Short side in millimeters, with the allowance already included. In a "hexagon", across flats; in a "d", from the flat to the opposite side.
+    pub width_mm: Option<f64>,
+    /// Long side in millimeters, with the allowance already included. In a "slot", the full length from end to end.
+    pub length_mm: Option<f64>,
+    /// Depth of the straight wall of the hole, or length of that of the peg, in millimeters, without chamfers or rounded edges. In a hole that goes through, the thickness it crosses.
     pub depth_mm: f64,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedDistanceParams {
+    /// Place of one fit in expected_fits; the first one is 1.
+    #[schemars(range(min = 1))]
+    pub from: usize,
+    /// Place of the other fit in expected_fits.
+    #[schemars(range(min = 1))]
+    pub to: usize,
+    /// Distance from center to center in millimeters.
+    pub mm: f64,
 }
 
 fn expected_fits(params: &[ExpectedFitParams]) -> Vec<ExpectedFit> {
     params
         .iter()
         .map(|fit| ExpectedFit {
-            diameter_mm: fit.diameter_mm,
-            depth_mm: fit.depth_mm,
+            profile: Profile {
+                shape: fit.shape.into(),
+                diameter_mm: fit.diameter_mm,
+                width_mm: fit.width_mm,
+                length_mm: fit.length_mm,
+                depth_mm: fit.depth_mm,
+            },
+            peg: fit.peg,
         })
         .collect()
+}
+
+fn expected_distances(params: &[ExpectedDistanceParams]) -> Vec<ExpectedDistance> {
+    params
+        .iter()
+        .map(|&ExpectedDistanceParams { from, to, mm }| ExpectedDistance { from, to, mm })
+        .collect()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InspectLogoParams {
+    /// Full path of the PNG, JPG, WebP or SVG file on the person's PC. A picture pasted in the chat has no path: ask for the file.
+    pub file_path: String,
+    /// Width of the logo on the part, in millimeters. Its height follows from it. Use the same one in the script.
+    pub width_mm: f64,
+    /// Colors to print it in, in #RRGGBB format: those of the person's filaments. Each tone of the drawing takes the closest one. Leave it empty to see which colors it has.
+    #[serde(default)]
+    pub colors: Vec<String>,
+    /// A flat background is left out, so the part shows through. Use true when the whole rectangle is part of the logo. Use the same value in the script.
+    #[serde(default)]
+    pub keep_background: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PartUnitParam {
+    #[default]
+    Mm,
+    Cm,
+    M,
+    In,
+}
+
+impl From<PartUnitParam> for PartUnit {
+    fn from(param: PartUnitParam) -> Self {
+        match param {
+            PartUnitParam::Mm => Self::Millimeters,
+            PartUnitParam::Cm => Self::Centimeters,
+            PartUnitParam::M => Self::Meters,
+            PartUnitParam::In => Self::Inches,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InspectPartParams {
+    /// Full path of the STL, 3MF or STEP file on the person's PC.
+    pub file_path: String,
+    /// Unit of an STL, which does not say its own: mm, cm, m or in. Leave mm unless the size comes out wrong. 3MF and STEP files say theirs.
+    #[serde(default)]
+    pub unit: PartUnitParam,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -88,8 +196,11 @@ pub struct BuildParametricModelParams {
     /// Number of separate solid bodies the finished part must have: 1 if everything is joined, and one more for each part that is not. Each colored part counts as a body, even when it touches another. Take it from what the person asked for, never from a result.
     #[schemars(range(min = 1))]
     pub expected_bodies: usize,
-    /// Every round hole that another part goes into (bearing, magnet, shaft, screw), one entry per hole, with its agreed diameter and depth. They are measured on the finished model, and one that does not match rejects it. Take them from what the person asked for, never from a result. Use [] only when nothing has to fit.
+    /// Every hole that another part goes into (bearing, magnet, nut, shaft, screw) and every peg that goes into another part, one entry each, with its agreed sizes. They are measured on the finished model, and one that does not match rejects it. Take them from what the person asked for, never from a result. Use [] only when nothing has to fit.
     pub expected_fits: Vec<ExpectedFitParams>,
+    /// Agreed distances from center to center between those fits, such as the screw pattern of a motor or the two holes of a hinge. They are measured on the finished model too. Take them from what the person asked for, never from a result.
+    #[serde(default)]
+    pub expected_distances: Vec<ExpectedDistanceParams>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -131,8 +242,11 @@ pub struct DesignAndConvertP2sParams {
     /// Number of separate solid bodies the finished part must have: 1 if everything is joined, and one more for each part that is not. Each colored part counts as a body, even when it touches another. Take it from what the person asked for, never from a result.
     #[schemars(range(min = 1))]
     pub expected_bodies: usize,
-    /// Every round hole that another part goes into (bearing, magnet, shaft, screw), one entry per hole, with its agreed diameter and depth. They are measured on the finished model, and one that does not match rejects it. Take them from what the person asked for, never from a result. Use [] only when nothing has to fit.
+    /// Every hole that another part goes into (bearing, magnet, nut, shaft, screw) and every peg that goes into another part, one entry each, with its agreed sizes. They are measured on the finished model, and one that does not match rejects it. Take them from what the person asked for, never from a result. Use [] only when nothing has to fit.
     pub expected_fits: Vec<ExpectedFitParams>,
+    /// Agreed distances from center to center between those fits, such as the screw pattern of a motor or the two holes of a hinge. They are measured on the finished model too. Take them from what the person asked for, never from a result.
+    #[serde(default)]
+    pub expected_distances: Vec<ExpectedDistanceParams>,
     /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. Give every part of the script the color of its filament: with two or more colors, a part with another color, or with none, is rejected. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
     pub filament_colors: Vec<String>,
     /// Optional layer height in millimeters, from 0.08 to 0.28 for the 0.4 mm nozzle. Defaults to 0.20.
@@ -187,7 +301,7 @@ impl Cad2BambuMcpServer {
             tool::<BuildParametricModelParams>(
                 "build_parametric_model",
                 tr!(es: "Compilar y validar modelo CAD", en: "Build and validate a CAD model"),
-                "Runs a Python build123d/cad script on this PC, saves the model as <output_dir>/<job_name>/<job_name>.cad.3mf with PNG views (iso, front, right and top) to review, and checks that the mesh is closed, printable and fits the Bambu Lab P2S bed (256 x 256 x 256 mm). Give either script_path or script_code. The script must import model with `from cad import model`, declare a function with @model that returns the part and call it at the end. Take expected_size_mm, expected_bodies and expected_fits from what the person asked for, never from the output of the script. Returns the validation result, dimensions, findings, file paths and the four views as images. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
+                "Runs a Python build123d/cad script on this PC, saves the model as <output_dir>/<job_name>/<job_name>.cad.3mf with PNG views (iso, front, right and top) to review, and checks that the mesh is closed, printable and fits the Bambu Lab P2S bed (256 x 256 x 256 mm). Give either script_path or script_code. The script must import model with `from cad import model`, declare a function with @model that returns the part and call it at the end. Take expected_size_mm, expected_bodies and expected_fits from what the person asked for, never from the output of the script. Returns the validation result, dimensions, findings, file paths, the measured holes and pegs, and the four views as images, where a letter marks each of them. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
                 false,
             ),
             tool::<ConvertToBambuP2sParams>(
@@ -207,6 +321,18 @@ impl Cad2BambuMcpServer {
                 ),
                 "Full flow in one call: builds and validates the CAD script (script_code or script_path) and, only if it passes validation and fits the 256 x 256 x 256 mm build volume, creates the .3mf project and the .gcode.3mf for the Bambu Lab P2S in <output_dir>/<job_name>/. If validation fails, it returns the findings and the views without slicing, so the script can be fixed. If the call is cut short while slicing, the model is already saved: continue with convert_to_bambu_p2s. The result includes the four views as images. Use it once the views of build_parametric_model show every part the person asked for. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
                 false,
+            ),
+            tool::<InspectLogoParams>(
+                "inspect_logo",
+                tr!(es: "Revisar un logo o dibujo", en: "Inspect a logo or drawing"),
+                "Reads a logo or drawing from a file, before it goes on a part, and changes nothing. Returns its height at that width, its colors, how many separate bodies each color makes (add them to expected_bodies) and what would be lost for being too thin. In the script, `from cad2bambu import logo` and `logo(path, width, colors=[...])` give the same zones as parts. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
+                true,
+            ),
+            tool::<InspectPartParams>(
+                "inspect_part",
+                tr!(es: "Revisar una pieza que ya existe", en: "Inspect an existing part"),
+                "Opens a part the person already has (STL, 3MF or STEP), before it is changed, and changes nothing. Returns its size, its separate bodies, its measured holes and pegs, what the check says of it as it is, and the four views as images. In the script, `from cad2bambu import load_part` and `load_part(path)` give the same part in the same place, resting on z = 0 and centered on the Z axis, to cut, join or scale it. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
+                true,
             ),
         ]
     }
@@ -247,20 +373,17 @@ If only noncritical dimensions are missing, choose them as design decisions and 
 expected_bodies is the number of separate solids in the finished model. \
 A figure in one color is 1; each zone of another color adds 1. \
 Separate pieces count one by one, and so does each raised letter that touches nothing. \
-expected_fits lists every round hole that another part goes into, one entry per hole. \
+expected_fits lists every hole that another part goes into and every peg that goes into another part, one entry each. \
 The depth is that of the straight wall, without chamfers. \
-Only the round holes in expected_fits are measured. \
-Check the other critical dimensions on the finished geometry before slicing: pegs, slots, hexagonal seats and the distance between holes. \
-If you cannot measure the geometry, say which dimensions still need checking and leave the model as a draft.
+expected_distances gives the agreed distances between their centers. \
+A magnet or nut that stays inside goes in a hole closed on every side: the printer stops by itself to put it in. \
+Each hole and peg has a letter in the front, right and top views and a line with its real sizes in the result. \
+Show the person those measures before slicing a part that must fit, and use the letters to agree on changes: \"make B 2 mm wider\".
 
 Do one join or cut per line, so an error points to one operation. \
-Point the axis of every sphere out of the surface it joins or cuts. \
-A bd.Sphere has its poles on its own Z axis. \
-With that axis lying along the surface, the CAD kernel can lose most of the model without raising an error. \
-Within 45 degrees of the true outward direction is enough. \
-On a round host, outward is the point minus the center of the host. \
-Write it as bd.Plane(origin=point, z_dir=outward).location * bd.Sphere(radius). \
-Cut the flat base of a torus or closed ring before adding small details to it. \
+cad2bambu repairs most cuts and joins that the CAD kernel gets wrong. \
+If an error still names one with a sphere, point the axis of the sphere out of the surface: bd.Plane(origin=point, z_dir=outward).location * bd.Sphere(radius). \
+If it names a torus or closed ring, cut its flat base before adding small details to it. \
 Parts become one body when they overlap or share a face. \
 Touching along an edge or at a point, or a gap of 0.001 mm, leaves separate bodies. \
 When a check fails, fix the operation it names. \
@@ -269,24 +392,24 @@ Never hide a failure with try/except, remove a requested part, or change the exp
 Color belongs to a body, not to a face or a painted area. \
 Make each zone of another color its own body, with a label and a color, and return bd.Compound(children=[...]). \
 Bodies of different colors share faces and never overlap: subtract the insert from the part around it. \
+For a logo or drawing in a file, call inspect_logo first. \
+To change a part that already exists only as a file (STL, 3MF or STEP), call inspect_part first. \
 Give each filament color once; a repeated color is rejected. \
 The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. \
 If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own. \
-Compare the requested #RRGGBB values with the used filaments in the tool result or manifest.json (summary.filaments). \
-If you cannot resolve the issue, say which colors are unverified and leave the files as drafts.
+Compare the requested #RRGGBB values with the used filaments in the tool result or manifest.json (summary.filaments).
 
 Rest the part on a flat face at z = 0; cut round bottoms with a box. \
 Every body is printed exactly where the script puts it. Lay loose parts side by side at z = 0 with a gap between them. \
 Make walls at least 0.8 mm thick; thinner ones are rejected. \
 Ask which material the person will print with and pass it in material. \
 Supports are added only where needed, but they leave marks: to avoid them, keep surfaces that face down at 45 degrees or more from horizontal, or split or turn the part. \
-If a view did not arrive as an image, open its PNG file. \
 If you cannot see images, ask the person to look at them.
 
 To print, open the .gcode.3mf in Bambu Studio and press Print plate: it is already sliced. \
 The .3mf project is only for changing something in Bambu Studio and slicing again there.";
 
-const TOOL_GUIDE: &str = "Use check_environment to check the Windows/P2S environment, build_parametric_model to iterate on the geometry and review PNG views, convert_to_bambu_p2s to package and slice an existing .3mf, or design_and_convert_p2s to run the whole flow. Summaries, findings and errors come in the language the user chose for cad2bambu (Spanish or English).";
+const TOOL_GUIDE: &str = "Use check_environment to check the PC, build_parametric_model to iterate on the geometry and review PNG views, convert_to_bambu_p2s to package and slice an existing .3mf, design_and_convert_p2s to run the whole flow, inspect_logo before using a logo, or inspect_part before changing a part that exists. Results come in the language the user chose (Spanish or English).";
 
 impl ServerHandler for Cad2BambuMcpServer {
     fn get_info(&self) -> ServerConfig {
@@ -323,6 +446,28 @@ impl ServerHandler for Cad2BambuMcpServer {
                     Err(err_res) => return Ok((*err_res).into()),
                 };
                 Ok(handle_check_environment(params).await.into())
+            }
+            "inspect_logo" => {
+                let params: InspectLogoParams = match parse_params(args) {
+                    Ok(p) => p,
+                    Err(err_res) => return Ok((*err_res).into()),
+                };
+                Ok(
+                    handle_inspect_logo(params, LocalConversionEngine::discover, cancelled)
+                        .await
+                        .into(),
+                )
+            }
+            "inspect_part" => {
+                let params: InspectPartParams = match parse_params(args) {
+                    Ok(p) => p,
+                    Err(err_res) => return Ok((*err_res).into()),
+                };
+                Ok(
+                    handle_inspect_part(params, LocalConversionEngine::discover, cancelled)
+                        .await
+                        .into(),
+                )
             }
             "build_parametric_model" => {
                 let params: BuildParametricModelParams = match parse_params(args) {
@@ -507,6 +652,92 @@ async fn handle_check_environment(params: CheckEnvironmentParams) -> CallToolRes
     }
 }
 
+async fn handle_inspect_logo<E: ConversionEngine>(
+    params: InspectLogoParams,
+    discover: impl FnOnce() -> Result<E, CoreError>,
+    cancelled: impl Future<Output = ()>,
+) -> CallToolResult {
+    let req = LogoRequest {
+        path: params.file_path.trim().into(),
+        width_mm: params.width_mm,
+        colors: params.colors,
+        keep_background: params.keep_background,
+    };
+    let engine = match discover() {
+        Ok(engine) => engine,
+        Err(e) => {
+            return err_result(
+                tr!(es: "Toolchain incompleto: {e}", en: "Toolchain incomplete: {e}"),
+                None,
+            );
+        }
+    };
+    let Some(inspected) = unless_cancelled(cancelled, engine.inspect_logo(&req)).await else {
+        return cancelled_result();
+    };
+    let report = match inspected {
+        Ok(report) => report,
+        Err(e) => {
+            return err_result(
+                tr!(es: "No se pudo usar el logo: {e}", en: "The logo cannot be used: {e}"),
+                None,
+            );
+        }
+    };
+    let summary = format_logo_summary(&report);
+    match serde_json::to_value(&report) {
+        Ok(value) => ok_result(summary, value),
+        Err(e) => err_result(
+            tr!(
+                es: "Error serializando el logo: {e}",
+                en: "Could not serialize the logo: {e}",
+            ),
+            None,
+        ),
+    }
+}
+
+async fn handle_inspect_part<E: ConversionEngine>(
+    params: InspectPartParams,
+    discover: impl FnOnce() -> Result<E, CoreError>,
+    cancelled: impl Future<Output = ()>,
+) -> CallToolResult {
+    let req = PartRequest {
+        path: params.file_path.trim().into(),
+        unit: params.unit.into(),
+    };
+    let engine = match discover() {
+        Ok(engine) => engine,
+        Err(e) => {
+            return err_result(
+                tr!(es: "Toolchain incompleto: {e}", en: "Toolchain incomplete: {e}"),
+                None,
+            );
+        }
+    };
+    let Some(inspected) = unless_cancelled(cancelled, engine.inspect_part(&req)).await else {
+        return cancelled_result();
+    };
+    match inspected {
+        Ok(InspectedPart { ref report, .. }) => {
+            let structured = json!({
+                "size_mm": report.bounds_mm,
+                "bodies": report.body_count,
+                "measures": report.measures,
+                "findings": report.findings,
+            });
+            with_views(
+                ok_result(format_part_summary(report), structured),
+                &report.snapshot_paths,
+            )
+        }
+        Err(e) => err_result(
+            tr!(es: "No se pudo usar la pieza: {e}", en: "The part cannot be used: {e}"),
+            None,
+        ),
+    }
+}
+
 async fn handle_build_parametric_model<E: ConversionEngine>(
     params: BuildParametricModelParams,
     discover: impl FnOnce() -> Result<E, CoreError>,
@@ -525,7 +756,13 @@ async fn handle_build_parametric_model<E: ConversionEngine>(
     let expected_size_mm = Some(params.expected_size_mm);
     let expected_bodies = Some(params.expected_bodies);
     let expected_fits = expected_fits(&params.expected_fits);
-    if let Err(e) = validate_expected_geometry(expected_size_mm, expected_bodies, &expected_fits) {
+    let expected_distances = expected_distances(&params.expected_distances);
+    if let Err(e) = validate_expected_geometry(
+        expected_size_mm,
+        expected_bodies,
+        &expected_fits,
+        &expected_distances,
+    ) {
         return err_result(e.to_string(), None);
     }
 
@@ -561,6 +798,7 @@ async fn handle_build_parametric_model<E: ConversionEngine>(
         expected_size_mm,
         expected_bodies,
         expected_fits,
+        expected_distances,
     };
 
     let built = async {
@@ -710,7 +948,13 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
     let expected_size_mm = Some(params.expected_size_mm);
     let expected_bodies = Some(params.expected_bodies);
     let expected_fits = expected_fits(&params.expected_fits);
-    if let Err(e) = validate_expected_geometry(expected_size_mm, expected_bodies, &expected_fits) {
+    let expected_distances = expected_distances(&params.expected_distances);
+    if let Err(e) = validate_expected_geometry(
+        expected_size_mm,
+        expected_bodies,
+        &expected_fits,
+        &expected_distances,
+    ) {
         return err_result(e.to_string(), None);
     }
 
@@ -765,6 +1009,7 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         expected_size_mm,
         expected_bodies,
         expected_fits,
+        expected_distances,
     };
 
     let mut saved_model = None;
@@ -1027,6 +1272,65 @@ fn format_environment_summary(out: &EnvironmentCheckOutput) -> String {
     lines.join("\n")
 }
 
+fn format_logo_summary(report: &LogoReport) -> String {
+    let [width, height] = report.size_mm;
+    let bodies = report.zones.iter().map(|zone| zone.bodies).sum::<usize>();
+    let mut lines = vec![tr!(
+        es: "El logo mide {width:.2} x {height:.2} mm y suma {bodies} cuerpos:",
+        en: "The logo is {width:.2} x {height:.2} mm and adds {bodies} bodies:",
+    )];
+    lines.extend(report.zones.iter().map(|zone| {
+        let LogoZone {
+            color,
+            bodies,
+            area_mm2,
+        } = zone;
+        tr!(
+            es: "- {color}: {bodies} cuerpos, {area_mm2:.1} mm²",
+            en: "- {color}: {bodies} bodies, {area_mm2:.1} mm²",
+        )
+    }));
+    if let Some(background) = &report.background {
+        lines.push(tr!(
+            es: "El fondo {background} no se imprime: ahí se ve la pieza.",
+            en: "The background {background} is not printed: the part shows there.",
+        ));
+    }
+    lines.extend(report.findings.iter().map(|finding| format!("- {finding}")));
+    lines.join("\n")
+}
+
+fn format_part_summary(report: &ModelValidationReport) -> String {
+    let [x, y, z] = report.bounds_mm.unwrap_or_default();
+    let mut lines = vec![tr!(
+        es: "La pieza mide {x:.2} x {y:.2} x {z:.2} mm. Cuerpos separados: {}.",
+        en: "The part is {x:.2} x {y:.2} x {z:.2} mm. Separate bodies: {}.",
+        report.body_count,
+    )];
+    lines.extend(measure_list(report));
+    if !report.findings.is_empty() {
+        lines.push(tr!(
+            es: "Lo que dice la revisión de la pieza tal como está:",
+            en: "What the check says of the part as it is:",
+        ));
+        lines.extend(report.findings.iter().map(|finding| format!("- {finding}")));
+    }
+    lines.join("\n")
+}
+
+fn measure_list(report: &ModelValidationReport) -> Vec<String> {
+    let measures = report.measure_lines();
+    if measures.is_empty() {
+        return Vec::new();
+    }
+    let title = tr!(
+        es: "Agujeros y espigas, con su letra en las vistas (en mm):",
+        en: "Holes and pegs, with their letter in the views (in mm):",
+    );
+    let measures = measures.iter().map(|measure| format!("- {measure}"));
+    iter::once(title).chain(measures).collect()
+}
+
 fn format_validation_summary(report: &ModelValidationReport) -> String {
     let bounds = report
         .bounds_mm
@@ -1064,6 +1368,7 @@ fn format_validation_summary(report: &ModelValidationReport) -> String {
         tr!(es: "Archivo .3mf base: {}", en: "Base .3mf file: {}", report.source_3mf.display()),
         tr!(es: "Vistas PNG: {views}", en: "PNG views: {views}"),
     ];
+    lines.extend(measure_list(report));
     if !report.findings.is_empty() {
         lines.push(tr!(es: "Hallazgos:", en: "Findings:"));
         for f in &report.findings {
@@ -1179,20 +1484,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_four_tools_with_valid_object_schemas() {
+    async fn lists_every_tool_with_valid_object_schemas() {
         let harness = TestServerHarness::new();
         let listed = harness
             .server
             .list_tools(None, harness.ctx())
             .await
             .expect("list_tools debe responder");
-        assert_eq!(listed.tools.len(), 4);
+        assert_eq!(listed.tools.len(), 6);
 
         let expected = [
             "check_environment",
             "build_parametric_model",
             "convert_to_bambu_p2s",
             "design_and_convert_p2s",
+            "inspect_logo",
+            "inspect_part",
         ];
         for name in expected {
             let tool = listed
@@ -1345,7 +1652,12 @@ mod tests {
         views: Vec<PathBuf>,
     }
 
-    type ExpectedGeometry = (Option<[f64; 3]>, Option<usize>, Vec<ExpectedFit>);
+    type ExpectedGeometry = (
+        Option<[f64; 3]>,
+        Option<usize>,
+        Vec<ExpectedFit>,
+        Vec<ExpectedDistance>,
+    );
 
     impl FakeEngine {
         fn new(scenario: Scenario) -> Self {
@@ -1378,6 +1690,48 @@ mod tests {
     }
 
     impl ConversionEngine for FakeEngine {
+        async fn inspect_logo(&self, req: &LogoRequest) -> Result<LogoReport, CoreError> {
+            match self.scenario {
+                Scenario::BuildFails => return Err(fake_failure()),
+                Scenario::BuildHangs => pending().await,
+                _ => {}
+            }
+            let zone = |color: &str, bodies| LogoZone {
+                color: color.into(),
+                bodies,
+                area_mm2: 12.5,
+            };
+            Ok(LogoReport {
+                size_mm: [req.width_mm, 20.0],
+                background: (!req.keep_background).then(|| "#FFFFFF".into()),
+                tones: req.colors.clone(),
+                zones: vec![zone("#1F4E79", 5), zone("#D9822B", 1)],
+                findings: vec!["hallazgo simulado".into()],
+            })
+        }
+
+        async fn inspect_part(&self, _req: &PartRequest) -> Result<InspectedPart, CoreError> {
+            match self.scenario {
+                Scenario::BuildFails => return Err(fake_failure()),
+                Scenario::BuildHangs => pending().await,
+                _ => {}
+            }
+            let report = ModelValidationReport {
+                passed: false,
+                object_count: 1,
+                body_count: 2,
+                object_names: vec!["pieza".into()],
+                bounds_mm: Some([40.0, 30.0, 8.0]),
+                fits_bed: true,
+                snapshot_paths: self.views.clone(),
+                measures: Vec::new(),
+                unlettered: 0,
+                findings: vec!["hallazgo simulado".into()],
+                source_3mf: "pieza.cad.3mf".into(),
+            };
+            Ok(InspectedPart::new(report, None))
+        }
+
         async fn build_model(
             &self,
             _job: &mut JobLease,
@@ -1388,6 +1742,7 @@ mod tests {
                 req.expected_size_mm,
                 req.expected_bodies,
                 req.expected_fits.clone(),
+                req.expected_distances.clone(),
             );
             self.expected.lock().unwrap().push(expected);
             match self.scenario {
@@ -1404,6 +1759,8 @@ mod tests {
                 bounds_mm: Some([10.0, 10.0, 10.0]),
                 fits_bed: true,
                 snapshot_paths: self.views.clone(),
+                measures: Vec::new(),
+                unlettered: 0,
                 findings: Vec::new(),
                 source_3mf: req.output_dir.join("pieza.cad.3mf"),
             })
@@ -1497,6 +1854,7 @@ mod tests {
             expected_size_mm: [40.0, 31.0, 48.0],
             expected_bodies: 1,
             expected_fits: Vec::new(),
+            expected_distances: Vec::new(),
             filament_colors: vec!["#4A6FA5".into()],
             layer_height_mm: None,
             material: None,
@@ -1656,13 +2014,87 @@ mod tests {
             expected_size_mm: [40.0, 31.0, 48.0],
             expected_bodies: 1,
             expected_fits: Vec::new(),
+            expected_distances: Vec::new(),
         }
     }
 
     const BEARING_SEAT: ExpectedFitParams = ExpectedFitParams {
-        diameter_mm: 22.2,
+        shape: FitShapeParam::Round,
+        peg: false,
+        diameter_mm: Some(22.2),
+        width_mm: None,
+        length_mm: None,
         depth_mm: 7.0,
     };
+    const APART: ExpectedDistanceParams = ExpectedDistanceParams {
+        from: 1,
+        to: 2,
+        mm: 30.0,
+    };
+
+    #[tokio::test]
+    async fn a_logo_is_summed_up_with_the_bodies_to_expect() {
+        let _language = use_in_this_thread(Language::En);
+        let ask = async |scenario, cancelled: bool| {
+            let params = InspectLogoParams {
+                file_path: " logo.png ".into(),
+                width_mm: 60.0,
+                colors: Vec::new(),
+                keep_background: false,
+            };
+            let engine = FakeEngine::new(scenario);
+            let cancel = async {
+                if !cancelled {
+                    pending::<()>().await;
+                }
+            };
+            within_limit(handle_inspect_logo(params, engine.discover(), cancel)).await
+        };
+        let result = ask(Scenario::Succeeds, false).await;
+        assert_ne!(result.is_error, Some(true));
+        let summary = summary_text(&result);
+        assert!(summary.starts_with("The logo is 60.00 x 20.00 mm and adds 6 bodies:"));
+        for part in [
+            "- #1F4E79: 5 bodies",
+            "background #FFFFFF",
+            "- hallazgo simulado",
+        ] {
+            assert!(summary.contains(part), "{summary}");
+        }
+        assert_eq!(ask(Scenario::BuildFails, false).await.is_error, Some(true));
+        assert_eq!(ask(Scenario::BuildHangs, true).await.is_error, Some(true));
+    }
+
+    #[tokio::test]
+    async fn an_existing_part_is_shown_even_if_it_would_not_pass_the_check() {
+        let _language = use_in_this_thread(Language::En);
+        let dir = tempfile::tempdir().unwrap();
+        let views = write_views(dir.path(), [10; 4]);
+        let ask = async |scenario, cancelled: bool| {
+            let params = InspectPartParams {
+                file_path: "asa.stl".into(),
+                unit: PartUnitParam::In,
+            };
+            let engine = FakeEngine::with_views(scenario, views.clone());
+            let cancel = async {
+                if !cancelled {
+                    pending::<()>().await;
+                }
+            };
+            within_limit(handle_inspect_part(params, engine.discover(), cancel)).await
+        };
+        let result = ask(Scenario::Succeeds, false).await;
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(images(&result).len(), 4);
+        let text = summary_text(&result);
+        assert!(
+            text.starts_with("The part is 40.00 x 30.00 x 8.00 mm. Separate bodies: 2."),
+            "{text}"
+        );
+        assert!(text.contains("as it is:\n- hallazgo simulado"), "{text}");
+        assert_eq!(ask(Scenario::BuildFails, false).await.is_error, Some(true));
+        assert_eq!(ask(Scenario::BuildHangs, true).await.is_error, Some(true));
+    }
 
     #[tokio::test]
     async fn build_tool_goes_through_the_engine() {
@@ -1680,7 +2112,8 @@ mod tests {
         let design = DesignAndConvertP2sParams {
             expected_size_mm: [80.0, 60.0, 12.5],
             expected_bodies: 2,
-            expected_fits: vec![BEARING_SEAT],
+            expected_fits: vec![BEARING_SEAT; 2],
+            expected_distances: vec![APART],
             ..design_params()
         };
         handle_design_and_convert_p2s(design, engine.discover(), Arc::new(NoopNotifier), pending())
@@ -1688,11 +2121,12 @@ mod tests {
         assert_eq!(
             *engine.expected.lock().unwrap(),
             [
-                (Some([40.0, 31.0, 48.0]), Some(1), vec![]),
+                (Some([40.0, 31.0, 48.0]), Some(1), vec![], vec![]),
                 (
                     Some([80.0, 60.0, 12.5]),
                     Some(2),
-                    expected_fits(&[BEARING_SEAT])
+                    expected_fits(&[BEARING_SEAT; 2]),
+                    expected_distances(&[APART])
                 ),
             ]
         );
@@ -1877,11 +2311,7 @@ mod tests {
             .0
             .iter()
             .filter(|tool| tool.description.as_deref().unwrap().contains(&download));
-        assert_eq!(
-            announced.count(),
-            2,
-            "las dos herramientas que ejecutan cad"
-        );
+        assert_eq!(announced.count(), 4, "las herramientas que ejecutan cad");
         let titles = |tools: &[Tool]| tools.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
         assert_eq!(
             titles(&spanish.0)[3].as_deref(),
@@ -2059,6 +2489,8 @@ mod tests {
             bounds_mm: None,
             fits_bed: true,
             snapshot_paths: Vec::new(),
+            measures: Vec::new(),
+            unlettered: 0,
             findings: vec!["f".into()],
             source_3mf: "p.cad.3mf".into(),
         };

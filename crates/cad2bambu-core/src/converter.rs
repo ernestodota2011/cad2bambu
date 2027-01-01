@@ -6,9 +6,10 @@ use crate::manifest::{
     JobManifest, MANIFEST_SCHEMA_VERSION, ManifestFiles, relative_name, write_manifest,
 };
 use crate::placement::{
-    DesignBody, outside_bed, read_design, require_design_kept, require_every_body_printed,
-    require_no_airborne_body, write_assembly,
+    DesignBody, lowest_point, outside_bed, read_design, require_design_kept,
+    require_every_body_printed, require_no_airborne_body, write_assembly,
 };
+use crate::pockets::{Layers, PAUSES_ENTRY, pauses_xml, read_pauses};
 use crate::profiles::{
     BambuIds, FlattenedBambuProfiles, flatten_bambu_profiles, format_dim, read_bambu_ids,
     read_json_map, validate_filament_colors, write_json_map,
@@ -150,7 +151,11 @@ pub(crate) async fn convert_in_job(
     let names: Vec<&str> = design.iter().map(|body| body.name.as_str()).collect();
     extruders.require_agreed_colors(&names)?;
     let assembly = tmp_dir.path().join("assembly.3mf");
-    write_assembly(&design, &source, &assembly, &req.job_name)?;
+    let pockets = known
+        .verdict
+        .as_ref()
+        .map_or(&[][..], |model| &model.pockets);
+    write_assembly(&design, &source, &assembly, &req.job_name, pockets)?;
 
     let flattened_bambu = flatten_bambu_profiles(
         &toolchain.bambu_profiles_dir,
@@ -173,9 +178,14 @@ pub(crate) async fn convert_in_job(
         process.insert((*key).into(), Value::String((*value).into()));
         changed.push(key);
     }
-    let layer_height = process.get("layer_height").and_then(Value::as_str);
-    let layer_height = layer_height.and_then(|height| height.parse().ok());
-    require_no_airborne_body(&design, layer_height.unwrap_or(req.printer.nozzle_mm / 2.0))?;
+    let height = |key: &str| process.get(key)?.as_str()?.parse::<f64>().ok();
+    let layer_height = height("layer_height").unwrap_or(req.printer.nozzle_mm / 2.0);
+    require_no_airborne_body(&design, layer_height)?;
+    let layers = Layers {
+        first: height("initial_layer_print_height").unwrap_or(layer_height),
+        height: layer_height,
+    };
+    let pauses = layers.pauses(pockets, lowest_point(&design));
 
     let attempt = Attempt {
         toolchain,
@@ -184,6 +194,7 @@ pub(crate) async fn convert_in_job(
         design: &design,
         assembly: &assembly,
         profiles: &flattened_bambu,
+        pauses: &pauses,
     };
     let brim = brim_width(&design, &req.printer);
     let mut with_brim = process.clone();
@@ -221,6 +232,7 @@ pub(crate) async fn convert_in_job(
         require_filaments_used(&req.filament_colors, &slice.used_filaments)?;
     }
     let mut summary = slice.summary;
+    summary.warnings.splice(0..0, pause_note(&pauses));
     summary.warnings.extend(known.warnings);
     summary
         .warnings
@@ -313,6 +325,8 @@ struct Attempt<'a> {
     design: &'a [DesignBody],
     assembly: &'a Path,
     profiles: &'a FlattenedBambuProfiles,
+    /// Capas antes de las que se detiene la impresión.
+    pauses: &'a [f64],
 }
 
 impl Attempt<'_> {
@@ -373,7 +387,10 @@ impl Attempt<'_> {
         };
         let placed = project;
         let project = dir.join("with_supports").join(&project_name);
-        allow_supports(&placed, &project, changed.to_vec())?;
+        let pauses = (!self.pauses.is_empty())
+            .then(|| pauses_xml(self.pauses, self.req.filament_colors.len()));
+        let extra: Vec<_> = pauses.iter().map(|xml| (PAUSES_ENTRY, &**xml)).collect();
+        allow_supports(&placed, &project, changed.to_vec(), &extra)?;
         require_single_plate(&project)?;
         require_design_on_bed(self.design, &project, &project_name, &self.req.printer)?;
         let sliced = run_slicer(
@@ -401,6 +418,7 @@ impl Attempt<'_> {
         require_every_piece_sliced(&project, &sliced)?;
         let to_bed = require_design_on_bed(self.design, &sliced, &gcode_name, &self.req.printer)?;
         require_every_body_printed(self.design, &to_bed, &sliced)?;
+        require_pauses(&sliced, self.pauses)?;
         Ok((project, sliced))
     }
 }
@@ -629,7 +647,12 @@ const CHANGED_SETTINGS: &str = "different_settings_to_system";
 
 /// `auto` solo los pone debajo de lo que no se sostiene. Se permiten con las piezas ya colocadas: si lo
 /// están antes, Bambu Studio reserva margen para ellos y rechaza diseños largos que no los llevan.
-fn allow_supports(src_3mf: &Path, dst_3mf: &Path, mut changed: Vec<&str>) -> Result<(), CoreError> {
+fn allow_supports(
+    src_3mf: &Path,
+    dst_3mf: &Path,
+    mut changed: Vec<&str>,
+    extra: &[(&str, &str)],
+) -> Result<(), CoreError> {
     let mut settings = read_project_settings(&mut open_3mf(src_3mf)?)?;
     for (key, value) in [("enable_support", "1"), ("support_type", "tree(auto)")] {
         settings.insert(key.into(), Value::String(value.into()));
@@ -644,13 +667,56 @@ fn allow_supports(src_3mf: &Path, dst_3mf: &Path, mut changed: Vec<&str>) -> Res
     lists[0] = Value::String(changed.join(";"));
     settings.insert(CHANGED_SETTINGS.into(), Value::Array(lists));
     let settings = write_project_settings(&settings)?;
-    rewrite_3mf(src_3mf, dst_3mf, &[], |name, bytes| {
+    rewrite_3mf(src_3mf, dst_3mf, extra, |name, bytes| {
         Ok(Some(if name == PROJECT_SETTINGS_ENTRY {
             settings.clone().into_bytes()
         } else {
             bytes
         }))
     })
+}
+
+/// Sin su pausa, la impresora taparía el hueco vacío.
+fn require_pauses(sliced: &Path, expected: &[f64]) -> Result<(), CoreError> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let found = read_pauses(&read_zip_string(&mut open_3mf(sliced)?, PLATE_GCODE_ENTRY)?);
+    let is_same = |(a, b): (&f64, &f64)| (a - b).abs() < 0.01;
+    if found.len() == expected.len() && found.iter().zip(expected).all(is_same) {
+        return Ok(());
+    }
+    Err(CoreError::new(
+        ErrorCode::ValidationFailed,
+        tr!(
+            es: "El laminado no se detiene donde hay que meter lo que va en los huecos cerrados: debía parar antes de las capas de {} mm y se detiene antes de las de {} mm.",
+            en: "The sliced file does not stop where the parts go into the closed holes: it should stop before the layers at {} mm and it stops before those at {} mm.",
+            list_heights(expected),
+            list_heights(&found),
+        ),
+        tr!(
+            es: "No se entregó ningún archivo. Convierte otra vez; si se repite, comprueba la versión de Bambu Studio.",
+            en: "No file was delivered. Convert again; if it happens again, check the version of Bambu Studio.",
+        ),
+    ))
+}
+
+fn list_heights(heights: &[f64]) -> String {
+    let heights: Vec<String> = heights.iter().map(|height| format_dim(*height)).collect();
+    if heights.is_empty() {
+        "—".to_string()
+    } else {
+        heights.join(", ")
+    }
+}
+
+/// Lo que tiene que hacer quien imprime. La boquilla pasa a una capa de lo que sobresalga.
+fn pause_note(pauses: &[f64]) -> Option<String> {
+    let heights = list_heights(pauses);
+    (!pauses.is_empty()).then(|| tr!(
+        es: "La impresora se detiene sola para que metas lo que va dentro, a esta altura, justo antes de tapar el hueco: {heights} mm. Colócalo sin que sobresalga, mira el lado de cada imán, fíjalo con una gota de pegamento si puede moverse o saltar a la boquilla, y pulsa Continuar en la pantalla.",
+        en: "The printer stops by itself for you to put in what goes inside, at this height, right before the hole is covered: {heights} mm. Place it so that nothing sticks out, check which way each magnet faces, hold it with a drop of glue if it could move or jump to the nozzle, and press Resume on the screen.",
+    ))
 }
 
 fn normalize_bambu_multicolor_3mf(
@@ -1142,7 +1208,9 @@ fn read_slice(gcode_3mf_path: &Path) -> Result<SliceReading, CoreError> {
             slice.unreadable.join(", "),
         ));
     }
+    let mut purged = None;
     if let Some(gcode_text) = read_zip_string_opt(&mut zin, PLATE_GCODE_ENTRY)? {
+        purged = purged_grams(&gcode_text, &summary.filaments);
         summary.filament_changes = count_filament_changes(&gcode_text);
         slice.has_brim = gcode_text.contains("\n; FEATURE: Brim");
     }
@@ -1154,15 +1222,63 @@ fn read_slice(gcode_3mf_path: &Path) -> Result<SliceReading, CoreError> {
         ));
     }
     if summary.filaments.len() >= 2 {
-        summary.warnings.push(tr!(
-            es: "{} colores y {} cambios de filamento: al enviar la impresión, comprueba que cada color salga de la ranura del AMS donde lo cargaste. El peso ya incluye el plástico que se purga en cada cambio.",
-            en: "{} colors and {} filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it. The weight already includes the plastic purged at each change.",
+        let mut note = tr!(
+            es: "{} colores y {} cambios de filamento: al enviar la impresión, comprueba que cada color salga de la ranura del AMS donde lo cargaste.",
+            en: "{} colors and {} filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it.",
             summary.filaments.len(),
             summary.filament_changes,
-        ));
+        );
+        if let Some(purged) = purge_note(purged, summary) {
+            note = format!("{note} {purged}");
+        }
+        summary.warnings.push(note);
     }
 
     Ok(slice)
+}
+
+/// Gramos que se gastan al cambiar de color: todo lo que no queda en la pieza ni en sus soportes. La
+/// impresora purga por su cuenta y esas líneas no están en el G-code. Bambu Studio escribe cada `E` como lo
+/// que avanza en su línea, no como un total.
+fn purged_grams(gcode: &str, filaments: &[FilamentUsage]) -> Option<f64> {
+    let grams: f64 = filaments.iter().map(|used| used.used_grams).sum();
+    let meters: f64 = filaments.iter().map(|used| used.used_meters).sum();
+    let mut on_piece = false;
+    let mut kept_mm = 0.0;
+    for line in gcode.lines().map(str::trim) {
+        if let Some(feature) = line.strip_prefix("; FEATURE: ") {
+            on_piece = !matches!(feature, "Custom" | "Prime tower");
+        } else if on_piece && ["G1 ", "G2 ", "G3 "].iter().any(|g| line.starts_with(g)) {
+            let words = line.split(';').next().unwrap_or_default();
+            let mut words = words.split_whitespace().skip(1);
+            let is_moving = words.clone().any(|word| word.starts_with(['X', 'Y']));
+            let extruded = words.find_map(|word| word.strip_prefix('E')?.parse::<f64>().ok());
+            kept_mm += extruded
+                .filter(|mm| is_moving && *mm > 0.0)
+                .unwrap_or_default();
+        }
+    }
+    let kept = kept_mm / 1000.0 * grams / meters;
+    (kept > 0.0 && kept <= grams).then_some(grams - kept)
+}
+
+/// Con qué gasto de más conviene avisar de cómo bajarlo.
+const WORTH_SAVING_GRAMS: f64 = 5.0;
+
+fn purge_note(purged: Option<f64>, summary: &SliceSummary) -> Option<String> {
+    let purged = purged?;
+    let total = summary.total_weight_grams;
+    let spent = tr!(
+        es: "De los {total:.1} g, {purged:.1} g se gastan en cambiar de color.",
+        en: "Of the {total:.1} g, {purged:.1} g are spent on changing colors.",
+    );
+    if purged < WORTH_SAVING_GRAMS || purged < total / 3.0 {
+        return Some(spent);
+    }
+    Some(tr!(
+        es: "{spent} Cada capa con dos colores es un cambio: si un color llega más hondo de lo que se ve, déjalo en 1 mm de fondo y gastarás menos plástico y tiempo.",
+        en: "{spent} Each layer with two colors is one change: if a color goes deeper than what can be seen, make it 1 mm deep and you will use less plastic and time.",
+    ))
 }
 
 /// Lo leído de un laminado. Un dato ilegible queda a 0 en `summary`, como exige el contrato del
@@ -1414,6 +1530,7 @@ mod tests {
     use crate::placement::tests::{
         box_xml, delivered_model, delivered_settings, named_parts, printed_gcode,
     };
+    use crate::pockets::Pocket;
     use crate::threemf::write_zip;
     use crate::validation::ModelVerdict;
     use serde_json::json;
@@ -1695,6 +1812,38 @@ mod tests {
     }
 
     #[test]
+    fn the_plastic_of_the_color_changes_is_what_does_not_stay_in_the_piece() {
+        let _language = use_in_this_thread(Language::Es);
+        let used = |used_grams, used_meters| FilamentUsage {
+            filament_id: 1,
+            filament_type: "PLA".into(),
+            hex_color: "#FFFFFF".into(),
+            used_grams,
+            used_meters,
+        };
+        // 4 m de 10 m quedan en la pieza: ni la torre, ni lo que se retrae y se repone.
+        let gcode = "; FEATURE: Outer wall\nG1 X1 Y1 E2000\nG1 E-.8 F1800\nG1 X2 E-.5\nG1 E.8\n\
+            ; FEATURE: Prime tower\nG1 X9 E3000\n; FEATURE: Support\nG3 X1 Y1 I2 E2000 ; E9\n; FEATURE: Custom\nG1 X3 E50\n";
+        let purged = purged_grams(gcode, &[used(20.0, 6.0), used(10.0, 4.0)]).unwrap();
+        assert!((purged - 18.0).abs() < 1e-9, "{purged}");
+        assert_eq!(purged_grams("", &[used(20.0, 6.0)]), None);
+        assert_eq!(purged_grams(gcode, &[used(1.0, 0.5)]), None);
+        assert_eq!(purged_grams(gcode, &[used(0.0, 0.0)]), None);
+
+        let note = |purged, total| {
+            let mut summary = parse_slice_info_xml("<config/>").unwrap().summary;
+            summary.total_weight_grams = total;
+            purge_note(Some(purged), &summary).unwrap()
+        };
+        assert_eq!(
+            note(4.0, 9.0),
+            "De los 9.0 g, 4.0 g se gastan en cambiar de color."
+        );
+        assert!(!note(6.0, 30.0).contains("1 mm de fondo"));
+        assert!(note(18.0, 30.0).contains("1 mm de fondo"));
+    }
+
+    #[test]
     fn parses_slice_summary() {
         let tmp = TempDir::new().unwrap();
         let sliced = tmp.path().join("out.gcode.3mf");
@@ -1803,13 +1952,13 @@ mod tests {
             match language {
                 Language::Es => [
                     "La cama caliente puede ablandar el filamento y atascar la boquilla: mantén la impresora ventilada, por ejemplo con la puerta abierta.",
-                    "2 colores y 2 cambios de filamento: al enviar la impresión, comprueba que cada color salga de la ranura del AMS donde lo cargaste. El peso ya incluye el plástico que se purga en cada cambio.",
+                    "2 colores y 2 cambios de filamento: al enviar la impresión, comprueba que cada color salga de la ranura del AMS donde lo cargaste. De los 23.2 g, 23.2 g se gastan en cambiar de color. Cada capa con dos colores es un cambio: si un color llega más hondo de lo que se ve, déjalo en 1 mm de fondo y gastarás menos plástico y tiempo.",
                     "cad2bambu no revisó este modelo al construirlo. El laminador pudo girarlo o bajarlo a la cama: compara la placa con tu diseño en Bambu Studio.",
                     "Laminado para Bambu PLA Basic. Para imprimir con otro material, pide que se lamine con ese.",
                 ],
                 Language::En => [
                     "The hot bed can soften the filament and clog the nozzle: keep the printer ventilated, for example with the front door open.",
-                    "2 colors and 2 filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it. The weight already includes the plastic purged at each change.",
+                    "2 colors and 2 filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it. Of the 23.2 g, 23.2 g are spent on changing colors. Each layer with two colors is one change: if a color goes deeper than what can be seen, make it 1 mm deep and you will use less plastic and time.",
                     "cad2bambu did not check this model when it was built. The slicer may have turned it or lowered it to the bed: compare the plate with your design in Bambu Studio.",
                     "Sliced for Bambu PLA Basic. To print with another material, ask for it to be sliced with that one.",
                 ],
@@ -1946,6 +2095,8 @@ mod tests {
         second_filament_grams: &'static str,
         filament_colors: Vec<String>,
         strength: Strength,
+        /// Lo que precede al G-code de las piezas.
+        gcode_start: &'static str,
     }
 
     impl FakeStudio {
@@ -2012,6 +2163,7 @@ mod tests {
                 second_filament_grams: "10.42",
                 filament_colors: vec![COLORS[0].into()],
                 strength: Strength::Normal,
+                gcode_start: "",
             }
         }
 
@@ -2064,7 +2216,7 @@ mod tests {
                         Some(Defect::OnAnotherPlate) => "otra cosa",
                         _ => job_name,
                     },
-                    &printed_gcode(printed),
+                    &format!("{}{}", self.gcode_start, printed_gcode(printed)),
                     self.second_filament_grams,
                 );
             }
@@ -2733,7 +2885,7 @@ mod tests {
     fn save_verdict(model: &Path, has_fits: bool) {
         ModelVerdict::new(model, true, &[], None)
             .unwrap()
-            .with_fits(has_fits)
+            .with_fits(has_fits, Vec::new())
             .save(&model.with_file_name("validation.json"))
             .unwrap();
     }
@@ -2767,6 +2919,45 @@ mod tests {
             let kept: ModelVerdict = serde_json::from_slice(&fs::read(beside).unwrap()).unwrap();
             assert_eq!(kept.has_fits, has_fits);
         }
+    }
+
+    #[tokio::test]
+    async fn a_closed_pocket_stops_the_print_or_nothing_is_delivered() {
+        let _language = use_in_this_thread(Language::Es);
+        let mut studio = FakeStudio::new();
+        let source = studio.root.path().join("origen.3mf");
+        write_source(&source);
+        let pocket = Pocket {
+            low: [0.0, 0.0, 1.0],
+            high: [2.0, 2.0, 2.0],
+        };
+        ModelVerdict::new(&source, true, &[], None)
+            .unwrap()
+            .with_fits(true, vec![pocket])
+            .save(&source.with_file_name("validation.json"))
+            .unwrap();
+
+        for gcode in ["", "; Z_HEIGHT: 2.4\n; PAUSE_PRINTING\n"] {
+            studio.gcode_start = gcode;
+            let failure = studio.convert(&source, "pieza").await.unwrap_err();
+            assert_eq!(failure.code, ErrorCode::ValidationFailed);
+            assert!(failure.message.contains("2.2 mm"), "{failure}");
+        }
+        studio.gcode_start = "; Z_HEIGHT: 2.2\n; PAUSE_PRINTING\n";
+        let done = studio.convert(&source, "pieza").await.unwrap();
+        let first = &done.summary.warnings[0];
+        assert!(
+            first.contains("se detiene sola") && first.contains("2.2 mm"),
+            "{first}"
+        );
+        let mut project = open_3mf(&done.project_3mf).unwrap();
+        let pauses = read_zip_string(&mut project, PAUSES_ENTRY).unwrap();
+        assert!(pauses.contains("top_z=\"2.20000\""), "{pauses}");
+        drop(project);
+
+        // La copia entregada se puede volver a convertir con sus pausas.
+        let copy = done.project_3mf.with_file_name("pieza.cad.3mf");
+        studio.convert(&copy, "pieza").await.unwrap();
     }
 
     #[tokio::test]

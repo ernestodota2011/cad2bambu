@@ -6,9 +6,9 @@
 
 Write something like "make me a box with a lid" to Claude, ChatGPT/Codex or Antigravity, and cad2bambu gives you a file that is ready to print on the Bambu Lab P2S, in one or several colors. You do not need to know 3D design or programming.
 
-[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.5.0/cad2bambu-setup-0.5.0-x64.exe)
+[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.6.0/cad2bambu-setup-0.6.0-x64.exe)
 
-Version 0.5.0 · Windows 10 or 11, 64-bit · about 19 MB · free
+Version 0.6.0 · Windows 10 or 11, 64-bit · about 19 MB · free
 
 ![A blue box and its orange lid on the printer plate](docs/assets/box-with-lid.png)
 
@@ -35,6 +35,14 @@ If Bambu Studio is missing, the installation offers to add it.
 Copy this message into your AI app and change it as you like:
 
 > Use cad2bambu to make me an 80 × 60 × 30 mm box with a lid. Blue box, orange lid, in PLA. Save it in my Documents folder, inside "3D parts".
+
+It can also carry your logo. Say where the file is, as a PNG, JPG or SVG:
+
+> Use cad2bambu to make me an 80 × 50 mm plate with my logo in its colors. The file is `C:\Users\Ana\Pictures\logo.png`.
+
+If you already have a part as an STL, 3MF or STEP, you can ask for a change:
+
+> Use cad2bambu to widen the two holes of this part to 8 mm: `C:\Users\Ana\Downloads\bracket.stl`. I want it in black, in PETG.
 
 The first time takes longer. When it is done, Windows notifies you and your AI app tells you where it is.
 

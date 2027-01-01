@@ -20,6 +20,7 @@ cad2bambu is a local tool for Windows. It connects Claude, ChatGPT/Codex and Goo
 - [Using it](#using-it)
 - [How to print](#how-to-print)
 - [Protection against incomplete parts](#protection-against-incomplete-parts)
+- [Views with sizes and letters](#views-with-sizes-and-letters)
 - [Output folder for each job](#output-folder-for-each-job)
 - [manifest.json](#manifestjson)
 - [Bambu project file: filament maps](#bambu-project-file-filament-maps)
@@ -34,7 +35,7 @@ cad2bambu is a local tool for Windows. It connects Claude, ChatGPT/Codex and Goo
 1. Runs `cad` on a Python script that builds the part. Checks that every mesh is closed and that the part fits the P2S bed (256 × 256 × 256 mm).
 2. Packs the model into a P2S project with the flattened Bambu Lab P2S profile: 0.4 mm nozzle, Textured PEI Plate, `0.20mm Standard @BBL P2S` process and the filament of the material you choose, Bambu PLA Basic if you do not name one.
 3. Slices it with Bambu Studio, without opening its window, and adds supports only where they are needed. With 2 or more colors, it places the whole design on the bed with a purge tower. The result is ready to print.
-4. Offers the same work as a CLI and as a stdio MCP server with four tools.
+4. Offers the same work as a CLI and as a stdio MCP server with six tools.
 5. Has a window to connect your AI apps, see your latest parts, check this PC and change the settings.
 
 ```mermaid
@@ -62,12 +63,12 @@ Windows 10 or 11 x64, with at least 2.5 GiB free on the drive where cad2bambu is
 
 ## Install
 
-Download `cad2bambu-setup-0.5.0-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Download `cad2bambu-setup-0.6.0-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 The installer does not have the signature Windows looks for, so SmartScreen may warn you. First compare the file with the SHA-256 published on the release page. In PowerShell, from the folder where you saved it:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.5.0-x64.exe
+Get-FileHash .\cad2bambu-setup-0.6.0-x64.exe
 ```
 
 If the two values match, choose **More info** and then **Run anyway**. If they do not match, do not run the file.
@@ -90,7 +91,7 @@ The installer runs without administrator rights.
 - Installs cad 0.11.30 in `tools\cad\` with uv. uv downloads a managed Python 3.14 into that folder. The `cad.exe` launcher goes in `tools\cad\.bin\`. This step also asks for confirmation.
 - Turns off cad's telemetry and automatic updates (`cad telemetry off`, `cad update auto off`).
 - Sets three variables for your Windows user: `CAD_TELEMETRY=0`, `CAD_UPDATE_CHECK=0` and `DO_NOT_TRACK=1`, each one only if it does not exist yet. The installer writes the same three with the same rule, so uninstalling does not delete a value you already had.
-- Registers the MCP server (`cad2bambu mcp`) in the config files of the detected AI apps. Existing servers and comments in those files are kept. It also installs the `cad2bambu` skill in `~/.claude/skills`, `~/.agents/skills` or `~/.gemini/config/skills`, depending on the apps it detects. A folder you created or changed is left alone.
+- Registers the MCP server (`cad2bambu mcp`) in the config files of the detected AI apps. Existing servers and comments in those files are kept. It also installs the `cad2bambu` skill in `~/.claude/skills`, `~/.agents/skills` or `~/.gemini/config/skills`, depending on the apps it detects. A folder you created or changed is left alone. When cad2bambu is updated, the installer brings that skill up to date wherever it already was; close and reopen the AI app so it reads it.
 
 Setup ends with code 0 if everything is ready, 1 if something failed and 2 if something is still pending.
 
@@ -174,7 +175,7 @@ After you install a new AI app, open the cad2bambu window and press **Connect** 
 | `cad2bambu setup [--yes] [--clients <apps>] [--no-notify]` | Same as `install`. The installer runs it. |
 | `cad2bambu install-clients <apps>` | Only installs the listed AI apps that are missing, without asking. It does not connect them. The silent installer uses it; `help` does not list it. |
 | `cad2bambu register-mcp [--exe <path>]` | Registers the MCP server in the AI apps it detects. |
-| `cad2bambu build --script <file.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]` | Runs a build123d/cad script, writes the PNG views and checks the bed. With the size in millimeters and the number of separate bodies you want, it also rejects a part that came out different. `--expected-fit 22.2,7` asks for a hole 22.2 mm in diameter and 7 mm deep that another part goes into; repeat it for each hole. It writes the result to `validation.json`. |
+| `cad2bambu build --script <file.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--expected-distance <N,N,mm>]... [--json]` | Runs a build123d/cad script, writes the PNG views and checks the bed. With the size in millimeters and the number of separate bodies you want, it also rejects a part that came out different. `--expected-fit 22.2,7` asks for a hole 22.2 mm in diameter and 7 mm deep that another part goes into; repeat it for each hole. Put the shape in front for others: `hexagon:5.5,2.5` (across flats, depth), `slot:12,4,3` and `rectangle:20,10,5` (length, width, depth) and `d:6,5,10` (diameter, width to the flat, depth). `peg:` in front asks for a peg. `--expected-distance 1,2,31` asks for 31 mm between the center of the first fit and that of the second. It writes the result to `validation.json`. |
 | `cad2bambu convert --input <file.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--material <name>] [--strength <normal|strong>] [--json] [--no-notify]` | Packs the `.3mf` as a P2S project and slices it. It refuses a model whose `validation.json` says it did not pass. |
 | `cad2bambu filaments [N]` | Shows how many filaments you can load, or saves it (1 to 20) as `filament_slots` in `config.json`; 8 by default. A conversion that asks for more colors is delivered with a warning, and one with more than 20 is rejected. |
 | `cad2bambu mcp [--no-notify]` | Starts the stdio MCP server. |
@@ -195,12 +196,14 @@ With a single AMS of 4 slots, run `cad2bambu filaments 4`. From an AI app you do
 
 ### MCP tools
 
-When an AI app connects, it sees four tools:
+When an AI app connects, it sees six tools:
 
 - `check_environment`: checks Windows, Bambu Studio and the P2S profile.
 - `build_parametric_model`: builds the model with cad, checks the bed and returns the four views as images, so the AI can see the part.
 - `convert_to_bambu_p2s`: packs an existing `.3mf` as the P2S project and slices it.
 - `design_and_convert_p2s`: builds and validates the script and, only if it passes and fits the 256 × 256 × 256 mm build volume, produces the project and the sliced file. If validation fails, it returns the findings without slicing. Both cases include the four views. The model and its `validation.json` are saved before slicing, so they are not lost if the slicing fails or the app stops waiting.
+- `inspect_logo`: reads the PNG, JPG, WebP or SVG file of a logo or drawing and returns its height for the width you choose, its colors, how many bodies each one makes and what is lost for being thinner than 0.8 mm.
+- `inspect_part`: opens a part that already exists, as an STL, 3MF or STEP, and returns its size, its bodies, its holes with their sizes and the four views. With that, the app can widen a hole, cut the part, add something to it or scale it.
 
 The two tools that build a model do not replace a part that is ready to print: a correction goes under another name, such as `box-v2`, and the earlier one stays as it was. The `build` command does replace it.
 
@@ -226,11 +229,11 @@ Filaments are numbered in the order of your colors, and the summary says which A
 
 cad2bambu checks a part in three ways while it builds it.
 
-First, it watches every union and cut of the build123d script (the `+` and `-` operations). If an operation leaves an impossible volume, for example material that disappeared, or a broken surface, the build stops. The error gives the line of the script that made the operation.
+First, it watches every union and cut of the build123d script (the `+` and `-` operations). If an operation leaves an impossible volume, for example material that disappeared, a broken surface, or was not done, cad2bambu repeats it in another way. If that does not work either, the build stops. The error gives the line of the script that made the operation.
 
 Second, it compares the mesh with the size and the number of bodies you asked for. The size is in millimeters. In the CLI, use `--expected-size` and `--expected-bodies` with `build`; they are optional there. In the MCP tools `build_parametric_model` and `design_and_convert_p2s`, they are required. The size tolerance is set for each side: 0.5 mm plus 0.5 % of the average side, and never more than 20 % of that side. Each expected side must be above 0 and at most 1000 mm.
 
-Third, it measures the round holes that another part goes into, such as the seat of a bearing, a magnet or a shaft. It compares their diameter and depth with the ones you asked for and rejects the part if one is off by more than 0.02 mm. The depth is that of the straight wall, without chamfers. In the CLI, use `--expected-fit`. In the MCP tools `expected_fits` is required, with an empty list if there are no fits.
+Third, it measures the holes that another part goes into, such as the seat of a bearing, a magnet or a nut, and the pegs that go into another part. They can be round, hexagonal, rectangular, slots or D-shaped. It compares their sizes with the ones you asked for and rejects the part if one is off by more than 0.02 mm. The depth is that of the straight wall, without chamfers. It also compares the distances from center to center that you ask for between them, within 0.05 mm. In the CLI, use `--expected-fit` and `--expected-distance`. In the MCP tools `expected_fits` is required, with an empty list if there are no fits, and `expected_distances` is optional.
 
 When the file is converted, cad2bambu also checks this:
 
@@ -239,16 +242,25 @@ When the file is converted, cad2bambu also checks this:
 
 - **Missing colors.** If nothing is printed in one of the colors you asked for, nothing is delivered: the error says which one is missing.
 - **Holes with a fit.** In a part with measured fits, the `.3mf` project has Bambu Studio's automatic circle compensation turned on, which corrects round vertical holes up to 50 mm. The `.gcode.3mf` already comes with it.
+- **Magnets and nuts inside.** If a requested fit is closed on every side, the printer stops by itself right before covering it, so that you put in the magnet or the nut and press Resume on its screen. The result says at what height it stops. That hole is printed without supports, which could not be taken out from inside. A closed hole that lies on its side is rejected, because nothing can be put in it. cad2bambu checks that the pause is in the `.gcode.3mf`; the allowance your magnet needs depends on your printer, so try a small piece first.
 
 Limits:
 
 - Intersections, cuts by plane (split) and direct use of OCP are covered only by the size and body comparison.
 - Bodies that only touch may be counted as one.
-- Only round holes are measured. Pegs, slots, hexagonal seats and the distance between holes are not.
+- Threads, curved or conical seats and angles are not measured. In a part with more than 1500 flat faces only round holes are measured.
 - The model is measured, not the printed part. The real fit also depends on the material and the printer.
 - A script that saves its own `.3mf` leaves no exact geometry: with requested fits, the part is rejected. It does not get the fine 0.02 mm mesh that the rest is exported with either.
 - `convert` does not repeat the comparison of size, bodies and fits. That happens when the model is built.
 - Always look at the views.
+
+## Views with sizes and letters
+
+The front, right and top views carry the size of the part and a letter on each hole and peg, with its real sizes. Equal ones share the letter and are numbered: A1, A2, A3. The result repeats the list with the center of each one.
+
+With that you can correct by talking: "make B 2 mm wider" or "move A2 5 mm to the left". Letters are given again on every build, so always use those of the last view.
+
+There are up to 12 letters per part, and of more than 12 equal holes only one is marked. The tilted view, the one the window shows, has no sizes.
 
 ## Output folder for each job
 
@@ -269,7 +281,7 @@ Files in the folder:
 | `validation.json` | The result of checking the model: whether it passed, and the findings. `build` writes it. `convert` copies it with the model when the input comes from another folder that has it. |
 | `<name>.py` | The script, when your AI app sent the code as text. |
 | `<name>.png` | Preview. An isometric view from `build`, or a plate preview taken from the project when there is none. |
-| `<name>.front.png`, `<name>.right.png`, `<name>.top.png` | Extra views from `build`. They exist only when `build` made them. |
+| `<name>.front.png`, `<name>.right.png`, `<name>.top.png` | Extra views from `build`, with sizes and letters. They exist only when `build` made them. |
 | `<name>.3mf` | The editable project for Bambu Studio: the P2S profile, the plate, the filaments and the supports it allows. |
 | `<name>.gcode.3mf` | The file that is ready to print, with time and filament use. It does not hold the editable model, so that Bambu Studio opens it ready; to edit the part, open the `.3mf`. |
 | `manifest.json` | Description of the job. See the next section. |
@@ -289,7 +301,7 @@ This is a real example with two colors (a job named `f-02`, with two small parts
 ```json
 {
   "schema_version": 1,
-  "job_id": "2840c9b3-7373-4321-9f74-bb498bfa1b74",
+  "job_id": "0939a563-d2c6-4afa-bc42-e7d609f269f2",
   "job_name": "f-02",
   "printer": {
     "model_name": "Bambu Lab P2S",
@@ -302,28 +314,27 @@ This is a real example with two colors (a job named `f-02`, with two small parts
   "object_names": ["c00", "c01"],
   "bounds_mm": [28.0, 10.0, 2.6],
   "summary": {
-    "estimated_seconds": 1971,
-    "total_weight_grams": 7.13,
-    "filament_changes": 11,
+    "estimated_seconds": 1871,
+    "total_weight_grams": 8.02,
+    "filament_changes": 13,
     "filaments": [
       {
         "filament_id": 1,
         "filament_type": "PLA",
         "hex_color": "#E6194B",
-        "used_grams": 2.96,
-        "used_meters": 0.98
+        "used_grams": 3.3,
+        "used_meters": 1.09
       },
       {
         "filament_id": 2,
         "filament_type": "PLA",
         "hex_color": "#3CB44B",
-        "used_grams": 4.17,
-        "used_meters": 1.37
+        "used_grams": 4.72,
+        "used_meters": 1.56
       }
     ],
     "warnings": [
-      "The hot bed can soften the filament and clog the nozzle: keep the printer ventilated, for example with the front door open.",
-      "2 colors and 11 filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it. The weight already includes the plastic purged at each change.",
+      "2 colors and 13 filament changes: when you send the print, check that each color comes from the AMS slot where you loaded it. Of the 8.0 g, 7.5 g are spent on changing colors. Each layer with two colors is one change: if a color goes deeper than what can be seen, make it 1 mm deep and you will use less plastic and time.",
       "Sliced for Bambu PLA Basic. To print with another material, ask for it to be sliced with that one."
     ],
     "printer_model_id": "N7",
@@ -334,7 +345,7 @@ This is a real example with two colors (a job named `f-02`, with two small parts
     "project_3mf": "f-02.3mf",
     "sliced_gcode_3mf": "f-02.gcode.3mf",
     "preview_png": "f-02.png",
-    "extra_views": []
+    "extra_views": ["f-02.front.png", "f-02.right.png", "f-02.top.png"]
   }
 }
 ```
@@ -383,9 +394,12 @@ The installer and setup also set `CAD_TELEMETRY`, `CAD_UPDATE_CHECK` and `DO_NOT
 
 ## Known limits
 
+- **Logos in flat colors.** Each tone of the logo goes to the closest filament. A photo or a gradient is reduced to a few flat colors. A flat background is not printed unless you ask for it. In an SVG, text has to be turned into outlines; if it is not, save it as a PNG. Pasting the picture in the chat is not enough: give the path of the file.
+- **Someone else's parts.** A STEP is changed as if the part were yours. An STL or 3MF only has triangles: it can be cut, drilled, joined and scaled, and its round holes are measured, but the radius of a curve cannot be changed. It takes up to 60,000 triangles, and a part near the limit takes about three minutes. Its colors are not kept: tell the app which ones you want. If the mesh is broken or too heavy, the error explains how to fix it in Bambu Studio.
 - **Scripts run with your Windows permissions.** The protection against incomplete parts catches mistakes; it does not contain a malicious script. Only run scripts you trust.
 - **One extruder per piece.** Each piece takes one filament, the one that matches its color. There are no colors per face. If you ask for 2 or more colors, a piece with a color you did not ask for, or that the script gave no color to, is rejected. Only in a `.3mf` from elsewhere that stores no colors are they given out by order, with a warning.
 - **One plate only.** The pieces keep the position they have in the design, relative to each other. If the whole set starts above the bed, it is lowered to rest on it. So the whole design must fit on one P2S plate (256 × 256 × 256 mm). With 2 or more colors, the purge tower needs room too. If something does not fit, `build` rejects it and `convert` does not slice it. A `.3mf` from another source, without `validation.json`, is arranged by the slicer: it may turn it or lower it to the bed, and a warning says so.
+- **Color changes use plastic.** Each layer with two colors is one change, and the result says how many grams they take. A color only as deep as what can be seen uses less. On a 60 × 40 × 10 mm plate, a stripe that goes all the way through takes the sliced file to 40 g and 1 h 49 min; at 0.6 mm deep it stays at 13 g and 27 min.
 - **No printer connection.** cad2bambu does not send anything to the printer. It does not use LAN, MQTT, FTP, Bambu Cloud or MakerWorld. Sending the files to the printer is up to you.
 - **Only the P2S.** The profile is the Bambu Lab P2S with a 0.4 mm nozzle. Only Windows 10/11 x64 is supported.
 - **One material per part.** All the colors of a part use the same material.
@@ -398,8 +412,8 @@ Requirements: the Rust toolchain pinned in `rust-toolchain.toml`, and for the in
 
 - `cargo xtask check`: checks the repository rules (required files, dependency versions and comments), then runs `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
 - `cargo xtask dist`: runs `check`, then builds the release `cad2bambu.exe` and `cad2bambu-panel.exe` with the static C runtime into `dist\`, replacing local paths with fixed names, and writes `dist\THIRD_PARTY_LICENSES.txt`. It fails if a binary still needs `VCRUNTIME140.dll`, if it holds your user folder, user name or repository path, or if a linked crate ships no license text.
-- `cargo xtask installer`: runs `dist`, then the tests with the real `cad` and Bambu Studio, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.5.0-x64.exe`. `cargo xtask installer --fast` uses faster compression.
-- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.5.0-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
+- `cargo xtask installer`: runs `dist`, then the tests with the real `cad` and Bambu Studio, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.6.0-x64.exe`. `cargo xtask installer --fast` uses faster compression.
+- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.6.0-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
 
 `cargo xtask installer` needs these variables:
 

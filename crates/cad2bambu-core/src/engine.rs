@@ -1,12 +1,24 @@
 use crate::{
-    ConversionDeliverable, ConvertRequest, CoreError, JobLease, ModelBuildRequest,
-    ModelValidationReport, ToolchainPaths, cad, config, converter,
+    ConversionDeliverable, ConvertRequest, CoreError, InspectedPart, JobLease, LogoReport,
+    LogoRequest, ModelBuildRequest, ModelValidationReport, PartRequest, ToolchainPaths, cad,
+    config, converter, logo, part,
 };
 use std::future::Future;
 
 /// Los pasos de un trabajo. Dejan lo que producen preparado en `job`; entregarlo le toca a quien
 /// llama, con [`JobLease::publish`].
 pub trait ConversionEngine: Send + Sync {
+    /// No forma parte de ningún trabajo: solo mira el archivo, igual que `inspect_part`.
+    fn inspect_logo(
+        &self,
+        req: &LogoRequest,
+    ) -> impl Future<Output = Result<LogoReport, CoreError>> + Send;
+
+    fn inspect_part(
+        &self,
+        req: &PartRequest,
+    ) -> impl Future<Output = Result<InspectedPart, CoreError>> + Send;
+
     fn build_model(
         &self,
         job: &mut JobLease,
@@ -40,6 +52,14 @@ impl LocalConversionEngine {
 }
 
 impl ConversionEngine for LocalConversionEngine {
+    async fn inspect_logo(&self, req: &LogoRequest) -> Result<LogoReport, CoreError> {
+        logo::inspect_logo(&self.toolchain, req).await
+    }
+
+    async fn inspect_part(&self, req: &PartRequest) -> Result<InspectedPart, CoreError> {
+        part::inspect_part(&self.toolchain, req).await
+    }
+
     async fn build_model(
         &self,
         job: &mut JobLease,

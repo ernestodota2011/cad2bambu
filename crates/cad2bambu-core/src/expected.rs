@@ -1,5 +1,5 @@
 use crate::profiles::format_dim;
-use crate::{CoreError, ErrorCode, ExpectedFit, tr};
+use crate::{CoreError, ErrorCode, ExpectedDistance, ExpectedFit, FitShape, Profile, tr};
 
 /// Medio milímetro es lo que se aparta una medida redondeada al milímetro. A eso se suma lo que recortan
 /// las caras planas de la malla en una forma curva: `cad` lo limita al 0,25 % del lado medio de la pieza en
@@ -17,8 +17,8 @@ pub fn validate_expected_geometry(
     size_mm: Option<[f64; 3]>,
     bodies: Option<usize>,
     fits: &[ExpectedFit],
+    distances: &[ExpectedDistance],
 ) -> Result<(), CoreError> {
-    let is_possible = |side: &f64| *side > 0.0 && *side <= MAX_SIDE_MM;
     if let Some(size) = size_mm
         && !size.iter().all(is_possible)
     {
@@ -47,25 +47,78 @@ pub fn validate_expected_geometry(
             ),
         ));
     }
-    let impossible = |fit: &&ExpectedFit| ![fit.diameter_mm, fit.depth_mm].iter().all(is_possible);
-    if let Some(ExpectedFit {
-        diameter_mm,
-        depth_mm,
-    }) = fits.iter().find(impossible)
-    {
-        return Err(CoreError::new(
-            ErrorCode::InvalidInput,
-            tr!(
-                es: "expected_fits debe tener un diámetro y una profundidad en milímetros mayores que cero y de {MAX_SIDE_MM} como máximo: {diameter_mm} x {depth_mm}.",
-                en: "expected_fits must have a diameter and a depth in millimeters greater than zero and at most {MAX_SIDE_MM}: {diameter_mm} x {depth_mm}.",
-            ),
-            tr!(
-                es: "Indica el diámetro y la profundidad acordados para cada agujero donde entra otra pieza.",
-                en: "Give the agreed diameter and depth of each hole that another part goes into.",
-            ),
-        ));
+    for (at, fit) in fits.iter().enumerate() {
+        validate_fit(at + 1, &fit.profile)?;
+    }
+    for distance in distances {
+        let places = 1..=fits.len();
+        let is_right = places.contains(&distance.from)
+            && places.contains(&distance.to)
+            && distance.from != distance.to
+            && is_possible(&distance.mm);
+        if !is_right {
+            let ExpectedDistance { from, to, mm } = distance;
+            return Err(CoreError::new(
+                ErrorCode::InvalidInput,
+                tr!(
+                    es: "expected_distances debe unir dos encajes distintos de expected_fits, contados desde 1, con una distancia en milímetros mayor que cero y de {MAX_SIDE_MM} como máximo: de {from} a {to}, {mm}.",
+                    en: "expected_distances must join two different fits of expected_fits, counted from 1, with a distance in millimeters greater than zero and at most {MAX_SIDE_MM}: from {from} to {to}, {mm}.",
+                ),
+                tr!(
+                    es: "Indica el lugar de cada agujero en expected_fits y la distancia acordada de centro a centro.",
+                    en: "Give the place of each hole in expected_fits and the agreed distance from center to center.",
+                ),
+            ));
+        }
     }
     Ok(())
+}
+
+fn is_possible(side: &f64) -> bool {
+    *side > 0.0 && *side <= MAX_SIDE_MM
+}
+
+/// Cada forma tiene sus medidas: con una de más o de menos no se sabe qué se pidió.
+fn validate_fit(place: usize, profile: &Profile) -> Result<(), CoreError> {
+    let (needed, is_coherent) = match profile.shape {
+        FitShape::Round => ("diameter_mm", true),
+        FitShape::Hexagon => ("width_mm", true),
+        FitShape::Slot => ("width_mm, length_mm", profile.length_mm > profile.width_mm),
+        FitShape::Rectangle => ("width_mm, length_mm", profile.length_mm >= profile.width_mm),
+        FitShape::D => (
+            "diameter_mm, width_mm",
+            profile.diameter_mm > profile.width_mm,
+        ),
+    };
+    let given = [
+        ("diameter_mm", profile.diameter_mm),
+        ("width_mm", profile.width_mm),
+        ("length_mm", profile.length_mm),
+    ];
+    let has_its_sizes = given
+        .iter()
+        .all(|(name, size)| size.is_some() == needed.contains(name));
+    let sizes = profile.sizes();
+    if has_its_sizes && is_coherent && sizes.iter().flatten().all(is_possible) {
+        return Ok(());
+    }
+    let given: Vec<String> = given
+        .iter()
+        .chain([&("depth_mm", Some(profile.depth_mm))])
+        .filter_map(|(name, size)| size.map(|size| format!("{name} {size}")))
+        .collect();
+    let (given, shape) = (given.join(", "), profile.shape.name());
+    Err(CoreError::new(
+        ErrorCode::InvalidInput,
+        tr!(
+            es: "El encaje {place} de expected_fits tiene la forma {shape}, que lleva {needed} y depth_mm, en milímetros, mayores que cero y de {MAX_SIDE_MM} como máximo. Recibido: {given}.",
+            en: "Fit {place} of expected_fits has the shape {shape}, which takes {needed} and depth_mm, in millimeters, greater than zero and at most {MAX_SIDE_MM}. Received: {given}.",
+        ),
+        tr!(
+            es: "width_mm es el lado corto (en un hexágono, entre caras; en una D, de la cara plana al lado opuesto) y length_mm, el largo de punta a punta.",
+            en: "width_mm is the short side (across flats in a hexagon; from the flat to the opposite side in a D) and length_mm the full length from end to end.",
+        ),
+    ))
 }
 
 fn tolerance_mm(expected: [f64; 3]) -> [f64; 3] {
@@ -129,28 +182,93 @@ mod tests {
             [1e308; 3],
             [40.0, 31.0, 1000.1],
         ] {
-            let err = validate_expected_geometry(Some(size), Some(1), &[]).unwrap_err();
+            let err = validate_expected_geometry(Some(size), Some(1), &[], &[]).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidInput);
             assert!(err.message.contains("expected_size_mm"), "{err}");
         }
-        let err = validate_expected_geometry(Some([1.0; 3]), Some(0), &[]).unwrap_err();
+        let err = validate_expected_geometry(Some([1.0; 3]), Some(0), &[], &[]).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
         assert!(err.message.contains("expected_bodies"), "{err}");
-        let bearing = ExpectedFit {
-            diameter_mm: 22.2,
-            depth_mm: 7.0,
-        };
+        let bearing = ExpectedFit::round_hole(22.2, 7.0);
         for (diameter_mm, depth_mm) in [(0.0, 7.0), (22.2, -7.0), (f64::NAN, 7.0), (22.2, 1000.1)] {
-            let wrong = ExpectedFit {
-                diameter_mm,
-                depth_mm,
-            };
-            let err = validate_expected_geometry(None, None, &[bearing, wrong]).unwrap_err();
+            let wrong = ExpectedFit::round_hole(diameter_mm, depth_mm);
+            let err = validate_expected_geometry(None, None, &[bearing, wrong], &[]).unwrap_err();
             assert_eq!(err.code, ErrorCode::InvalidInput);
             assert!(err.message.contains("expected_fits"), "{err}");
         }
-        validate_expected_geometry(Some([0.4, 48.0, 256.0]), Some(1), &[bearing]).unwrap();
-        validate_expected_geometry(None, None, &[]).unwrap();
+        validate_expected_geometry(Some([0.4, 48.0, 256.0]), Some(1), &[bearing], &[]).unwrap();
+        validate_expected_geometry(None, None, &[], &[]).unwrap();
+    }
+
+    #[test]
+    fn each_shape_takes_its_own_sizes() {
+        let check = |shape, [diameter_mm, width_mm, length_mm]: [Option<f64>; 3]| {
+            let profile = Profile {
+                shape,
+                diameter_mm,
+                width_mm,
+                length_mm,
+                depth_mm: 3.0,
+            };
+            let fit = ExpectedFit { profile, peg: true };
+            validate_expected_geometry(None, None, &[fit], &[])
+        };
+        let (none, five, six, zero) = (None, Some(5.0), Some(6.0), Some(0.0));
+        for (shape, right, wrong) in [
+            (
+                FitShape::Round,
+                [six, none, none],
+                [[none, six, none], [six, five, none], [zero, none, none]],
+            ),
+            (
+                FitShape::Hexagon,
+                [none, six, none],
+                [[six, none, none], [none, six, six], [none, zero, none]],
+            ),
+            (
+                FitShape::Slot,
+                [none, five, six],
+                [[none, six, five], [none, six, six], [none, five, none]],
+            ),
+            (
+                FitShape::Rectangle,
+                [none, six, six],
+                [[none, six, five], [six, six, six], [none, none, six]],
+            ),
+            (
+                FitShape::D,
+                [six, five, none],
+                [[five, six, none], [six, six, none], [six, none, none]],
+            ),
+        ] {
+            check(shape, right).unwrap();
+            for sizes in wrong {
+                let err = check(shape, sizes).unwrap_err();
+                assert_eq!(err.code, ErrorCode::InvalidInput);
+                assert!(err.message.contains(shape.name()), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_distance_joins_two_requested_fits() {
+        let fits = [ExpectedFit::round_hole(3.4, 5.0); 2];
+        let check = |from, to, mm| {
+            validate_expected_geometry(None, None, &fits, &[ExpectedDistance { from, to, mm }])
+        };
+        check(1, 2, 31.0).unwrap();
+        check(2, 1, 0.5).unwrap();
+        for (from, to, mm) in [
+            (0, 1, 31.0),
+            (1, 3, 31.0),
+            (1, 1, 31.0),
+            (1, 2, 0.0),
+            (1, 2, f64::NAN),
+            (1, 2, 1000.1),
+        ] {
+            let err = check(from, to, mm).unwrap_err();
+            assert!(err.message.contains("expected_distances"), "{err}");
+        }
     }
 
     #[test]

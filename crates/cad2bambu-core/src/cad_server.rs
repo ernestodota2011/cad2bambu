@@ -607,9 +607,9 @@ pub(crate) mod tests {
             fs::write(self.root.path().join("dfm.code"), code.to_string()).unwrap();
         }
 
-        /// Deja listo lo que responde `cad model dfm`; hasta entonces falla.
-        pub fn prepare_exact_dfm(&self, report: &str) {
-            fs::write(self.root.path().join("exact.json"), report).unwrap();
+        /// Deja listo lo que mide el script de medidas; hasta entonces, ningún agujero.
+        pub fn prepare_measures(&self, answer: &str) {
+            fs::write(self.root.path().join("measures.json"), answer).unwrap();
         }
 
         /// Carpeta con lo que el script escribe por su cuenta donde corre.
@@ -643,6 +643,9 @@ pub(crate) mod tests {
         if \"%1 %2\"==\"server start\" if exist \"%~dp0late\" move /y \"%~dp0late\" \"%~dp0on\" >nul & echo the cad server is already running & exit /b 0\r\n\
         if \"%1 %2\"==\"server start\" (echo {\"pid\": 41}>\"%~dp0on\" & echo started the cad server) & exit /b 0\r\n\
         if \"%1 %2\"==\"server stop\" (del \"%~dp0on\" & echo stopped) & exit /b 0\r\n\
+        if \"%~nx2\"==\"cad_measure.py\" if exist \"%~dp0measures.json\" copy /y \"%~dp0measures.json\" \"%~4\" >nul & exit /b 0\r\n\
+        if \"%~nx2\"==\"cad_measure.py\" (echo {\"features\": []}>\"%~4\") & exit /b 0\r\n\
+        if \"%~nx2\"==\"cad2bambu.py\" copy /y \"%~dp0logo.answer\" \"%~4\" >nul & exit /b 0\r\n\
         if \"%1\"==\"run\" if exist \"%~dp0watch.jsonl\" for /f \"delims=;\" %%p in (\"%PYTHONPATH%\") do copy /y \"%~dp0watch.jsonl\" \"%%p\\77.jsonl\" >nul\r\n\
         if \"%1\"==\"run\" if exist \"%~dp0writes\" copy /y \"%~dp0writes\\*\" . >nul\r\n\
         if \"%1\"==\"run\" if exist \"%~dp0run.txt\" type \"%~dp0run.txt\" & exit /b 0\r\n\
@@ -650,7 +653,6 @@ pub(crate) mod tests {
         if \"%1 %2\"==\"threemf snapshot\" copy /y \"%~dp0pieza.3mf\" \"%~4\" >nul & exit /b 0\r\n\
         if \"%1 %2\"==\"threemf dfm\" if exist \"%~dp0dfm.json\" type \"%~dp0dfm.json\" & for /f %%c in ('type \"%~dp0dfm.code\"') do exit /b %%c\r\n\
         if \"%1 %2\"==\"threemf dfm\" echo {\"findings\": []}& exit /b 0\r\n\
-        if \"%1 %2\"==\"model dfm\" if exist \"%~dp0exact.json\" type \"%~dp0exact.json\" & exit /b 0\r\n\
         echo http://127.0.0.1/x?token=s3cr3t 1>&2\r\n\
         exit /b 1\r\n";
 
@@ -664,8 +666,11 @@ pub(crate) mod tests {
         'server stop') rm -f \"$here/on\"; exit 0;;\n\
         'model export'|'threemf snapshot') cp \"$here/pieza.3mf\" \"$4\"; exit 0;;\n\
         'threemf dfm') [ -f \"$here/dfm.json\" ] && cat \"$here/dfm.json\" && exit $(cat \"$here/dfm.code\"); echo '{\"findings\": []}'; exit 0;;\n\
-        'model dfm') [ -f \"$here/exact.json\" ] && cat \"$here/exact.json\" && exit 0;;\n\
         esac\n\
+        if [ \"$(basename \"$2\")\" = cad_measure.py ]; then\n\
+        cp \"$here/measures.json\" \"$4\" 2>/dev/null || echo '{\"features\": []}' > \"$4\"; exit 0\n\
+        fi\n\
+        if [ \"$(basename \"$2\")\" = cad2bambu.py ]; then cp \"$here/logo.answer\" \"$4\"; exit 0; fi\n\
         if [ \"$1\" = run ]; then\n\
         [ -f \"$here/watch.jsonl\" ] && cp \"$here/watch.jsonl\" \"${PYTHONPATH%%:*}/77.jsonl\"\n\
         [ -d \"$here/writes\" ] && cp \"$here\"/writes/* .\n\

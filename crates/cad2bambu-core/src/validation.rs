@@ -2,6 +2,7 @@
 
 use crate::job::JobLayout;
 use crate::manifest::relative_name;
+use crate::pockets::Pocket;
 use crate::threemf::{io_err, write_atomic};
 use crate::{CoreError, ErrorCode, tr};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ pub(crate) struct ModelVerdict {
     /// La pieza tiene agujeros donde entra otra, con la medida pedida.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_fits: bool,
+    /// Huecos cerrados donde va otra pieza, que se mete con la impresión detenida.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pockets: Vec<Pocket>,
     /// Archivo al que se refiere el veredicto, por su nombre y su huella.
     model: String,
     sha256: String,
@@ -42,14 +46,19 @@ impl ModelVerdict {
             passed,
             findings: findings.to_vec(),
             has_fits: false,
+            pockets: Vec::new(),
             model: relative_name(model),
             sha256: sha256_of(model).map_err(io_err)?,
             script_sha256,
         })
     }
 
-    pub fn with_fits(self, has_fits: bool) -> Self {
-        Self { has_fits, ..self }
+    pub fn with_fits(self, has_fits: bool, pockets: Vec<Pocket>) -> Self {
+        Self {
+            has_fits,
+            pockets,
+            ..self
+        }
     }
 
     /// El mismo veredicto para una copia del modelo sin su script.

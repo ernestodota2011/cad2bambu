@@ -3,6 +3,7 @@ use crate::converter::{
     MODEL_ONLY_RELS, PACKAGE_RELS_ENTRY, PLATE_GCODE_ENTRY, escape_xml_attr, read_part_extruders,
 };
 use crate::extruders::{ItemExtruders, read_item_colors};
+use crate::pockets::Pocket;
 use crate::threemf::{ROOT_MODEL_ENTRY, open_3mf, read_zip_string, rewrite_3mf};
 use crate::{CoreError, ErrorCode, PrinterSpec, tr};
 use std::collections::HashMap;
@@ -70,8 +71,9 @@ pub(crate) fn write_assembly(
     source: &Path,
     dst: &Path,
     job_name: &str,
+    pockets: &[Pocket],
 ) -> Result<(), CoreError> {
-    let model = assembly_model(design, job_name);
+    let model = assembly_model(design, job_name, pockets);
     rewrite_3mf(source, dst, &[], |entry, bytes| {
         Ok(match entry {
             "[Content_Types].xml" => Some(bytes),
@@ -86,7 +88,7 @@ pub(crate) fn write_assembly(
 /// Bambu Studio mueve, gira y baja a la cama cada uno por su lado. Las copias llevan cada una su malla
 /// porque Bambu Studio da el mismo número a las partes que comparten una, y ese número es lo que
 /// relaciona cada parte con su filamento.
-fn assembly_model(design: &[DesignBody], job_name: &str) -> String {
+fn assembly_model(design: &[DesignBody], job_name: &str, pockets: &[Pocket]) -> String {
     let name = match design {
         [only] => &only.name,
         _ => job_name,
@@ -103,7 +105,7 @@ fn assembly_model(design: &[DesignBody], job_name: &str) -> String {
             "<object id=\"{id}\" type=\"model\" name=\"{}\">",
             escape_xml_attr(&body.name)
         );
-        push_mesh(&mut xml, &body.mesh);
+        push_mesh(&mut xml, &body.mesh, pockets);
         xml.push_str("</object>\n");
         let _ = write!(components, "<component objectid=\"{id}\"/>");
     }
@@ -116,17 +118,61 @@ fn assembly_model(design: &[DesignBody], job_name: &str) -> String {
     xml
 }
 
-fn push_mesh(xml: &mut String, mesh: &PlacedMesh) {
+/// El techo de cada hueco va con soportes prohibidos, como al pintarlo en Bambu Studio: ocuparían el sitio
+/// de lo que va dentro y no habría por dónde sacarlos.
+fn push_mesh(xml: &mut String, mesh: &PlacedMesh, pockets: &[Pocket]) {
+    const BLOCKED: &str = " paint_supports=\"8\"";
     xml.push_str("<mesh><vertices>");
     for vertex in &mesh.vertices {
         let [x, y, z] = vertex.map(|value| (value * 1e6).round() / 1e6);
         let _ = write!(xml, "<vertex x=\"{x}\" y=\"{y}\" z=\"{z}\"/>");
     }
     xml.push_str("</vertices><triangles>");
-    for [a, b, c] in &mesh.triangles {
-        let _ = write!(xml, "<triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"/>");
+    for face in &mesh.triangles {
+        let [a, b, c] = face;
+        let corners = face.map(|at| mesh.vertices[at]);
+        let is_roof = pockets.iter().any(|pocket| is_roof_of(corners, pocket));
+        let paint = if is_roof { BLOCKED } else { "" };
+        let _ = write!(xml, "<triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"{paint}/>");
     }
     xml.push_str("</triangles></mesh>");
+}
+
+/// Mira hacia abajo a la altura del techo y tapa parte del hueco.
+fn is_roof_of(corners: [[f64; 3]; 3], pocket: &Pocket) -> bool {
+    let is_level = corners
+        .iter()
+        .all(|corner| (corner[2] - pocket.high[2]).abs() <= TOLERANCE_MM);
+    let flat = corners.map(|[x, y, _]| [x, y]);
+    let sides = [0, 1, 2].map(|at| {
+        let (from, to) = (flat[at], flat[(at + 1) % 3]);
+        [to[0] - from[0], to[1] - from[1]]
+    });
+    let faces_down = sides[0][0] * sides[1][1] - sides[0][1] * sides[1][0] < 0.0;
+    if !is_level || !faces_down {
+        return false;
+    }
+    let outline = [0, 1, 2, 3].map(|at| {
+        let [x, y] = [at & 1, at >> 1];
+        [
+            [pocket.low[0], pocket.high[0]][x],
+            [pocket.low[1], pocket.high[1]][y],
+        ]
+    });
+    // Dos contornos convexos se solapan si ninguna dirección perpendicular a un lado los separa.
+    let across = sides.map(|[x, y]| [-y / x.hypot(y), x / x.hypot(y)]);
+    across.iter().chain(&[[1.0, 0.0], [0.0, 1.0]]).all(|way| {
+        let span = |points: &[[f64; 2]]| {
+            let along = points
+                .iter()
+                .map(|point| point[0] * way[0] + point[1] * way[1]);
+            along.fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], value| {
+                [low.min(value), high.max(value)]
+            })
+        };
+        let ([a_low, a_high], [b_low, b_high]) = (span(&flat), span(&outline));
+        a_low + TOLERANCE_MM < b_high && b_low + TOLERANCE_MM < a_high
+    })
 }
 
 /// Comprueba en las mallas de `delivered` que cada cuerpo del diseño conserva su filamento y, respecto de
@@ -275,6 +321,15 @@ pub(crate) fn outside_bed(
         .collect()
 }
 
+/// Altura a la que empieza el diseño, que el laminador pone sobre la cama.
+pub(crate) fn lowest_point(design: &[DesignBody]) -> f64 {
+    let boxes = body_boxes(design);
+    boxes
+        .iter()
+        .map(|[low, _]| low[2])
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Una pieza suelta en el aire suele ser un error del diseño: los soportes son para lo que sobresale, no
 /// para sostener una pieza entera.
 pub(crate) fn require_no_airborne_body(
@@ -304,10 +359,7 @@ pub(crate) fn require_no_airborne_body(
 fn airborne_bodies(design: &[DesignBody], layer_height: f64) -> Vec<&str> {
     let reach = layer_height.max(SUPPORT_GAP_MM) + TOLERANCE_MM;
     let boxes = body_boxes(design);
-    let bottom = boxes
-        .iter()
-        .map(|[low, _]| low[2])
-        .fold(f64::INFINITY, f64::min);
+    let bottom = lowest_point(design);
     let (mut held, mut airborne): (Vec<usize>, Vec<usize>) =
         (0..design.len()).partition(|&at| boxes[at][0][2] <= bottom + reach);
     while let Some(support) = held.pop() {
@@ -513,7 +565,7 @@ pub(crate) mod tests {
     /// Malla de una caja con una esquina en el origen.
     pub(crate) fn box_xml(size: [f64; 3]) -> String {
         let mut xml = String::new();
-        push_mesh(&mut xml, &body("", 1, [0.0; 3], size).mesh);
+        push_mesh(&mut xml, &body("", 1, [0.0; 3], size).mesh, &[]);
         xml
     }
 
@@ -528,7 +580,7 @@ pub(crate) mod tests {
     /// El conjunto como lo escribe Bambu Studio en un proyecto o un laminado.
     pub(crate) fn delivered_model(design: &[DesignBody], job_name: &str) -> String {
         let [x, y, z] = OFFSET;
-        assembly_model(design, job_name)
+        assembly_model(design, job_name, &[])
             .replace(
                 "<component ",
                 &format!("<component transform=\"1 0 0 0 1 0 0 0 1 {x} {y} {z}\" "),
@@ -606,6 +658,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_the_roof_of_a_pocket_refuses_supports() {
+        let pocket = Pocket {
+            low: [10.0, 10.0, 1.0],
+            high: [16.0, 16.0, 2.0],
+        };
+        // Como una caja con un hueco hasta z = 2, una tapa de otro color y, al lado, un saliente.
+        let design = [
+            body("tapa", 2, [5.0, 5.0, 2.0], [20.0, 20.0, 4.0]),
+            body("saliente", 1, [16.0, 10.0, 2.0], [30.0, 16.0, 4.0]),
+            body("suelo", 1, [5.0, 5.0, 0.0], [20.0, 20.0, 2.0]),
+        ];
+        let blocked = |design: &[DesignBody]| {
+            let model = assembly_model(design, "x", &[pocket]);
+            let objects = model.split("</object>").take(design.len());
+            objects
+                .map(|object| object.matches("paint_supports=\"8\"").count())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(blocked(&design), [2, 0, 0]);
+        assert!(!assembly_model(&design, "x", &[]).contains("paint_supports"));
+    }
+
+    #[test]
     fn the_color_zones_are_where_the_script_puts_them() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("m.3mf");
@@ -644,7 +719,7 @@ pub(crate) mod tests {
             [("clavija ñ", 2), ("clavija ñ", 2), ("grupo", 1)]
         );
 
-        write_assembly(&design, &source, &assembly, "trabajo").unwrap();
+        write_assembly(&design, &source, &assembly, "trabajo", &[]).unwrap();
         let items = read_placed_items(&assembly).unwrap();
         assert_eq!(items.len(), 1, "un solo objeto");
         let ids: Vec<&str> = items[0].meshes.iter().map(|(id, _)| id.as_str()).collect();

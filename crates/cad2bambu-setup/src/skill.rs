@@ -78,6 +78,27 @@ pub(crate) fn install(home: &Path, clients: &[AgentClientKind]) -> SkillChanges 
     changes
 }
 
+/// Pone al día la skill donde ya la instaló cad2bambu. No la añade a ninguna app.
+pub(crate) fn refresh(home: &Path) -> SkillChanges {
+    let mut changes = SkillChanges::default();
+    for place in places_of(&AgentClientKind::ALL) {
+        let folder = folder(home, place);
+        if link_in(home, place).is_some()
+            || !matches!(
+                inspect(&folder),
+                Ok(Found::Ours { up_to_date: false } | Found::Changed) | Err(_)
+            )
+        {
+            continue;
+        }
+        match install_in(&folder) {
+            Ok(()) => changes.folders.push(folder),
+            Err(problem) => changes.problems.push(problem),
+        }
+    }
+    changes
+}
+
 /// Borra la skill que usan `clients`, salvo la carpeta que también usa alguno de `still_used_by`.
 /// Lo que hay detrás de un enlace no se toca: o es otra de estas carpetas, que se revisa por su
 /// ruta real, o no lo escribió [`install`].

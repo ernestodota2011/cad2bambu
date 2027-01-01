@@ -19,8 +19,8 @@ use cad2bambu_setup::installer::{
     run_steps,
 };
 use cad2bambu_setup::mcp_config::{
-    McpRegistrationReport, McpTargetPaths, check_registered_apps, register_mcp_for_clients,
-    unregister_mcp,
+    McpRegistrationReport, McpTargetPaths, check_registered_apps, refresh_skill,
+    register_mcp_for_clients, unregister_mcp,
 };
 use cad2bambu_setup::preflight::{
     PreflightConfig, SystemProbe, WindowsSystemProbe, apply_cad_privacy_hardening,
@@ -79,6 +79,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
             expected_size_mm,
             expected_bodies,
             expected_fits,
+            expected_distances,
             json,
         } => {
             let req = ModelBuildRequest {
@@ -89,6 +90,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
                 expected_size_mm,
                 expected_bodies,
                 expected_fits,
+                expected_distances,
             };
             run_build(LocalConversionEngine::discover, req, json, interrupted()).await
         }
@@ -138,6 +140,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
         CliCommand::Filaments { change_to } => run_filaments(change_to),
         CliCommand::StopCadServer => run_stop_cad_server(),
         CliCommand::GuardCadJob { record, wait } => run_guard(&record, wait),
+        CliCommand::RefreshSkill => run_refresh_skill(),
         CliCommand::UnregisterMcp => run_unregister_mcp(),
     }
 }
@@ -1056,16 +1059,24 @@ fn run_stop_cad_server() -> ExitCode {
 }
 
 /// Lo llama el desinstalador, que muestra al usuario lo que salga por stderr.
-fn run_unregister_mcp() -> ExitCode {
-    let Some(exe) = current_exe() else {
+fn target_paths() -> Option<McpTargetPaths> {
+    McpTargetPaths::from_probe(&WindowsSystemProbe::new())
+        .map_err(|err| eprintln!("{}\n{}", err.message, err.remedy))
+        .ok()
+}
+
+fn run_refresh_skill() -> ExitCode {
+    let Some(targets) = target_paths() else {
         return ExitCode::FAILURE;
     };
-    let targets = match McpTargetPaths::from_probe(&WindowsSystemProbe::new()) {
-        Ok(targets) => targets,
-        Err(err) => {
-            eprintln!("{}\n{}", err.message, err.remedy);
-            return ExitCode::FAILURE;
-        }
+    let report = refresh_skill(&targets);
+    print_registered_files(&report);
+    exit_code(report.skill_problems.is_empty())
+}
+
+fn run_unregister_mcp() -> ExitCode {
+    let (Some(exe), Some(targets)) = (current_exe(), target_paths()) else {
+        return ExitCode::FAILURE;
     };
     let report = unregister_mcp(&targets, &exe);
     println!(
@@ -1149,6 +1160,9 @@ fn format_build_report(report: &ModelValidationReport) -> String {
     for png in &report.snapshot_paths {
         lines.push(tr!(es: "Vista PNG: {}", en: "PNG view: {}", png.display()));
     }
+    for measure in report.measure_lines() {
+        lines.push(tr!(es: "Medida {measure}", en: "Measure {measure}"));
+    }
     for finding in &report.findings {
         lines.push(tr!(es: "Hallazgo: {finding}", en: "Finding: {finding}"));
     }
@@ -1230,7 +1244,10 @@ mod tests {
     use super::*;
     use crate::cli::parse_args;
     use cad2bambu_core::lang::use_in_this_thread;
-    use cad2bambu_core::{ErrorCode, NoticeKind, SliceSummary, Strength};
+    use cad2bambu_core::{
+        ErrorCode, InspectedPart, LogoReport, LogoRequest, NoticeKind, PartRequest, SliceSummary,
+        Strength,
+    };
     use cad2bambu_setup::cad_tool::cad_exe;
     use cad2bambu_setup::preflight::{CommandOutput, MockSystemProbe};
     use std::future::pending;
@@ -1271,6 +1288,14 @@ mod tests {
     }
 
     impl ConversionEngine for FakeEngine {
+        async fn inspect_logo(&self, _req: &LogoRequest) -> Result<LogoReport, CoreError> {
+            unreachable!("ningún comando revisa logos")
+        }
+
+        async fn inspect_part(&self, _req: &PartRequest) -> Result<InspectedPart, CoreError> {
+            unreachable!("ningún comando revisa piezas")
+        }
+
         async fn build_model(
             &self,
             _job: &mut JobLease,
@@ -1290,6 +1315,8 @@ mod tests {
                 bounds_mm: None,
                 fits_bed: true,
                 snapshot_paths: Vec::new(),
+                measures: Vec::new(),
+                unlettered: 0,
                 findings: Vec::new(),
                 source_3mf: "m.3mf".into(),
             })
@@ -1404,6 +1431,7 @@ mod tests {
                     expected_size_mm: None,
                     expected_bodies: None,
                     expected_fits: Vec::new(),
+                    expected_distances: Vec::new(),
                 };
                 let code = run_build(move || Ok(engine), req, json, pending()).await;
                 assert_eq!(code, expected, "{fails} {approves} {json}");
@@ -1429,6 +1457,7 @@ mod tests {
             expected_size_mm: None,
             expected_bodies: None,
             expected_fits: Vec::new(),
+            expected_distances: Vec::new(),
         };
         let code = run_build(|| Ok(hangs()), build, false, stop()).await;
         assert_eq!(code, ExitCode::FAILURE);
@@ -1843,6 +1872,8 @@ mod tests {
             bounds_mm: Some([300.0, 20.0, 10.0]),
             fits_bed: false,
             snapshot_paths: vec!["v.png".into()],
+            measures: Vec::new(),
+            unlettered: 0,
             findings: vec!["x".into()],
             source_3mf: "m.3mf".into(),
         };
@@ -1879,7 +1910,7 @@ mod tests {
     fn the_installer_script_calls_subcommands_that_exist() {
         const ISS: &str = include_str!("../../../installer/cad2bambu.iss");
         assert!(ISS.contains(&format!("CadServerInUse = {CAD_SERVER_IN_USE};")));
-        for internal in ["stop-cad-server", "unregister-mcp"] {
+        for internal in ["stop-cad-server", "refresh-skill", "unregister-mcp"] {
             assert!(ISS.contains(&format!("RunApp('{internal}', ")));
             assert!(parse_args([internal]).is_ok());
         }

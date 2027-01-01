@@ -76,6 +76,7 @@ async fn prepare_with(
         expected_size_mm: None,
         expected_bodies: None,
         expected_fits: Vec::new(),
+        expected_distances: Vec::new(),
     })
     .await?;
     if !report.passed {
@@ -141,6 +142,8 @@ mod tests {
                     bounds_mm: None,
                     fits_bed: true,
                     snapshot_paths: Vec::new(),
+                    measures: Vec::new(),
+                    unlettered: 0,
                     findings: vec!["malla abierta".into()],
                     source_3mf: PathBuf::new(),
                 })

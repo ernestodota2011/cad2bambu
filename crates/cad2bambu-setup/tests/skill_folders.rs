@@ -1,8 +1,8 @@
 use cad2bambu_core::lang::{Language, use_in_this_thread};
 use cad2bambu_setup::AgentClientKind::{self, *};
 use cad2bambu_setup::mcp_config::{
-    McpRegistrationReport, McpRemovalReport, McpTargetPaths, register_mcp_for_clients,
-    unregister_mcp,
+    McpRegistrationReport, McpRemovalReport, McpTargetPaths, refresh_skill,
+    register_mcp_for_clients, unregister_mcp,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -176,6 +176,32 @@ fn an_older_version_is_updated_and_line_endings_do_not_count_as_changes() {
         assert_eq!(profile.unregister().skill_folders, [profile.at(CLAUDE)]);
         assert!(!profile.at(CLAUDE).exists());
     }
+}
+
+#[test]
+fn an_update_refreshes_the_skill_only_where_cad2bambu_put_it() {
+    let profile = Profile::new();
+    let mine = OLDER.replace("anterior", "mía");
+    profile.write(&format!("{CLAUDE}/SKILL.md"), OLDER);
+    profile.write(&format!("{CODEX}/SKILL.md"), &mine);
+
+    let report = refresh_skill(&profile.targets());
+    assert_eq!(report.skill_folders, [profile.at(CLAUDE)]);
+    assert!(
+        profile
+            .skill(CLAUDE)
+            .starts_with(&SKILL.replace("\r\n", "\n"))
+    );
+    assert_eq!(report.skill_problems.len(), 1);
+    assert_eq!(profile.skill(CODEX), mine);
+    assert!(!profile.at(ANTIGRAVITY).exists());
+
+    let again = refresh_skill(&profile.targets());
+    assert!(again.skill_folders.is_empty());
+
+    profile.write(&format!("{CODEX}/SKILL.md"), "la escribí yo");
+    assert!(refresh_skill(&profile.targets()).skill_problems.is_empty());
+    assert_eq!(profile.skill(CODEX), "la escribí yo");
 }
 
 #[test]

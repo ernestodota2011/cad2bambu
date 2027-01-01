@@ -5,7 +5,7 @@ description: Design 3D models and printable parts for the Bambu Lab P2S with the
 
 # Parts for the Bambu Lab P2S with cad2bambu
 
-You write a build123d script. cad2bambu runs it on the person's PC, checks the result, renders four views and slices it. Tools: `build_parametric_model` to iterate, `design_and_convert_p2s` for the final files, `convert_to_bambu_p2s` for a .3mf that already exists.
+You write a build123d script. cad2bambu runs it on the person's PC, checks the result, renders four views and slices it. Tools: `build_parametric_model` to iterate, `design_and_convert_p2s` for the final files, `convert_to_bambu_p2s` for a .3mf that already exists, `inspect_logo` for a logo or drawing, `inspect_part` for a part that already exists.
 
 ## 1. Before any code, write down what was asked
 
@@ -13,10 +13,15 @@ Decide `expected_size_mm`, `expected_bodies` and `expected_fits` from the reques
 
 - `expected_size_mm` is the finished size as [x, y, z] in millimetres. If only noncritical dimensions are missing, choose them as design decisions and tell the person.
 - `expected_bodies` is the number of separate solids in the finished model. A figure in one color is 1; each zone of another color adds 1. Separate pieces count one by one, and so does each raised letter that touches nothing.
-- `expected_fits` lists every round hole that another part goes into, one entry per hole. For a 22 mm bearing with 0.2 mm of allowance and 7 mm deep: `{"diameter_mm": 22.2, "depth_mm": 7}`. The diameter includes the agreed allowance. The depth is that of the straight wall, without chamfers. A seat that crosses several colors is one hole with its whole depth. Use `[]` only when nothing has to fit. cad2bambu measures them on the finished model and rejects the part if one does not match.
+- `expected_fits` lists every hole that another part goes into and every peg that goes into another part, one entry each. For a 22 mm bearing with 0.2 mm of allowance and 7 mm deep: `{"diameter_mm": 22.2, "depth_mm": 7}`. The diameter includes the agreed allowance. The depth is that of the straight wall, without chamfers. A seat that crosses several colors is one hole with its whole depth. Use `[]` only when nothing has to fit. cad2bambu measures them on the finished model and rejects the part if one does not match.
+  - Other outlines go in `shape`: `hexagon` with `width_mm` across flats, for a nut; `slot` and `rectangle` with `width_mm` and `length_mm`; `d` with `diameter_mm` and `width_mm` from the flat to the opposite side, for a motor shaft.
+  - `"peg": true` is for a peg or shaft of this part. Its allowance is subtracted, not added.
+- `expected_distances` gives the agreed distances between their centers, by their place in `expected_fits`, starting at 1. Four screws 31 mm apart in a square: `[{"from": 1, "to": 2, "mm": 31}, {"from": 2, "to": 3, "mm": 31}, {"from": 3, "to": 4, "mm": 31}, {"from": 4, "to": 1, "mm": 31}, {"from": 1, "to": 3, "mm": 43.84}]`. Without the diagonal, a diamond would pass too.
 - List the parts asked for: ears, sunken eyes, screw holes, text.
 
 **Parts that must fit.** Ask for missing fit-critical dimensions before building. Ask for measured dimensions in millimetres or a dimensioned drawing of the mating part and the intended fit (press, sliding, or free rotation). For a spinner with a bearing, ask for its outside diameter and width, and for the shaft diameter if the design fits the inner race. Confirm the seat diameter and depth, and record any allowance as diametral or per side. Do not guess a fit-critical dimension.
+
+**Magnets and nuts inside.** A magnet or nut that stays inside goes in a hole closed on every side: the printer stops by itself to put it in. List the hole in `expected_fits`, with its outline seen from above. You do not add the pause, and the hole gets no supports. Ask for the measured size of the magnet. Unless the person already knows what works on their printer, make the hole 0.2 mm wider and 0.3 mm deeper than the magnet, leave at least 0.8 mm of plastic under and over it, and tell them it is a starting value, not one tested with their magnet: a small piece with one hole is a cheap test. A thinner wall between two magnets holds more. Say which way each magnet faces when the parts must attract each other, and repeat the note of the result that says at what height the printer stops. A hole left open on one end needs no pause: the magnet is glued in afterwards.
 
 **Material.** Ask which material the person will print with and pass it in `material`. If they already said it, do not ask again. The box and the spool say the brand and the type. For Bambu Lab filament use its name, such as `Bambu PETG HF`; for any other brand use the one that starts with `Generic`. If they do not know, use `Bambu PLA Basic` and tell them. The whole part is printed in one material. Ask this together with your other questions, in one message.
 
@@ -35,11 +40,6 @@ import build123d as bd
 from cad import model
 
 
-def aimed(point, outward):
-    """Put a tool at point with its axis along outward."""
-    return bd.Plane(origin=point, z_dir=outward).location
-
-
 @model
 def cat():
     part = bd.Pos(0, 0, 10.5) * bd.Sphere(15)  # body
@@ -47,8 +47,8 @@ def cat():
     part += bd.Pos(-6.5, 0, 42.5) * bd.Cone(4.8, 0.8, 11)  # left ear
     part += bd.Pos(6.5, 0, 42.5) * bd.Cone(4.8, 0.8, 11)  # right ear
     part -= bd.Pos(0, 0, -10) * bd.Box(40, 40, 20)  # flat base at z = 0
-    part -= aimed((-5, -12, 32), (-5, -12, 1)) * bd.Sphere(2)  # left sunken eye
-    part -= aimed((5, -12, 32), (5, -12, 1)) * bd.Sphere(2)  # right sunken eye
+    part -= bd.Pos(-5, -12, 32) * bd.Sphere(2)  # left sunken eye
+    part -= bd.Pos(5, -12, 32) * bd.Sphere(2)  # right sunken eye
     return part
 
 
@@ -65,7 +65,7 @@ from cad import model
 
 @model
 def tag():
-    dot = bd.Pos(0, 0, 2) * bd.Cylinder(10, 2)
+    dot = bd.Pos(0, 0, 2.5) * bd.Cylinder(10, 1)  # only as deep as needed
     plate = bd.Pos(0, 0, 1.5) * bd.Box(60, 40, 3)
     plate -= dot  # the pocket has exactly the shape of the insert
     plate.label, plate.color = "plate", bd.Color("#1F4E79")
@@ -81,29 +81,42 @@ if __name__ == "__main__":
 - Bodies of different colors share faces and never overlap: subtract the insert from the part around it. A notice that two bodies pass through each other is a real overlap: cut one out of the other. A finding that compares expected and found bodies is a real failure.
 - Pass every requested color in `filament_colors`. Give each filament color once; a repeated color is rejected. A body whose color is not in that list, or that has no color, is rejected too. The colors go to the filaments in the order you give them: tell the person which one is 1, 2 and so on.
 - The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own.
-- More colors in the same layer mean more filament changes and more purged material.
+- Each layer with two colors costs one filament change, in plastic and time. A color seen only from above or below, such as a logo or a text, is 1 mm deep, never the whole height of the part: the same 10 mm plate took 40 g and 1 h 49 min with a full-height stripe, and 13 g and 27 min with a 0.6 mm one. Colors stacked by height cost one change each. The result says how many grams the changes take.
+
+**Logos and drawings.** Do not redraw a logo by hand. For a logo or drawing in a file, call `inspect_logo` first, with its full path and the width it will have; a picture pasted in the chat has no path, so ask for the file. It returns the colors, the bodies to add to `expected_bodies` and what is too thin to print. Agree with the person on the filament of each color, and on any detail that is lost. Then use the same path, width and colors in the script:
+
+```python
+from cad2bambu import logo
+
+zones = logo(r"C:\Users\ana\logo.png", 50, colors=["#1F4E79", "#D9822B"])  # {color: part}, 1 mm deep, centered
+inlays = [bd.Pos(0, 0, 2) * zone for zone in zones.values()]  # flush with the top of a 3 mm plate
+for inlay in inlays:
+    plate -= inlay
+return bd.Compound(children=[plate, *inlays])
+```
+
+- If a color of the logo is the one of the plate, remove it with `zones.pop("#1F4E79", None)` and do not count its bodies.
+- For a raised logo, put it on top of the plate and subtract nothing. On a wall, turn the zones with the plane of that wall.
+
+**Changing a part that exists.** If you wrote its script, change the script. To change a part that already exists only as a file (STL, 3MF or STEP), call `inspect_part` first. It gives its size, its bodies, its holes with their centers and the four views, in the same coordinates the script will have. Agree on the change with the person by those letters and sizes, and set the expected values from that result plus the change. Then open it in the script and cut, join or scale it:
+
+```python
+from cad2bambu import load_part
+
+part = load_part(r"C:\Users\ana\bracket.stl")  # rests on z = 0, centered on the Z axis
+part -= bd.Pos(10, 0, 4) * bd.Cylinder(4.1, 8)  # hole A, now 8.2 mm
+```
+
+- To make a hole smaller or move it, first fill it with a cylinder a little wider than the hole.
+- An STL has no unit. If the size makes no sense, ask for the real one and pass `unit="in"`, `"cm"` or `"m"` in both places.
+- An STL or 3MF is made of flat triangles: its round holes are measured, but its curved surfaces cannot be edited as such. Ask for the STEP if there is one. Its colors are not kept: give each body its color.
+- A file with a broken mesh or too many triangles is rejected, and the error says how the person can fix it in Bambu Studio.
 
 ## 3. Joins and cuts that keep the solid whole
 
 Do one join or cut per line, so an error points to one operation.
 
-**Spheres.** Point the axis of every sphere out of the surface it joins or cuts. A `bd.Sphere` has its poles on its own Z axis. With that axis lying along the surface, the CAD kernel can lose most of the model without raising an error. Within 45 degrees of the true outward direction is enough. On a round host, outward is the point minus the center of the host. Write it as `bd.Plane(origin=point, z_dir=outward).location * bd.Sphere(radius)`, which is what `aimed` does in the example.
-
-Wrong, the eye of the cat with its axis left vertical:
-
-```python
-    part -= bd.Pos(-5, -12, 32) * bd.Sphere(2)  # left sunken eye
-```
-
-Right:
-
-```python
-    part -= aimed((-5, -12, 32), (-5, -12, 1)) * bd.Sphere(2)  # left sunken eye
-```
-
-Boxes, cylinders and cones did not need this in our tests.
-
-**Rings.** Cut the flat base of a torus or closed ring before adding small details to it. A detail added to the uncut ring usually breaks it.
+**Spheres and rings.** cad2bambu repairs most cuts and joins that the CAD kernel gets wrong. If an error still names one with a sphere, point the axis of the sphere out of the surface: `bd.Plane(origin=point, z_dir=outward).location * bd.Sphere(radius)`. On a round host, outward is the point minus the center of the host. If it names a torus or closed ring, cut its flat base before adding small details to it.
 
 **Arcs.** A partial torus or cylinder is centered by its bounding box, not by its axis. Pass `align=None` to keep the axis at the origin; the cylinder then starts at z = 0.
 
@@ -120,7 +133,7 @@ A result with `passed: false`, or an error that names a line of the script and a
 3. Any other shape, such as a thread or a sweep: build that detail with another shape.
 4. Wrong number of bodies: find the part that does not really touch the rest.
 5. Wrong size: compare each part with your list; one is missing, misplaced or has the wrong dimension.
-6. Wrong fit: correct the diameter or the depth of that hole in the script.
+6. Wrong fit or distance: correct the sizes or the place of that hole in the script.
 
 A model that is not ready to print yet is corrected under the same `job_name`. To correct a part that is already ready to print, use a new name, such as `box-v2`: the finished one is never replaced. To slice the same model again in another material or layer height, use `convert_to_bambu_p2s`.
 
@@ -134,7 +147,11 @@ Never hide a failure with `try`/`except`, remove a requested part, or change the
 
 Before slicing, look at the four views in the result and find every part the person asked for. If a view did not arrive as an image, open its PNG file. If you cannot see images, ask the person to look at them. The front view looks from -Y, so faces and text go on the -Y side. If a part is missing, buried or floating, fix the script and build again.
 
-Only the round holes in `expected_fits` are measured. Check the other critical dimensions on the finished geometry before slicing: pegs, slots, hexagonal seats and the distance between holes. The exterior size, the views and the script's parameter values do not measure them. If you cannot measure the geometry, say which dimensions still need checking and leave the model as a draft.
+**Letters.** Each hole and peg has a letter in the front, right and top views and a line with its real sizes in the result, measured on the finished geometry and not copied from the script. Equal ones share the letter and are numbered: A1, A2. The note says when one is on the far side or closed inside.
+
+Show the person those measures before slicing a part that must fit, and use the letters to agree on changes: "make B 2 mm wider", "move A2 5 mm to the left". Say it in plain words and give them the path of the view where it is. Letters are given again on every build, so read them from the last result. When a change is agreed, update the expected values with it and build again.
+
+Anything else that must fit, such as a thread, a curved seat or an angle, is not measured: say which dimensions still need checking and leave the model as a draft.
 
 ## 6. Verify the colors after slicing
 

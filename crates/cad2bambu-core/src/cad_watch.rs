@@ -1,3 +1,4 @@
+use crate::person_files::Unusable;
 use crate::temp_dirs::TrackedDir;
 use crate::threemf::io_err;
 use crate::{CoreError, ErrorCode, tr};
@@ -12,10 +13,13 @@ const WATCH_MODULE: &str = include_str!("cad_watch.py");
 pub(crate) const WATCH_PREFIX: &str = "cad-watch-";
 /// Nombre con el que Python carga un módulo por su cuenta al arrancar.
 const WATCH_FILE: &str = "sitecustomize.py";
+const FILES_MODULE: &str = include_str!("cad_files.py");
+/// Un script lo importa como `cad2bambu`.
+pub(crate) const FILES_FILE: &str = "cad2bambu.py";
 /// Módulo con el que `cad run` ejecuta el script; los `@model` los construye otro proceso, su trabajador.
 const SCRIPT_PROCESS: &str = "cad._internal.program";
 
-/// Vigilancia de uniones y cortes de un trabajo: el módulo que carga Python y lo que dejó anotado.
+/// Vigilancia de uniones y cortes de un trabajo: los módulos que carga Python y lo que dejaron anotado.
 pub(crate) struct CadWatch {
     dir: TrackedDir,
 }
@@ -35,6 +39,7 @@ impl CadWatch {
     pub(crate) fn with_module(parent: &Path, module: &str) -> Result<Self, CoreError> {
         let dir = TrackedDir::create_in(parent, WATCH_PREFIX, parent)?;
         fs::write(dir.path().join(WATCH_FILE), module).map_err(io_err)?;
+        fs::write(dir.path().join(FILES_FILE), FILES_MODULE).map_err(io_err)?;
         Ok(Self { dir })
     }
 
@@ -93,10 +98,21 @@ fn python_path(watch: &Path, inherited: &OsStr) -> Result<OsString, CoreError> {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
 enum WatchEvent {
-    Started { module: Option<String> },
-    Armed { worker: bool },
-    Failed { reason: String },
+    Started {
+        module: Option<String>,
+    },
+    Armed {
+        worker: bool,
+    },
+    Failed {
+        reason: String,
+    },
     Broken(BrokenOperation),
+    /// Un archivo de la persona del que no sale ninguna pieza.
+    Unusable {
+        reason: Unusable,
+        file: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,6 +141,8 @@ enum Breakage {
     Volume,
     Invalid,
     Error,
+    /// El motor la dio por hecha y no la hizo.
+    Undone,
 }
 
 pub(crate) struct WatchLog {
@@ -132,11 +150,13 @@ pub(crate) struct WatchLog {
 }
 
 impl WatchLog {
-    /// Falla si alguna unión o corte rompió la pieza, o si la vigilancia no pudo trabajar.
+    /// Falla si alguna unión o corte rompió la pieza, si un archivo de la persona no sirve o si la vigilancia no pudo trabajar.
     pub fn verdict(&self) -> Result<(), CoreError> {
         for event in &self.events {
-            if let WatchEvent::Broken(broken) = event {
-                return Err(broken.to_error());
+            match event {
+                WatchEvent::Broken(broken) => return Err(broken.to_error()),
+                WatchEvent::Unusable { reason, file } => return Err(reason.to_error(file)),
+                _ => {}
             }
         }
         for event in &self.events {
@@ -215,6 +235,10 @@ impl BrokenOperation {
             Breakage::Error => tr!(
                 es: "porque el motor no devolvió ningún sólido",
                 en: "because the engine returned no solid",
+            ),
+            Breakage::Undone => tr!(
+                es: "porque el motor la dio por hecha sin hacerla",
+                en: "because the engine reported it as done without doing it",
             ),
         };
         let remedy = tr!(
@@ -295,6 +319,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_that_cannot_be_used_says_why_and_not_as_a_python_error() {
+        let _language = use_in_this_thread(Language::Es);
+        let unusable = r#"{"event": "unusable", "worker": true, "reason": "part_open", "file": "C:\\piezas\\asa.stl"}"#;
+        let error = log(&format!("{ARMED}{unusable}\n")).unwrap().verdict();
+        let error = error.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert!(error.message.starts_with(r"C:\piezas\asa.stl"), "{error}");
+    }
+
+    #[test]
     fn every_kind_of_breakage_is_explained() {
         let _language = use_in_this_thread(Language::Es);
         let broken = |from: &str, to: &str| {
@@ -308,6 +342,8 @@ pub(crate) mod tests {
         assert!(invalid.contains("superficie rota"), "{invalid}");
         let error = broken("\"volume\"", "\"error\"");
         assert!(error.contains("no devolvió ningún sólido"), "{error}");
+        let undone = broken("\"volume\"", "\"undone\"");
+        assert!(undone.contains("sin hacerla"), "{undone}");
         let fuse = broken("\"cut\"", "\"fuse\"");
         assert!(fuse.starts_with("La unión de la línea 10"), "{fuse}");
         let unknown = broken(

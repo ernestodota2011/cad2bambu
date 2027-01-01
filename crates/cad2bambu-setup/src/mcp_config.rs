@@ -665,6 +665,16 @@ impl McpRemovalReport {
     }
 }
 
+/// Pone al día la skill donde ya la instaló cad2bambu, sin cambiar qué apps están conectadas.
+pub fn refresh_skill(targets: &McpTargetPaths) -> McpRegistrationReport {
+    let skills = skill::refresh(&targets.user_home);
+    McpRegistrationReport {
+        skill_folders: skills.folders,
+        skill_problems: skills.problems,
+        ..Default::default()
+    }
+}
+
 /// Quita la entrada `cad2bambu` de todos los archivos que puede escribir
 /// [`register_mcp_for_clients`], solo si apunta a `cad2bambu_exe`. No crea archivos ni toca los que
 /// no la tienen, y un archivo con problemas no impide seguir con los demás. También borra la skill
