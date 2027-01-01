@@ -110,6 +110,7 @@ part -= bd.Pos(10, 0, 4) * bd.Cylinder(4.1, 8)  # hole A, now 8.2 mm
 - To make a hole smaller or move it, first fill it with a cylinder a little wider than the hole.
 - An STL has no unit. If the size makes no sense, ask for the real one and pass `unit="in"`, `"cm"` or `"m"` in both places.
 - An STL or 3MF is made of flat triangles: its round holes are measured, but its curved surfaces cannot be edited as such. Ask for the STEP if there is one. Its colors are not kept: give each body its color.
+- If it has several colors, take its bodies apart first with `part.solids()`, change each one you need and return them in a `bd.Compound(children=[...])`. If you cut, join or scale the whole part, the bodies that touch come out as one, in one color.
 - A file with a broken mesh or too many triangles is rejected, and the error says how the person can fix it in Bambu Studio.
 
 ## 3. Joins and cuts that keep the solid whole

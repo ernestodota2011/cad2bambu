@@ -374,8 +374,8 @@ def _stl(path):
 
 
 def _3mf(path):
-    """Los triángulos de un .3mf en mm, en su sitio. No cuenta lo que Bambu Studio no imprime tal cual: los
-    modificadores, las piezas negativas y los bloqueadores de soporte."""
+    """Los triángulos de cada malla de un .3mf en mm, en su sitio. No cuenta lo que Bambu Studio no imprime tal
+    cual: los modificadores, las piezas negativas y los bloqueadores de soporte."""
     import lib3mf
 
     model = lib3mf.Wrapper().CreateModel()
@@ -412,7 +412,7 @@ def _3mf(path):
         item = items.GetCurrent()
         read(item.GetObjectResource(), [item.GetObjectTransform()] if item.HasObjectTransform() else [])
     scale = {"MicroMeter": 0.001, "CentiMeter": 10, "Inch": 25.4, "Foot": 304.8, "Meter": 1000}
-    return np.concatenate(found or [np.zeros((0, 3, 3))]) * scale.get(model.GetUnit().name, 1)
+    return [mesh * scale.get(model.GetUnit().name, 1) for mesh in found]
 
 
 def _pieces(corners):
@@ -429,7 +429,7 @@ def _pieces(corners):
     points, faces = distinct[first], welded[index].reshape(-1, 3)
     faces = faces[(faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])]
     if not len(faces):
-        raise CannotUse("part_empty", "the file has no triangles")
+        return points, []
     # Cada lado de un triángulo tiene que ser, en sentido contrario, el de otro y solo de otro.
     start, end = faces[:, [0, 1, 2]].T.ravel(), faces[:, [1, 2, 0]].T.ravel()
     ways, back = start * len(points) + end, end * len(points) + start
@@ -490,7 +490,7 @@ def _solids(corners):
     points, pieces = _pieces(corners)
     builder, sized = BRep_Builder(), sorted(((_volume(points, piece), piece) for piece in pieces),
                                             key=lambda pair: -pair[0])
-    if sized[0][0] <= 0:
+    if sized and sized[0][0] <= 0:
         sized = [(-volume, piece[:, ::-1]) for volume, piece in reversed(sized)]
     solids = []
     # Una superficie vuelta hacia dentro es la pared de un hueco cerrado del cuerpo que la rodea.
@@ -510,7 +510,7 @@ def _solids(corners):
                 builder.Add(solid, shell)
                 break
     solids = [bd.Solid(solid) for solid in solids]
-    if not solids or not all(solid.is_valid for solid in solids):
+    if not all(solid.is_valid for solid in solids):
         raise CannotUse("part_open", "the mesh is not a closed solid")
     return solids
 
@@ -537,13 +537,19 @@ def load_part(path, unit="mm"):
         solids = list(content.solids())
         if not solids:
             raise CannotUse("part_empty", f"{path} has no solids")
-    elif len(content) > MOST_TRIANGLES:
-        raise CannotUse("part_heavy", f"{path} has {len(content)} triangles, more than {MOST_TRIANGLES}")
     else:
-        solids = _solids(content * UNITS_MM[unit if kind == ".stl" else "mm"])
-    whole = solids[0] if len(solids) == 1 else bd.Compound(solids)
-    box = whole.bounding_box()
-    return whole.moved(bd.Location((-box.center().X, -box.center().Y, -box.min.Z)))
+        meshes = [content * UNITS_MM[unit]] if kind == ".stl" else content
+        triangles = sum(map(len, meshes))
+        if triangles > MOST_TRIANGLES:
+            raise CannotUse("part_heavy", f"{path} has {triangles} triangles, more than {MOST_TRIANGLES}")
+        # Malla por malla: dos colores que se tocan comparten bordes, y juntos parecerían una malla rota.
+        solids = [solid for mesh in meshes for solid in _solids(mesh)]
+        if not solids:
+            raise CannotUse("part_empty", f"{path} has nothing solid")
+    box = bd.Compound(solids).bounding_box()
+    solids = [solid.moved(bd.Location((-box.center().X, -box.center().Y, -box.min.Z))) for solid in solids]
+    # Como hijos, cada cuerpo sale de `cad` en su propia malla: los que se tocan, en una sola, contarían como uno.
+    return solids[0] if len(solids) == 1 else bd.Compound(children=solids)
 
 
 def _inspect(request):

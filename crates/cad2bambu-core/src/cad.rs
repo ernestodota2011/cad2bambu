@@ -2439,6 +2439,67 @@ if __name__ == "__main__":
         assert!(report.passed, "{:?}", report.findings);
     }
 
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real"]
+    async fn a_real_part_of_two_colors_that_touch_is_measured_and_changed() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("Íñigo Peña ficha ")
+            .tempdir()
+            .unwrap();
+        let build = async |name: &str, body: &str, size: [f64; 3]| {
+            let script = root.path().join(format!("{name}.py"));
+            let source = format!(
+                r##"import build123d as bd
+from cad import model
+from cad2bambu import load_part
+
+@model
+def {name}():
+{body}
+    plate.label, plate.color = "placa", bd.Color("#1F4E79")
+    dot.label, dot.color = "punto", bd.Color("#FFFFFF")
+    return bd.Compound(children=[plate, dot])
+
+if __name__ == "__main__":
+    {name}()
+"##
+            );
+            fs::write(&script, source).unwrap();
+            let req = ModelBuildRequest {
+                job_name: name.into(),
+                expected_size_mm: Some(size),
+                expected_bodies: Some(2),
+                ..request(&script, root.path())
+            };
+            let report = build_and_validate_script(&toolchain, &req).await.unwrap();
+            assert!(report.passed, "{:?}", report.findings);
+            report.source_3mf
+        };
+        // Fuera del centro: al abrirla, los dos cuerpos tienen que moverse juntos.
+        let inlaid = "    dot = bd.Pos(25, 10, 2.5) * bd.Cylinder(6, 1)
+    plate = bd.Pos(40, 10, 1.5) * bd.Box(60, 40, 3) - dot";
+        let path = build("ficha", inlaid, [60.0, 40.0, 3.0]).await;
+
+        let changed = format!(
+            r#"    dot, plate = load_part(r"{}").solids().sort_by(bd.SortBy.VOLUME)
+    plate += bd.Pos(20, 0, 4) * bd.Box(6, 6, 2)"#,
+            path.display()
+        );
+        let unit = PartUnit::Millimeters;
+        let found = inspect_part(&toolchain, &PartRequest { path, unit }).await;
+        let found = found.unwrap().report;
+        let size = found.bounds_mm.unwrap().map(f64::round);
+        assert_eq!((size, found.body_count), ([60.0, 40.0, 3.0], 2));
+        let [pocket] = found.measures.as_slice() else {
+            panic!("{:?}", found.measures);
+        };
+        assert!(pocket.profile.matches(&Profile::round(12.0, 1.0)));
+        assert_eq!(pocket.centers_mm[0].map(f64::round), [-15.0, 0.0, 3.0]);
+        build("cambiada", &changed, [60.0, 40.0, 5.0]).await;
+    }
+
     /// Dos imanes redondos y una tuerca, cada uno en su hueco cerrado, y una tapa de otro color.
     const MAGNETS: &str = r##"import build123d as bd
 from cad import model
