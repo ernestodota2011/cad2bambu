@@ -1,6 +1,7 @@
+use crate::brim::brim_width;
 use crate::extruders::{plan_item_extruders, require_filaments_used};
 use crate::filaments::conversion_warnings;
-use crate::job::{JobLease, is_same_file};
+use crate::job::{JobLayout, JobLease, is_same_file};
 use crate::manifest::{
     JobManifest, MANIFEST_SCHEMA_VERSION, ManifestFiles, relative_name, write_manifest,
 };
@@ -9,8 +10,8 @@ use crate::placement::{
     require_no_airborne_body, write_assembly,
 };
 use crate::profiles::{
-    BambuIds, flatten_bambu_profiles, format_dim, read_bambu_ids, read_json_map,
-    validate_filament_colors, write_json_map,
+    BambuIds, FlattenedBambuProfiles, flatten_bambu_profiles, format_dim, read_bambu_ids,
+    read_json_map, validate_filament_colors, write_json_map,
 };
 use crate::slicer::{self, SlicerError};
 use crate::threemf::{
@@ -20,7 +21,7 @@ use crate::threemf::{
 use crate::validation::verdict_beside;
 use crate::{
     ConversionDeliverable, ConvertRequest, CoreError, ErrorCode, FilamentUsage, PrinterSpec,
-    SliceSummary, ToolchainPaths, inspect_3mf_geometry, tr,
+    SliceSummary, Strength, ToolchainPaths, inspect_3mf_geometry, tr,
 };
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, Writer};
@@ -144,12 +145,12 @@ pub(crate) async fn convert_in_job(
 
     let geometry = inspect_3mf_geometry(&source, &req.printer)?;
     let extruders = plan_item_extruders(&source, &req.filament_colors)?;
-    extruders.require_every_color()?;
     let is_multicolor = req.filament_colors.len() >= 2;
     let design = read_design(&source, &extruders)?;
+    let names: Vec<&str> = design.iter().map(|body| body.name.as_str()).collect();
+    extruders.require_agreed_colors(&names)?;
     let assembly = tmp_dir.path().join("assembly.3mf");
     write_assembly(&design, &source, &assembly, &req.job_name)?;
-    let project_name = relative_name(&layout.project_3mf);
 
     let flattened_bambu = flatten_bambu_profiles(
         &toolchain.bambu_profiles_dir,
@@ -168,90 +169,51 @@ pub(crate) async fn convert_in_job(
         process.insert(CIRCLE_COMPENSATION.into(), Value::String("1".into()));
         changed.push(CIRCLE_COMPENSATION);
     }
-    write_json_map(&flattened_bambu.process_json, &process)?;
+    for (key, value) in req.strength.settings() {
+        process.insert((*key).into(), Value::String((*value).into()));
+        changed.push(key);
+    }
     let layer_height = process.get("layer_height").and_then(Value::as_str);
     let layer_height = layer_height.and_then(|height| height.parse().ok());
     require_no_airborne_body(&design, layer_height.unwrap_or(req.printer.nozzle_mm / 2.0))?;
 
-    let raw_project = run_slicer(
-        &toolchain.bambu_studio_exe,
-        &[
-            "--arrange".into(),
-            "1".into(),
-            "--load-settings".into(),
-            format!(
-                "{};{}",
-                flattened_bambu.machine_json.display(),
-                flattened_bambu.process_json.display()
-            ),
-            "--load-filaments".into(),
-            join_paths(&flattened_bambu.filament_jsons),
-        ],
-        &assembly,
-        &tmp_dir.path().join("bambu_project"),
-        &project_name,
-        &tr!(es: "Bambu Studio (proyecto 3MF)", en: "Bambu Studio (3MF project)"),
-    )
-    .await?;
-
-    let gcode_name = relative_name(&layout.gcode_3mf);
-    let colored = tmp_dir.path().join(&project_name);
-    let project = if is_multicolor {
-        normalize_bambu_multicolor_3mf(
-            &raw_project,
-            &colored,
-            &req.filament_colors,
-            &req.printer,
-            &design,
-        )?;
-        // Bambu Studio solo reserva sitio para la torre de purga si el proyecto ya tiene sus
-        // filamentos, así que el conjunto se coloca otra vez.
-        run_slicer(
-            &toolchain.bambu_studio_exe,
-            &["--arrange".into(), "1".into()],
-            &colored,
-            &tmp_dir.path().join("bambu_layout"),
-            &project_name,
-            &tr!(
-                es: "Bambu Studio (colocación con torre de purga)",
-                en: "Bambu Studio (layout with prime tower)",
-            ),
-        )
-        .await?
-    } else {
-        assign_project_extruders(&raw_project, &colored, &design)?;
-        colored
+    let attempt = Attempt {
+        toolchain,
+        req,
+        layout: &layout,
+        design: &design,
+        assembly: &assembly,
+        profiles: &flattened_bambu,
     };
-    let placed = project;
-    let project = tmp_dir.path().join("with_supports").join(&project_name);
-    allow_supports(&placed, &project, changed)?;
-    require_single_plate(&project)?;
-    require_design_on_bed(&design, &project, &project_name, &req.printer)?;
-    let sliced = run_slicer(
-        &toolchain.bambu_studio_exe,
-        &["--slice".into(), "0".into()],
-        &project,
-        &tmp_dir.path().join("slice"),
-        &gcode_name,
-        &tr!(es: "Bambu Studio (laminado)", en: "Bambu Studio (slicing)"),
-    )
-    .await
-    .map_err(|failure| explain_slicing_failure(failure, &design))?;
-
-    let sliced = identify_printer_and_filaments(
-        &sliced,
-        &tmp_dir.path().join(&gcode_name),
-        &read_bambu_ids(
-            &toolchain.bambu_profiles_dir,
-            &req.printer,
-            &flattened_bambu,
-        )?,
-        req.filament_colors.len(),
-    )?;
-
-    require_every_piece_sliced(&project, &sliced)?;
-    let to_bed = require_design_on_bed(&design, &sliced, &gcode_name, &req.printer)?;
-    require_every_body_printed(&design, &to_bed, &sliced)?;
+    let brim = brim_width(&design, &req.printer);
+    let mut with_brim = process.clone();
+    let mut changed_with_brim = changed.clone();
+    if let Some(width) = brim {
+        for (key, value) in [
+            ("brim_type", "outer_only".to_string()),
+            ("brim_width", format_dim(width)),
+        ] {
+            with_brim.insert(key.into(), Value::String(value));
+            changed_with_brim.push(key);
+        }
+    }
+    write_json_map(&flattened_bambu.process_json, &with_brim)?;
+    let sliced = attempt.run(tmp_dir.path(), &changed_with_brim).await;
+    let (project, sliced) = match sliced {
+        // El borde también ocupa sitio, y no es motivo para quedarse sin la pieza.
+        Err(e)
+            if brim.is_some()
+                && matches!(
+                    e.code,
+                    ErrorCode::ValidationFailed | ErrorCode::ProcessFailed
+                ) =>
+        {
+            write_json_map(&flattened_bambu.process_json, &process)?;
+            let apart = tmp_dir.path().join("sin_borde");
+            attempt.run(&apart, &changed).await?
+        }
+        sliced => sliced?,
+    };
     let slice = read_slice(&sliced)?;
     let printable = tmp_dir.path().join("printable.3mf");
     keep_only_the_slice(&sliced, &printable)?;
@@ -264,11 +226,20 @@ pub(crate) async fn convert_in_job(
         .warnings
         .extend(conversion_warnings(req.filament_colors.len(), config));
     summary.warnings.extend(extruders.warnings());
-    summary.warnings.push(profile_warning(&req.printer));
+    summary
+        .warnings
+        .push(profile_warning(&req.printer, req.strength));
+    summary.warnings.extend(req.printer.tips());
     if slice.has_supports {
         summary.warnings.push(tr!(
             es: "La pieza lleva soportes: quítalos con cuidado cuando termine la impresión.",
             en: "The part has supports: remove them carefully when the print is done.",
+        ));
+    }
+    if slice.has_brim {
+        summary.warnings.push(tr!(
+            es: "La pieza lleva alrededor un borde de una capa que la sujeta a la placa: arráncalo a mano cuando se enfríe.",
+            en: "The part has a one-layer brim around it that holds it to the plate: peel it off by hand once it cools down.",
         ));
     }
 
@@ -311,7 +282,7 @@ pub(crate) async fn convert_in_job(
             files: ManifestFiles {
                 source_3mf: relative_name(&layout.cad_3mf),
                 project_3mf: relative_name(&layout.project_3mf),
-                sliced_gcode_3mf: gcode_name,
+                sliced_gcode_3mf: relative_name(&layout.gcode_3mf),
                 preview_png: preview_png.as_deref().map(relative_name),
                 extra_views: layout
                     .extra_views()
@@ -332,6 +303,106 @@ pub(crate) async fn convert_in_job(
         is_multicolor,
         summary,
     })
+}
+
+/// Lo que hace falta para colocar y laminar un diseño, que se puede repetir con otros ajustes.
+struct Attempt<'a> {
+    toolchain: &'a ToolchainPaths,
+    req: &'a ConvertRequest,
+    layout: &'a JobLayout,
+    design: &'a [DesignBody],
+    assembly: &'a Path,
+    profiles: &'a FlattenedBambuProfiles,
+}
+
+impl Attempt<'_> {
+    /// Devuelve el proyecto y el laminado, ya comprobados, dentro de `dir`. `changed` son los ajustes
+    /// que no llevan el valor del perfil.
+    async fn run(&self, dir: &Path, changed: &[&str]) -> Result<(PathBuf, PathBuf), CoreError> {
+        fs::create_dir_all(dir).map_err(io_err)?;
+        let is_multicolor = self.req.filament_colors.len() >= 2;
+        let project_name = relative_name(&self.layout.project_3mf);
+        let raw_project = run_slicer(
+            &self.toolchain.bambu_studio_exe,
+            &[
+                "--arrange".into(),
+                "1".into(),
+                "--load-settings".into(),
+                format!(
+                    "{};{}",
+                    self.profiles.machine_json.display(),
+                    self.profiles.process_json.display()
+                ),
+                "--load-filaments".into(),
+                join_paths(&self.profiles.filament_jsons),
+            ],
+            self.assembly,
+            &dir.join("bambu_project"),
+            &project_name,
+            &tr!(es: "Bambu Studio (proyecto 3MF)", en: "Bambu Studio (3MF project)"),
+        )
+        .await?;
+
+        let gcode_name = relative_name(&self.layout.gcode_3mf);
+        let colored = dir.join(&project_name);
+        let project = if is_multicolor {
+            normalize_bambu_multicolor_3mf(
+                &raw_project,
+                &colored,
+                &self.req.filament_colors,
+                &self.req.printer,
+                self.design,
+            )?;
+            // Bambu Studio solo reserva sitio para la torre de purga si el proyecto ya tiene sus
+            // filamentos, así que el conjunto se coloca otra vez.
+            run_slicer(
+                &self.toolchain.bambu_studio_exe,
+                &["--arrange".into(), "1".into()],
+                &colored,
+                &dir.join("bambu_layout"),
+                &project_name,
+                &tr!(
+                    es: "Bambu Studio (colocación con torre de purga)",
+                    en: "Bambu Studio (layout with prime tower)",
+                ),
+            )
+            .await?
+        } else {
+            assign_project_extruders(&raw_project, &colored, self.design)?;
+            colored
+        };
+        let placed = project;
+        let project = dir.join("with_supports").join(&project_name);
+        allow_supports(&placed, &project, changed.to_vec())?;
+        require_single_plate(&project)?;
+        require_design_on_bed(self.design, &project, &project_name, &self.req.printer)?;
+        let sliced = run_slicer(
+            &self.toolchain.bambu_studio_exe,
+            &["--slice".into(), "0".into()],
+            &project,
+            &dir.join("slice"),
+            &gcode_name,
+            &tr!(es: "Bambu Studio (laminado)", en: "Bambu Studio (slicing)"),
+        )
+        .await
+        .map_err(|failure| explain_slicing_failure(failure, self.design))?;
+
+        let sliced = identify_printer_and_filaments(
+            &sliced,
+            &dir.join(&gcode_name),
+            &read_bambu_ids(
+                &self.toolchain.bambu_profiles_dir,
+                &self.req.printer,
+                self.profiles,
+            )?,
+            self.req.filament_colors.len(),
+        )?;
+
+        require_every_piece_sliced(&project, &sliced)?;
+        let to_bed = require_design_on_bed(self.design, &sliced, &gcode_name, &self.req.printer)?;
+        require_every_body_printed(self.design, &to_bed, &sliced)?;
+        Ok((project, sliced))
+    }
 }
 
 /// Ajuste de Bambu Studio que corrige el diámetro de los agujeros redondos verticales, que al imprimirse
@@ -1044,8 +1115,14 @@ fn explain_slicer_warning(key: &str) -> String {
 }
 
 /// Lo que todo laminado da por supuesto y la persona no ve en el archivo.
-fn profile_warning(printer: &PrinterSpec) -> String {
+fn profile_warning(printer: &PrinterSpec, strength: Strength) -> String {
     let material = printer.material();
+    if strength == Strength::Strong {
+        return tr!(
+            es: "Laminado resistente para {material}: 6 paredes y 25 % de relleno. Para imprimir con otro material, pide que se lamine con ese.",
+            en: "Sliced strong for {material}: 6 walls and 25 % infill. To print with another material, ask for it to be sliced with that one.",
+        );
+    }
     tr!(
         es: "Laminado para {material}. Para imprimir con otro material, pide que se lamine con ese.",
         en: "Sliced for {material}. To print with another material, ask for it to be sliced with that one.",
@@ -1067,6 +1144,7 @@ fn read_slice(gcode_3mf_path: &Path) -> Result<SliceReading, CoreError> {
     }
     if let Some(gcode_text) = read_zip_string_opt(&mut zin, PLATE_GCODE_ENTRY)? {
         summary.filament_changes = count_filament_changes(&gcode_text);
+        slice.has_brim = gcode_text.contains("\n; FEATURE: Brim");
     }
 
     if slice.unidentified {
@@ -1097,6 +1175,7 @@ struct SliceReading {
     /// Falta el código de la impresora o el de algún filamento.
     unidentified: bool,
     has_supports: bool,
+    has_brim: bool,
 }
 
 fn parse_amount(text: Option<String>) -> Option<f64> {
@@ -1216,6 +1295,7 @@ fn parse_slice_info_xml(xml: &str) -> Result<SliceReading, CoreError> {
         unreadable,
         used_filaments,
         has_supports,
+        has_brim: false,
     })
 }
 
@@ -1865,6 +1945,7 @@ mod tests {
         defect: Option<Defect>,
         second_filament_grams: &'static str,
         filament_colors: Vec<String>,
+        strength: Strength,
     }
 
     impl FakeStudio {
@@ -1930,6 +2011,7 @@ mod tests {
                 defect: None,
                 second_filament_grams: "10.42",
                 filament_colors: vec![COLORS[0].into()],
+                strength: Strength::Normal,
             }
         }
 
@@ -1993,6 +2075,7 @@ mod tests {
                 job_name: job_name.into(),
                 filament_colors: self.filament_colors.clone(),
                 layer_height_mm: None,
+                strength: self.strength,
                 printer: PrinterSpec::bambu_p2s_default(),
             };
             convert_with_config(&self.toolchain, &req, Some(&self.config())).await
@@ -2086,7 +2169,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_part_without_a_requested_color_is_told_once() {
+    async fn a_part_without_a_color_is_told_once() {
         let mut studio = FakeStudio::new();
         studio.filament_colors = colors();
         let source = studio.root.path().join("origen.3mf");
@@ -2101,8 +2184,8 @@ mod tests {
         .unwrap();
         for (source, expected) in [(&source, 0), (&bare, 1)] {
             for (language, start) in [
-                (Language::Es, "1 pieza(s) no tienen ninguno de los colores"),
-                (Language::En, "1 part(s) have none of the colors"),
+                (Language::Es, "1 pieza(s) no tienen color en el diseño"),
+                (Language::En, "1 part(s) have no color in the design"),
             ] {
                 let _language = use_in_this_thread(language);
                 let warnings = studio.convert(source, "pieza").await.unwrap().summary;
@@ -2793,6 +2876,7 @@ mod tests {
             job_name: "Señal".into(),
             filament_colors,
             layer_height_mm: None,
+            strength: Strength::Normal,
             printer: PrinterSpec::bambu_p2s_default(),
         }
     }
@@ -2908,6 +2992,177 @@ mod tests {
         }
     }
 
+    fn one_box(size: [f64; 3]) -> String {
+        format!(
+            r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model">{}</object></resources><build><item objectid="1"/></build></model>"#,
+            box_xml(size)
+        )
+    }
+
+    /// Dos placas iguales, una sobre otra, de uno o dos colores.
+    fn write_plate(path: &Path, [x, y]: [f64; 2], colors: usize) {
+        let top = colors - 1;
+        let corner = format!("1 0 0 0 1 0 0 0 1 {} {}", -x / 2.0, -y / 2.0);
+        let model = format!(
+            r##"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>
+<basematerials id="1"><base name="a" displaycolor="#4A6FA5FF"/><base name="n" displaycolor="#D9822BFF"/></basematerials>
+<object id="2" type="model" name="abajo" pid="1" pindex="0">{}</object>
+<object id="3" type="model" name="arriba" pid="1" pindex="{top}">{}</object>
+</resources><build><item objectid="2" transform="{corner} 0"/><item objectid="3" transform="{corner} 1"/></build></model>"##,
+            box_xml([x, y, 1.0]),
+            box_xml([x, y, 1.0]),
+        );
+        write_package(path, &model);
+    }
+
+    #[test]
+    fn the_brim_depends_on_the_material_the_contact_and_the_room_left() {
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("placa.3mf");
+        for (material, size, width) in [
+            ("Bambu ABS", [70.0, 70.0], None),
+            ("Bambu ABS", [75.0, 75.0], Some(8.0)),
+            ("Generic ASA", [200.0, 200.0], Some(8.0)),
+            ("Bambu PLA Basic", [140.0, 140.0], None),
+            ("Generic PETG", [200.0, 200.0], Some(5.0)),
+            ("Bambu TPU for AMS", [200.0, 200.0], None),
+            ("Bambu ABS", [245.0, 100.0], Some(4.0)),
+            ("Bambu ABS", [250.0, 100.0], None),
+        ] {
+            write_plate(&source, size, 2);
+            let design = design_of(&source, &colors()).unwrap();
+            let printer = PrinterSpec::bambu_p2s(Some(material), 1).unwrap();
+            assert_eq!(brim_width(&design, &printer), width, "{material} {size:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_strong_part_changes_the_walls_and_the_infill_and_says_so() {
+        let _language = use_in_this_thread(Language::Es);
+        for strength in [Strength::Normal, Strength::Strong] {
+            let is_strong = strength == Strength::Strong;
+            let mut studio = FakeStudio::new();
+            studio.strength = strength;
+            let source = studio.root.path().join("origen.3mf");
+            write_source(&source);
+            let done = studio.convert(&source, "pieza").await.unwrap();
+            let process = read_json_map(&studio.root.path().join("bambu_process.json")).unwrap();
+            let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
+            let changed = project[CHANGED_SETTINGS][0].as_str().unwrap();
+            for (key, value) in [
+                ("wall_loops", "6"),
+                ("sparse_infill_density", "25%"),
+                ("skeleton_infill_density", "25%"),
+                ("skin_infill_density", "25%"),
+            ] {
+                let sent = process.get(key).and_then(Value::as_str);
+                assert_eq!(sent, is_strong.then_some(value));
+                assert_eq!(changed.split(';').any(|name| name == key), is_strong);
+            }
+            let said = done.summary.warnings.iter();
+            let said = said.filter(|text| text.contains("6 paredes")).count();
+            assert_eq!(said, usize::from(is_strong), "{:?}", done.summary.warnings);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_part_whose_brim_cannot_be_sliced_is_delivered_without_it() {
+        let studio = FakeStudio::new();
+        let source = studio.root.path().join("origen.3mf");
+        write_plate(&source, [150.0; 2], 1);
+        let fails = studio.root.path().join("slice_fails.cmd");
+        let brim_of = |done: &ConversionDeliverable| {
+            let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
+            let changed = project[CHANGED_SETTINGS][0].as_str().unwrap();
+            changed.split(';').any(|name| name == "brim_width")
+        };
+        assert!(brim_of(&studio.convert(&source, "pieza").await.unwrap()));
+
+        fs::write(&fails, "@del \"%~f0\" & exit /b -100\r\n").unwrap();
+        assert!(!brim_of(&studio.convert(&source, "pieza").await.unwrap()));
+        assert!(!fails.exists());
+
+        fs::write(&fails, "@exit /b -100\r\n").unwrap();
+        let err = studio.convert(&source, "pieza").await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProcessFailed);
+    }
+
+    /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
+    #[tokio::test]
+    #[ignore = "lamina con Bambu Studio real"]
+    async fn the_real_slices_hold_long_parts_and_never_lose_one_to_its_brim() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.json");
+        let slice = async |material: &str, size: [f64; 2], count: usize, brim: Option<f64>| {
+            let case = format!("{material} {size:?} en {count}");
+            let source = tmp.path().join(format!("{case}.cad.3mf"));
+            write_plate(&source, size, count);
+            let mut req = real_request(&source, colors()[..count].to_vec());
+            req.output_dir = tmp.path().join(&case);
+            req.printer = PrinterSpec::bambu_p2s(Some(material), count).unwrap();
+            let done = convert_with_config(&toolchain, &req, Some(&config)).await;
+            let done = done.unwrap_or_else(|err| panic!("{case}: {err}"));
+
+            let mut sliced = open_3mf(&done.sliced_gcode_3mf).unwrap();
+            let gcode = read_zip_string(&mut sliced, PLATE_GCODE_ENTRY).unwrap();
+            let has_brim = gcode.contains("; FEATURE: Brim");
+            assert_eq!(has_brim, brim.is_some(), "{case}");
+            let told = |text: &String| text.contains("arráncalo a mano");
+            assert_eq!(done.summary.warnings.iter().any(told), has_brim, "{case}");
+            let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
+            let changed = project[CHANGED_SETTINGS][0].as_str().unwrap();
+            assert_eq!(changed.contains("brim_type"), has_brim, "{case}: {changed}");
+            if let Some(width) = brim {
+                assert_eq!(project["brim_width"], json!(format_dim(width)), "{case}");
+            }
+        };
+        tokio::join!(
+            slice("Bambu ABS", [200.0, 200.0], 1, Some(8.0)),
+            slice("Bambu PLA Basic", [200.0, 200.0], 1, Some(5.0)),
+            slice("Bambu PLA Basic", [120.0, 120.0], 1, None),
+        );
+        tokio::join!(
+            slice("Bambu ABS", [250.0, 100.0], 1, None),
+            slice("Bambu ABS", [150.0, 150.0], 2, Some(8.0)),
+            // Lo más ancho que deja sitio a la torre de purga.
+            slice("Bambu ABS", [207.0, 207.0], 2, Some(8.0)),
+        );
+    }
+
+    /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
+    #[tokio::test]
+    #[ignore = "lamina con Bambu Studio real"]
+    async fn the_real_slices_print_the_strength_asked_for() {
+        let toolchain = ToolchainPaths::discover().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let config = tmp.path().join("config.json");
+        let source = tmp.path().join("bloque.cad.3mf");
+        write_package(&source, &one_box([40.0, 40.0, 20.0]));
+        let slice = async |strength: Strength, walls: &str, infill: &str| {
+            let mut req = real_request(&source, colors()[..1].to_vec());
+            req.output_dir = tmp.path().join(walls);
+            req.strength = strength;
+            let done = convert_with_config(&toolchain, &req, Some(&config)).await;
+            let done = done.unwrap();
+            let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
+            let mut sliced = open_3mf(&done.sliced_gcode_3mf).unwrap();
+            let gcode = read_zip_string(&mut sliced, PLATE_GCODE_ENTRY).unwrap();
+            for (key, value) in [("wall_loops", walls), ("sparse_infill_density", infill)] {
+                assert_eq!(project[key], json!(value));
+                assert!(gcode.contains(&format!("; {key} = {value}\n")), "{key}");
+            }
+            done.summary.total_weight_grams
+        };
+        let (normal, strong) = tokio::join!(
+            slice(Strength::Normal, "2", "15%"),
+            slice(Strength::Strong, "6", "25%"),
+        );
+        assert!(strong > normal * 1.2, "{normal} g y {strong} g");
+    }
+
     /// Uso: las variables `CAD2BAMBU_*_EXE` y `--ignored`.
     #[tokio::test]
     #[ignore = "lamina con Bambu Studio real"]
@@ -2969,16 +3224,6 @@ mod tests {
         let toolchain = ToolchainPaths::discover().unwrap();
         let tmp = TempDir::new().unwrap();
         let source = tmp.path().join("tres.cad.3mf");
-        let model = format!(
-            r##"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>
-<basematerials id="1"><base name="a" displaycolor="#4A6FA5FF"/><base name="n" displaycolor="#D9822BFF"/><base name="b" displaycolor="#FFFFFFFF"/></basematerials>
-<object id="2" type="model" name="azul" pid="1" pindex="0">{0}</object>
-<object id="3" type="model" name="naranja" pid="1" pindex="1">{0}</object>
-<object id="4" type="model" name="blanco" pid="1" pindex="2">{0}</object>
-</resources><build><item objectid="2"/><item objectid="3" transform="1 0 0 0 1 0 0 0 1 20 0 0"/><item objectid="4" transform="1 0 0 0 1 0 0 0 1 40 0 0"/></build></model>"##,
-            box_xml([12.0, 12.0, 1.0]),
-        );
-        write_package(&source, &model);
         let config = tmp.path().join("config.json");
         let three = ["#4A6FA5", "#D9822B", "#FFFFFF"].map(String::from).to_vec();
         for (filament_colors, maps) in [
@@ -2987,6 +3232,17 @@ mod tests {
             (three, "1 1 1"),
         ] {
             let count = filament_colors.len();
+            let model = format!(
+                r##"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>
+<basematerials id="1"><base name="a" displaycolor="#4A6FA5FF"/><base name="n" displaycolor="#D9822BFF"/><base name="b" displaycolor="#FFFFFFFF"/></basematerials>
+<object id="2" type="model" name="azul" pid="1" pindex="0">{0}</object>
+<object id="3" type="model" name="naranja" pid="1" pindex="1">{0}</object>
+<object id="4" type="model" name="último" pid="1" pindex="{1}">{0}</object>
+</resources><build><item objectid="2"/><item objectid="3" transform="1 0 0 0 1 0 0 0 1 20 0 0"/><item objectid="4" transform="1 0 0 0 1 0 0 0 1 40 0 0"/></build></model>"##,
+                box_xml([12.0, 12.0, 1.0]),
+                count - 1,
+            );
+            write_package(&source, &model);
             let req = real_request(&source, filament_colors);
             let done = convert_with_config(&toolchain, &req, Some(&config))
                 .await

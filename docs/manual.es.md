@@ -62,12 +62,12 @@ Windows 10 u 11 x64, con al menos 2,5 GiB libres en la unidad donde se instala c
 
 ## Instalación
 
-Descarga `cad2bambu-setup-0.3.0-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Descarga `cad2bambu-setup-0.4.0-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 El instalador no lleva la firma que busca Windows, así que SmartScreen puede mostrarte un aviso. Antes, compara el archivo con el SHA-256 publicado en la página de la versión. En PowerShell, desde la carpeta donde lo guardaste:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.3.0-x64.exe
+Get-FileHash .\cad2bambu-setup-0.4.0-x64.exe
 ```
 
 Si los dos valores coinciden, elige **Más información** y luego **Ejecutar de todas formas**. Si no coinciden, no ejecutes el archivo.
@@ -175,7 +175,7 @@ Después de instalar una app de IA nueva, abre la ventana de cad2bambu y pulsa *
 | `cad2bambu install-clients <apps>` | Solo instala las apps de IA de la lista que falten, sin preguntar. No las conecta. La usa el instalador silencioso; `help` no la muestra. |
 | `cad2bambu register-mcp [--exe <ruta>]` | Registra el servidor MCP en las apps de IA que detecta. |
 | `cad2bambu build --script <archivo.py> --out <dir> [--name <nombre>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]` | Ejecuta un script de build123d/cad, escribe las vistas PNG y revisa la cama. Con las medidas en milímetros y la cantidad de cuerpos separados que quieres, también rechaza una pieza que salió distinta. `--expected-fit 22.2,7` pide un agujero de 22,2 mm de diámetro y 7 mm de profundidad donde entra otra pieza; repítela por cada agujero. Escribe el resultado en `validation.json`. |
-| `cad2bambu convert --input <archivo.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--material <nombre>] [--json] [--no-notify]` | Empaqueta el `.3mf` como proyecto P2S y lo lamina. Rechaza un modelo cuyo `validation.json` dice que no pasó. |
+| `cad2bambu convert --input <archivo.3mf> --out <dir> --colors <#RRGGBB,...> [--name <nombre>] [--layer-height <mm>] [--material <nombre>] [--strength <normal|strong>] [--json] [--no-notify]` | Empaqueta el `.3mf` como proyecto P2S y lo lamina. Rechaza un modelo cuyo `validation.json` dice que no pasó. |
 | `cad2bambu filaments [N]` | Muestra cuántos filamentos puedes cargar, o guarda ese número (de 1 a 20) como `filament_slots` en `config.json`; por defecto, 8. Una conversión que pide más colores se entrega con un aviso, y una con más de 20 se rechaza. |
 | `cad2bambu mcp [--no-notify]` | Inicia el servidor MCP por stdio. |
 | `cad2bambu language [es\|en]` | Muestra el idioma activo y de dónde sale. Con `es` o `en`, guarda ese idioma en `config.json`. |
@@ -189,7 +189,9 @@ Los colores se escriben como `#RRGGBB`, uno por filamento. Usa un color para una
 
 `--material` lamina con el perfil de Bambu Studio de ese material: Bambu PLA Basic, Bambu PLA Matte, Bambu PLA Silk+, Bambu PLA Tough+, Bambu PETG Basic, Bambu PETG HF, Bambu ABS, Bambu ASA, Bambu TPU for AMS, Bambu TPU 95A HF, Generic PLA, Generic PLA Silk, Generic PETG, Generic ABS, Generic ASA o Generic TPU. Toda la pieza usa el mismo. Para otra marca, usa el que empieza por `Generic`. Sin esa opción, usa Bambu PLA Basic. Bambu TPU 95A HF y Generic TPU no pasan por el AMS, así que solo admiten un color.
 
-Con un solo AMS de 4 ranuras, ejecuta `cad2bambu filaments 4`.
+`--strength strong` refuerza una pieza que aguanta peso, golpes o tornillos: 6 paredes y 25 % de relleno, los valores del perfil «Strength» de Bambu Studio. Tarda más y gasta más filamento. Sin esa opción, la pieza lleva 2 paredes y 15 % de relleno. Desde una app de IA, di para qué es la pieza.
+
+Con un solo AMS de 4 ranuras, ejecuta `cad2bambu filaments 4`. Desde una app de IA no hace falta: antes de tu primera pieza de varios colores te pregunta cuántos AMS tienes y lo guarda.
 
 ### Herramientas MCP
 
@@ -198,7 +200,9 @@ Cuando una app de IA se conecta, ve cuatro herramientas:
 - `check_environment`: revisa Windows, Bambu Studio y el perfil P2S.
 - `build_parametric_model`: construye el modelo con cad, revisa la cama y devuelve las cuatro vistas como imágenes, para que la IA vea la pieza.
 - `convert_to_bambu_p2s`: empaqueta un `.3mf` existente como proyecto P2S y lo lamina.
-- `design_and_convert_p2s`: construye y valida el script y, solo si pasa y cabe en el volumen de impresión de 256 × 256 × 256 mm, genera el proyecto y el archivo laminado. Si la validación falla, devuelve los hallazgos sin laminar. Los dos casos incluyen las cuatro vistas. El modelo y su `validation.json` se guardan aunque el modelo no pase o el laminado falle.
+- `design_and_convert_p2s`: construye y valida el script y, solo si pasa y cabe en el volumen de impresión de 256 × 256 × 256 mm, genera el proyecto y el archivo laminado. Si la validación falla, devuelve los hallazgos sin laminar. Los dos casos incluyen las cuatro vistas. El modelo y su `validation.json` se guardan antes de laminar, así que no se pierden si el laminado falla o la app corta la espera.
+
+Las dos herramientas que construyen un modelo no reemplazan una pieza que ya está lista para imprimir: una corrección va con otro nombre, como `caja-v2`, y la anterior queda intacta. El comando `build` sí la reemplaza.
 
 Las vistas forman parte de la respuesta a tu app de IA, así que llegan a su servicio de IA igual que el resto del chat. Si son demasiado grandes para una sola respuesta, o un archivo no se puede leer, la respuesta da la ruta de cada vista que falta.
 
@@ -210,9 +214,13 @@ Las vistas forman parte de la respuesta a tu app de IA, así que llegan a su ser
 
 Bambu Studio pone soportes debajo de lo que no se sostiene. Si la pieza los lleva, un aviso lo dice: quítalos con cuidado al terminar.
 
+Una pieza larga tiende a levantarse por las esquinas al enfriarse. Si apoya más de 200 mm en diagonal (100 mm en ABS o ASA), cad2bambu le pone alrededor un borde de una capa que la sujeta a la placa, y un aviso lo dice: arráncalo a mano cuando se enfríe. Al TPU no se lo pone. Si el borde no cabe en la placa, la pieza sale sin él.
+
+El resumen dice también qué preparar para cada material: cerrar la puerta y la tapa con ABS o ASA, secar el PETG o el TPU si la bobina lleva tiempo abierta, y usar el portabobinas exterior con el TPU que no pasa por el AMS.
+
 Para cambiar algo, como el relleno o la posición, abre el proyecto `<nombre>.3mf`, haz el cambio y pulsa **Laminar placa**. Para imprimir con otro material, pide que la pieza se lamine con ese.
 
-Los filamentos se numeran en el orden de tus colores. Antes de imprimir, comprueba que cada posición del AMS tenga el color que le toca.
+Los filamentos se numeran en el orden de tus colores, y el resumen dice en qué ranura del AMS cargar cada uno. Si los tienes en otras, elígelas en Bambu Studio al enviar la impresión.
 
 ## Protección contra piezas incompletas
 
@@ -376,7 +384,7 @@ El instalador y setup también definen `CAD_TELEMETRY`, `CAD_UPDATE_CHECK` y `DO
 ## Límites conocidos
 
 - **Los scripts se ejecutan con tus permisos de Windows.** La protección contra piezas incompletas detecta errores; no contiene un script malicioso. Ejecuta solo scripts en los que confíes.
-- **Un extrusor por pieza.** Cada pieza usa un filamento, el que coincide con su color. No hay colores por cara. Una pieza sin color coincidente recibe filamento por orden, y cad2bambu lo avisa.
+- **Un extrusor por pieza.** Cada pieza usa un filamento, el que coincide con su color. No hay colores por cara. Si pides 2 o más colores, una pieza con un color que no pediste, o a la que el script no le dio ninguno, se rechaza. Solo en un `.3mf` de otro origen que no guarda colores se reparten por orden, con un aviso.
 - **Una sola placa.** Las piezas conservan la posición que tienen en el diseño, una respecto a otra. Si el conjunto entero empieza por encima de la cama, baja hasta apoyarse. Por eso el diseño entero debe caber en una placa de la P2S (256 × 256 × 256 mm). Con 2 o más colores, la torre de purga también ocupa sitio. Si algo no cabe, `build` lo rechaza y `convert` no lo lamina. Un `.3mf` de otro origen, sin `validation.json`, lo acomoda el laminador: puede girarlo o bajarlo a la cama, y un aviso lo dice.
 - **Sin conexión con la impresora.** cad2bambu no envía nada a la impresora. No usa LAN, MQTT, FTP, Bambu Cloud ni MakerWorld. Enviar los archivos a la impresora depende de ti.
 - **Solo la P2S.** El perfil es el de la Bambu Lab P2S con boquilla de 0,4 mm. Solo se admite Windows 10/11 x64.
@@ -390,8 +398,8 @@ Requisitos: el toolchain de Rust fijado en `rust-toolchain.toml`, y para el inst
 
 - `cargo xtask check`: revisa las reglas del repositorio (archivos obligatorios, versiones de dependencias y comentarios) y luego ejecuta `cargo fmt --check`, `cargo clippy --workspace --all-targets` y `cargo test --workspace`.
 - `cargo xtask dist`: ejecuta `check` y luego compila `cad2bambu.exe` y `cad2bambu-panel.exe` en modo release con el runtime de C estático, en `dist\`, sustituyendo las rutas locales por nombres fijos, y genera `dist\THIRD_PARTY_LICENSES.txt`. Falla si un binario aún necesita `VCRUNTIME140.dll`, si contiene tu carpeta de usuario, tu nombre de usuario o la ruta del repositorio, o si una crate enlazada no trae el texto de su licencia.
-- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad` y Bambu Studio de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.3.0-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
-- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.3.0-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
+- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad` y Bambu Studio de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.4.0-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
+- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.4.0-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
 
 `cargo xtask installer` necesita estas variables:
 

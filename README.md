@@ -6,9 +6,9 @@
 
 Write something like "make me a box with a lid" to Claude, ChatGPT/Codex or Antigravity, and cad2bambu gives you a file that is ready to print on the Bambu Lab P2S, in one or several colors. You do not need to know 3D design or programming.
 
-[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.3.0/cad2bambu-setup-0.3.0-x64.exe)
+[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.4.0/cad2bambu-setup-0.4.0-x64.exe)
 
-Version 0.3.0 · Windows 10 or 11, 64-bit · about 16 MB · free
+Version 0.4.0 · Windows 10 or 11, 64-bit · about 16 MB · free
 
 ![A blue box and its orange lid on the printer plate](docs/assets/box-with-lid.png)
 

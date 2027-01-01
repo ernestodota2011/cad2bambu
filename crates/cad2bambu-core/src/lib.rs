@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
 
+mod brim;
 pub mod cad;
 mod cad_cli;
 pub mod cad_guard;
@@ -15,6 +16,7 @@ mod expected;
 pub mod extruders;
 pub mod filaments;
 mod fits;
+pub mod handoff;
 pub mod history;
 pub mod job;
 pub mod lang;
@@ -22,6 +24,7 @@ pub mod manifest;
 mod materials;
 mod mesh;
 pub mod notifier;
+mod overlap;
 mod placement;
 mod prepare;
 mod process;
@@ -29,6 +32,7 @@ pub mod profiles;
 pub mod settings;
 mod slicer;
 mod state;
+mod strength;
 mod temp_dirs;
 mod threemf;
 pub mod toolchain;
@@ -53,6 +57,7 @@ pub use notifier::{
 };
 pub use prepare::{CAD_FIRST_USE_MB, is_cad_prepared, prepare_cad};
 pub use profiles::{FlattenedBambuProfiles, flatten_bambu_profiles, validate_filament_colors};
+pub use strength::Strength;
 pub use temp_dirs::is_job_running;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +188,8 @@ pub struct ConvertRequest {
     pub job_name: String,
     pub filament_colors: Vec<String>,
     pub layer_height_mm: Option<f64>,
+    #[serde(default)]
+    pub strength: Strength,
     pub printer: PrinterSpec,
 }
 

@@ -20,7 +20,11 @@ Decide `expected_size_mm`, `expected_bodies` and `expected_fits` from the reques
 
 **Material.** Ask which material the person will print with and pass it in `material`. If they already said it, do not ask again. The box and the spool say the brand and the type. For Bambu Lab filament use its name, such as `Bambu PETG HF`; for any other brand use the one that starts with `Generic`. If they do not know, use `Bambu PLA Basic` and tell them. The whole part is printed in one material. Ask this together with your other questions, in one message.
 
+**Strength.** Ask what the part is for if it is not clear. Pass `strength: "strong"` when it takes weight, knocks or screws: 6 walls and 25 % infill, more time and filament. Leave `normal` for everything else, decorations included.
+
 **Colors.** For a multicolor request, confirm which color belongs to each region if that is unclear. Write down the agreed region-to-color mapping and use the same `#RRGGBB` values for the bodies and filaments.
+
+**How many filaments fit.** For two or more colors, call `check_environment` before asking anything: it says how many filaments the person can load. If it says that nobody has asked yet, ask how many AMS units they have together with your other questions, and pass the answer in `loadable_filaments`: 4 for each AMS or AMS 2 Pro, 1 for each AMS HT, 1 with no AMS. It is saved, so do not ask again for the next part.
 
 ## 2. Shape of the script
 
@@ -74,8 +78,8 @@ if __name__ == "__main__":
 ```
 
 - Color belongs to a body, not to a face or a painted area. Make each zone of another color its own body, with a label and a color, and return `bd.Compound(children=[...])`.
-- Bodies of different colors share faces and never overlap: subtract the insert from the part around it. The notice about bodies that pass through each other also appears when stacked zones only touch, so it does not reveal a real overlap. A finding that compares expected and found bodies is a real failure.
-- Pass every requested color in `filament_colors`. Give each filament color once; a repeated color is rejected. The colors go to the filaments in the order you give them: tell the person which one is 1, 2 and so on.
+- Bodies of different colors share faces and never overlap: subtract the insert from the part around it. A notice that two bodies pass through each other is a real overlap: cut one out of the other. A finding that compares expected and found bodies is a real failure.
+- Pass every requested color in `filament_colors`. Give each filament color once; a repeated color is rejected. A body whose color is not in that list, or that has no color, is rejected too. The colors go to the filaments in the order you give them: tell the person which one is 1, 2 and so on.
 - The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own.
 - More colors in the same layer mean more filament changes and more purged material.
 
@@ -118,6 +122,8 @@ A result with `passed: false`, or an error that names a line of the script and a
 5. Wrong size: compare each part with your list; one is missing, misplaced or has the wrong dimension.
 6. Wrong fit: correct the diameter or the depth of that hole in the script.
 
+A model that is not ready to print yet is corrected under the same `job_name`. To correct a part that is already ready to print, use a new name, such as `box-v2`: the finished one is never replaced. To slice the same model again in another material or layer height, use `convert_to_bambu_p2s`.
+
 Moving the tool 0.01 mm, changing its radius, reordering the steps, joining everything in one operation or calling `clean()` does not fix it.
 
 Never convert or slice a model that did not pass the check. The folder keeps the verdict in `validation.json`, and `convert_to_bambu_p2s` rejects a model that failed; do not copy it elsewhere to get around that.
@@ -132,9 +138,9 @@ Only the round holes in `expected_fits` are measured. Check the other critical d
 
 ## 6. Verify the colors after slicing
 
-A requested color that nothing is printed in is rejected; give it to its part and build again. Verify every requested color in the sliced filament usage before delivery. Compare the requested `#RRGGBB` values with the used filaments in the tool result or `manifest.json` (`summary.filaments`). Match the hex values regardless of letter case. Count a filament as used only when its grams or metres are positive. Missing or unreadable usage is unverified. If a color is missing, unused, unexpected or assigned by order, inspect the body colors and filament list. Correct mismatches at the source and slice again. If you cannot resolve the issue, say which colors are unverified and leave the files as drafts.
+A requested color that nothing is printed in is rejected; give it to its part and build again. Verify every requested color in the sliced filament usage before delivery. Compare the requested `#RRGGBB` values with the used filaments in the tool result or `manifest.json` (`summary.filaments`). Match the hex values regardless of letter case. Count a filament as used only when its grams or metres are positive. Missing or unreadable usage is unverified. If a color is missing, unused or unexpected, inspect the body colors and filament list. Correct mismatches at the source and slice again. If you cannot resolve the issue, say which colors are unverified and leave the files as drafts.
 
-Check the intended regions in Bambu Studio's sliced Preview using the Filament color scheme. Usage alone can include purging and does not confirm where a color appears. If you cannot see the preview, say the placement still needs review. Before printing, have the person check the mapping of project filaments to the loaded AMS slots.
+Check the intended regions in Bambu Studio's sliced Preview using the Filament color scheme. Usage alone can include purging and does not confirm where a color appears. If you cannot see the preview, say the placement still needs review. The result says which AMS slot to load each filament in: give the person that list with the name of each color.
 
 Report the measured size, the verified filaments, and any remaining checks or warnings. A part with fits is sliced with Bambu Studio's automatic compensation for round vertical holes. To print, open the `.gcode.3mf` in Bambu Studio and press **Print plate**: it is already sliced. Give that same file to someone who prints for them. The `.3mf` project is only for changing something in Bambu Studio and slicing again there.
 
@@ -144,3 +150,5 @@ Report the measured size, the verified filaments, and any remaining checks or wa
 - Every body is printed exactly where the script puts it. Lay loose parts side by side at z = 0 with a gap between them. A lid left above its box is rejected, because it would be printed in the air.
 - Make walls at least 0.8 mm thick; thinner ones are rejected.
 - Supports are added only where needed, but they leave marks: to avoid them, keep surfaces that face down at 45 degrees or more from horizontal, or split or turn the part. If the result says the part has supports, tell the person to remove them.
+- A long part gets a brim around it on its own when its material tends to lift from the plate. Do not model one. If the result says the part has a brim, tell the person to peel it off.
+- The result also says how to prepare the printer for the material: the door, the spool or drying. Pass that on.

@@ -1,7 +1,7 @@
 //! Cuántos filamentos tiene cargables la persona: el ajuste `filament_slots` de `config.json`.
 
 use crate::config::{config_path, read_config, save_key};
-use crate::{CoreError, tr};
+use crate::{CoreError, ErrorCode, tr};
 use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -113,6 +113,75 @@ pub fn save_slots(path: &Path, count: usize) -> Result<(), CoreError> {
             path.display(),
         )
     })
+}
+
+/// Cuántos filamentos ha dicho la persona que puede cargar; `None` si todavía no se sabe.
+pub fn known_slots() -> Option<usize> {
+    known_in(config_path().as_deref())
+}
+
+fn known_in(config: Option<&Path>) -> Option<usize> {
+    let slots = resolve(config);
+    matches!(slots.source, SlotsSource::Config(_)).then_some(slots.count)
+}
+
+/// Deja guardado lo que la persona respondió, para no volver a preguntárselo. Falla si la pieza lleva
+/// varios colores y nadie le ha preguntado. Si no se puede guardar, devuelve el motivo y el trabajo
+/// sigue.
+pub fn settle_slots(answer: Option<usize>, colors: usize) -> Result<Option<String>, CoreError> {
+    settle_in(config_path().as_deref(), answer, colors)
+}
+
+fn settle_in(
+    config: Option<&Path>,
+    answer: Option<usize>,
+    colors: usize,
+) -> Result<Option<String>, CoreError> {
+    let Some(count) = answer else {
+        let unreadable = matches!(
+            resolve(config).warning,
+            Some(SlotsWarning::UnreadableConfig(..))
+        );
+        if colors < 2 || unreadable || known_in(config).is_some() {
+            return Ok(None);
+        }
+        return Err(CoreError::new(
+            ErrorCode::InvalidInput,
+            tr!(
+                es: "La pieza lleva {colors} colores y todavía no se sabe cuántos filamentos puede cargar la persona.",
+                en: "The part has {colors} colors and it is not known yet how many filaments the person can load.",
+            ),
+            tr!(
+                es: "Pregúntale cuántos AMS tiene y repite con loadable_filaments: 4 por cada AMS o AMS 2 Pro, 1 por cada AMS HT, o 1 si no tiene ninguno. Queda guardado y no hay que volver a preguntarlo.",
+                en: "Ask them how many AMS units they have and repeat with loadable_filaments: 4 for each AMS or AMS 2 Pro, 1 for each AMS HT, or 1 if they have none. It is saved and does not need to be asked again.",
+            ),
+        ));
+    };
+    if !(1..=MAX_FILAMENTS).contains(&count) {
+        return Err(CoreError::new(
+            ErrorCode::InvalidInput,
+            tr!(
+                es: "loadable_filaments es {count} y la Bambu Lab P2S admite de 1 a {MAX_FILAMENTS}.",
+                en: "loadable_filaments is {count} and the Bambu Lab P2S takes 1 to {MAX_FILAMENTS}.",
+            ),
+            tr!(
+                es: "Usa 4 por cada AMS o AMS 2 Pro y 1 por cada AMS HT.",
+                en: "Use 4 for each AMS or AMS 2 Pro and 1 for each AMS HT.",
+            ),
+        ));
+    }
+    let Some(path) = config.filter(|_| known_in(config) != Some(count)) else {
+        return Ok(None);
+    };
+    Ok(save_slots(path, count).err().map(|e| e.to_string()))
+}
+
+/// Ranura del AMS en la que conviene cargar un filamento, con el nombre que le da Bambu Studio: A1 a
+/// D4. `None` si no cabe en los AMS de 4 ranuras que da `loadable`.
+pub fn suggested_slot(filament_id: u32, loadable: usize) -> Option<String> {
+    let index = usize::try_from(filament_id).ok()?.checked_sub(1)?;
+    let units = &["A", "B", "C", "D"][..(loadable / 4).min(4)];
+    Some(format!("{}{}", units.get(index / 4)?, index % 4 + 1))
 }
 
 /// Avisos para el resultado de una conversión que pide `requested` colores.
@@ -230,6 +299,75 @@ mod tests {
             json!({"language": "en", "diseñador": {"año": 2026}, "filament_slots": 12})
         );
         assert_eq!(resolve(Some(&path)).count, 12);
+    }
+
+    #[test]
+    fn the_person_is_asked_once_and_only_for_several_colors() {
+        let dir = TempDir::new().unwrap();
+        let path = config(&dir, b"{\"language\":\"es\"}");
+        let settle = |answer, colors| settle_in(Some(&path), answer, colors);
+        assert_eq!(settle(None, 1).unwrap(), None);
+        for (language, question) in [
+            (Language::Es, "Pregúntale cuántos AMS tiene"),
+            (Language::En, "Ask them how many AMS units"),
+        ] {
+            let _language = use_in_this_thread(language);
+            let err = settle(None, 2).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(err.remedy.starts_with(question), "{err}");
+            assert!(err.remedy.contains("loadable_filaments"), "{err}");
+        }
+        for wrong in [0, 21] {
+            settle(Some(wrong), 2).unwrap_err();
+        }
+        assert_eq!(
+            known_in(Some(&path)),
+            None,
+            "una respuesta mala no se guarda"
+        );
+
+        assert_eq!(settle(Some(8), 2).unwrap(), None);
+        assert_eq!(known_in(Some(&path)), Some(8));
+        assert_eq!(settle(None, 3).unwrap(), None);
+        assert_eq!(settle(Some(4), 1).unwrap(), None);
+        assert_eq!(
+            read_json(&path),
+            json!({"language": "es", "filament_slots": 4})
+        );
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_used_does_not_stop_the_work() {
+        let dir = TempDir::new().unwrap();
+        let path = config(&dir, b"{\"language\": ");
+        assert_eq!(settle_in(Some(&path), None, 2).unwrap(), None);
+        let reason = settle_in(Some(&path), Some(4), 2).unwrap();
+        assert!(reason.unwrap().contains("config.json"));
+        assert_eq!(fs::read(&path).unwrap(), b"{\"language\": ");
+
+        // Un número imposible es como no haber preguntado: la respuesta lo corrige.
+        let path = config(&dir, b"{\"filament_slots\": 25}");
+        settle_in(Some(&path), None, 2).unwrap_err();
+        assert_eq!(settle_in(Some(&path), Some(4), 2).unwrap(), None);
+        assert_eq!(known_in(Some(&path)), Some(4));
+    }
+
+    #[test]
+    fn a_slot_is_suggested_only_where_an_ams_has_it() {
+        for (filament, loadable, slot) in [
+            (1, 4, Some("A1")),
+            (4, 4, Some("A4")),
+            (5, 8, Some("B1")),
+            (16, 20, Some("D4")),
+            (17, 20, None),
+            (5, 4, None),
+            (5, 5, None),
+            (1, 1, None),
+            (0, 8, None),
+        ] {
+            let suggested = suggested_slot(filament, loadable);
+            assert_eq!(suggested.as_deref(), slot, "{filament} de {loadable}");
+        }
     }
 
     #[test]

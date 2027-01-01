@@ -62,12 +62,12 @@ Windows 10 or 11 x64, with at least 2.5 GiB free on the drive where cad2bambu is
 
 ## Install
 
-Download `cad2bambu-setup-0.3.0-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Download `cad2bambu-setup-0.4.0-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 The installer does not have the signature Windows looks for, so SmartScreen may warn you. First compare the file with the SHA-256 published on the release page. In PowerShell, from the folder where you saved it:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.3.0-x64.exe
+Get-FileHash .\cad2bambu-setup-0.4.0-x64.exe
 ```
 
 If the two values match, choose **More info** and then **Run anyway**. If they do not match, do not run the file.
@@ -175,7 +175,7 @@ After you install a new AI app, open the cad2bambu window and press **Connect** 
 | `cad2bambu install-clients <apps>` | Only installs the listed AI apps that are missing, without asking. It does not connect them. The silent installer uses it; `help` does not list it. |
 | `cad2bambu register-mcp [--exe <path>]` | Registers the MCP server in the AI apps it detects. |
 | `cad2bambu build --script <file.py> --out <dir> [--name <name>] [--expected-size <X,Y,Z>] [--expected-bodies <N>] [--expected-fit <D,P>]... [--json]` | Runs a build123d/cad script, writes the PNG views and checks the bed. With the size in millimeters and the number of separate bodies you want, it also rejects a part that came out different. `--expected-fit 22.2,7` asks for a hole 22.2 mm in diameter and 7 mm deep that another part goes into; repeat it for each hole. It writes the result to `validation.json`. |
-| `cad2bambu convert --input <file.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--material <name>] [--json] [--no-notify]` | Packs the `.3mf` as a P2S project and slices it. It refuses a model whose `validation.json` says it did not pass. |
+| `cad2bambu convert --input <file.3mf> --out <dir> --colors <#RRGGBB,...> [--name <name>] [--layer-height <mm>] [--material <name>] [--strength <normal|strong>] [--json] [--no-notify]` | Packs the `.3mf` as a P2S project and slices it. It refuses a model whose `validation.json` says it did not pass. |
 | `cad2bambu filaments [N]` | Shows how many filaments you can load, or saves it (1 to 20) as `filament_slots` in `config.json`; 8 by default. A conversion that asks for more colors is delivered with a warning, and one with more than 20 is rejected. |
 | `cad2bambu mcp [--no-notify]` | Starts the stdio MCP server. |
 | `cad2bambu language [es\|en]` | Shows the active language and where it comes from. With `es` or `en`, saves that language in `config.json`. |
@@ -189,7 +189,9 @@ Colors are written as `#RRGGBB`, one per filament. Use one color for a single-co
 
 `--material` slices with the Bambu Studio profile of that material: Bambu PLA Basic, Bambu PLA Matte, Bambu PLA Silk+, Bambu PLA Tough+, Bambu PETG Basic, Bambu PETG HF, Bambu ABS, Bambu ASA, Bambu TPU for AMS, Bambu TPU 95A HF, Generic PLA, Generic PLA Silk, Generic PETG, Generic ABS, Generic ASA or Generic TPU. The whole part uses the same one. For another brand, use the one that starts with `Generic`. Without that option, it uses Bambu PLA Basic. Bambu TPU 95A HF and Generic TPU do not go through the AMS, so they only take one color.
 
-With a single AMS of 4 slots, run `cad2bambu filaments 4`.
+`--strength strong` reinforces a part that takes weight, knocks or screws: 6 walls and 25 % infill, the values of Bambu Studio's "Strength" profile. It takes longer and uses more filament. Without that option, the part has 2 walls and 15 % infill. From an AI app, say what the part is for.
+
+With a single AMS of 4 slots, run `cad2bambu filaments 4`. From an AI app you do not need to: before your first part in several colors it asks how many AMS units you have and saves the answer.
 
 ### MCP tools
 
@@ -198,7 +200,9 @@ When an AI app connects, it sees four tools:
 - `check_environment`: checks Windows, Bambu Studio and the P2S profile.
 - `build_parametric_model`: builds the model with cad, checks the bed and returns the four views as images, so the AI can see the part.
 - `convert_to_bambu_p2s`: packs an existing `.3mf` as the P2S project and slices it.
-- `design_and_convert_p2s`: builds and validates the script and, only if it passes and fits the 256 × 256 × 256 mm build volume, produces the project and the sliced file. If validation fails, it returns the findings without slicing. Both cases include the four views. The model and its `validation.json` are saved even if the model does not pass or the slicing fails.
+- `design_and_convert_p2s`: builds and validates the script and, only if it passes and fits the 256 × 256 × 256 mm build volume, produces the project and the sliced file. If validation fails, it returns the findings without slicing. Both cases include the four views. The model and its `validation.json` are saved before slicing, so they are not lost if the slicing fails or the app stops waiting.
+
+The two tools that build a model do not replace a part that is ready to print: a correction goes under another name, such as `box-v2`, and the earlier one stays as it was. The `build` command does replace it.
 
 The views are part of the answer to your AI app, so they go to its AI service like the rest of the chat. If they are too large for one answer, or a file cannot be read, the answer gives the path of each missing view.
 
@@ -210,9 +214,13 @@ The views are part of the answer to your AI app, so they go to its AI service li
 
 Bambu Studio puts supports under whatever cannot hold itself up. If the part has them, a warning says so: remove them carefully when the print is done.
 
+A long part tends to lift at the corners as it cools. If it rests on more than 200 mm diagonally (100 mm in ABS or ASA), cad2bambu adds a one-layer brim around it that holds it to the plate, and a warning says so: peel it off by hand once it cools down. TPU does not get one. If the brim does not fit on the plate, the part is sliced without it.
+
+The summary also says what to prepare for each material: close the door and the lid with ABS or ASA, dry PETG or TPU if the spool has been open for a while, and use the external holder with the TPU that does not go through the AMS.
+
 To change something, such as the infill or the position, open the `<name>.3mf` project, make the change and press **Slice plate**. To print with another material, ask for the part to be sliced with that one.
 
-Filaments are numbered in the order of your colors. Before you print, check that each AMS slot holds the color that goes to it.
+Filaments are numbered in the order of your colors, and the summary says which AMS slot to load each one in. If you have them in other slots, choose those in Bambu Studio when you send the print.
 
 ## Protection against incomplete parts
 
@@ -376,7 +384,7 @@ The installer and setup also set `CAD_TELEMETRY`, `CAD_UPDATE_CHECK` and `DO_NOT
 ## Known limits
 
 - **Scripts run with your Windows permissions.** The protection against incomplete parts catches mistakes; it does not contain a malicious script. Only run scripts you trust.
-- **One extruder per piece.** Each piece takes one filament, the one that matches its color. There are no colors per face. A piece without a matching color gets one by order, and cad2bambu warns about it.
+- **One extruder per piece.** Each piece takes one filament, the one that matches its color. There are no colors per face. If you ask for 2 or more colors, a piece with a color you did not ask for, or that the script gave no color to, is rejected. Only in a `.3mf` from elsewhere that stores no colors are they given out by order, with a warning.
 - **One plate only.** The pieces keep the position they have in the design, relative to each other. If the whole set starts above the bed, it is lowered to rest on it. So the whole design must fit on one P2S plate (256 × 256 × 256 mm). With 2 or more colors, the purge tower needs room too. If something does not fit, `build` rejects it and `convert` does not slice it. A `.3mf` from another source, without `validation.json`, is arranged by the slicer: it may turn it or lower it to the bed, and a warning says so.
 - **No printer connection.** cad2bambu does not send anything to the printer. It does not use LAN, MQTT, FTP, Bambu Cloud or MakerWorld. Sending the files to the printer is up to you.
 - **Only the P2S.** The profile is the Bambu Lab P2S with a 0.4 mm nozzle. Only Windows 10/11 x64 is supported.
@@ -390,8 +398,8 @@ Requirements: the Rust toolchain pinned in `rust-toolchain.toml`, and for the in
 
 - `cargo xtask check`: checks the repository rules (required files, dependency versions and comments), then runs `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
 - `cargo xtask dist`: runs `check`, then builds the release `cad2bambu.exe` and `cad2bambu-panel.exe` with the static C runtime into `dist\`, replacing local paths with fixed names, and writes `dist\THIRD_PARTY_LICENSES.txt`. It fails if a binary still needs `VCRUNTIME140.dll`, if it holds your user folder, user name or repository path, or if a linked crate ships no license text.
-- `cargo xtask installer`: runs `dist`, then the tests with the real `cad` and Bambu Studio, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.3.0-x64.exe`. `cargo xtask installer --fast` uses faster compression.
-- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.3.0-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
+- `cargo xtask installer`: runs `dist`, then the tests with the real `cad` and Bambu Studio, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.4.0-x64.exe`. `cargo xtask installer --fast` uses faster compression.
+- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.4.0-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
 
 `cargo xtask installer` needs these variables:
 

@@ -6,9 +6,9 @@
 
 Le escribes a Claude, ChatGPT/Codex o Antigravity algo como «hazme una caja con tapa», y cad2bambu te entrega el archivo listo para imprimir en la Bambu Lab P2S, de uno o de varios colores. No tienes que saber diseñar en 3D ni programar.
 
-[![Descargar para Windows](docs/assets/descargar.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.3.0/cad2bambu-setup-0.3.0-x64.exe)
+[![Descargar para Windows](docs/assets/descargar.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.4.0/cad2bambu-setup-0.4.0-x64.exe)
 
-Versión 0.3.0 · Windows 10 u 11 de 64 bits · unos 16 MB · gratis
+Versión 0.4.0 · Windows 10 u 11 de 64 bits · unos 16 MB · gratis
 
 ![Una caja azul y su tapa naranja sobre la placa de la impresora](docs/assets/box-with-lid.png)
 

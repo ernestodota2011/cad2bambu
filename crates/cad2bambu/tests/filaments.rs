@@ -151,10 +151,8 @@ fn convert_rejects_twenty_one_colors_before_looking_for_the_programs() {
     }
 }
 
-#[test]
-fn design_and_convert_rejects_twenty_one_colors_before_writing_or_building_the_model() {
-    let app = Installed::new();
-    let out_dir = app.root.path().join("salida");
+/// Una llamada a `design_and_convert_p2s` por el servidor de verdad. Devuelve el texto del error.
+fn design(app: &Installed, out_dir: &Path, colors: Value, loadable: Option<usize>) -> String {
     let mut server = app
         .command("es", &["mcp", "--no-notify"])
         .stdin(Stdio::piped())
@@ -163,18 +161,18 @@ fn design_and_convert_rejects_twenty_one_colors_before_writing_or_building_the_m
         .spawn()
         .unwrap();
     let mut stdin = server.stdin.take().unwrap();
-    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-        "name": "design_and_convert_p2s",
-        "arguments": {
-            "script_code": "print('no debe correr')",
-            "output_dir": out_dir,
-            "job_name": "pieza",
-            "expected_size_mm": [40, 31, 48],
-            "expected_bodies": 1,
-            "expected_fits": [],
-            "filament_colors": vec!["#4A6FA5"; 21],
-        },
-    }});
+    let mut arguments = json!({
+        "script_code": "print('no debe correr')",
+        "output_dir": out_dir,
+        "job_name": "pieza",
+        "expected_size_mm": [40, 31, 48],
+        "expected_bodies": 1,
+        "expected_fits": [],
+        "filament_colors": colors,
+    });
+    if let Some(count) = loadable {
+        arguments["loadable_filaments"] = json!(count);
+    }
     for message in [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18",
@@ -182,7 +180,10 @@ fn design_and_convert_rejects_twenty_one_colors_before_writing_or_building_the_m
             "clientInfo": {"name": "prueba", "version": "1"},
         }}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        call,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "design_and_convert_p2s",
+            "arguments": arguments,
+        }}),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
@@ -195,7 +196,32 @@ fn design_and_convert_rejects_twenty_one_colors_before_writing_or_building_the_m
     server.wait().unwrap();
 
     assert_eq!(reply["result"]["isError"], true, "{reply}");
-    let error = reply["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(error.contains("Pediste 21 colores"), "{error}");
     assert!(!out_dir.exists(), "ni el script se llegó a escribir");
+    let error = reply["result"]["content"][0]["text"].as_str().unwrap();
+    error.to_string()
+}
+
+#[test]
+fn design_and_convert_rejects_twenty_one_colors_before_writing_or_building_the_model() {
+    let app = Installed::new();
+    let out_dir = app.root.path().join("salida");
+    let error = design(&app, &out_dir, json!(vec!["#4A6FA5"; 21]), None);
+    assert!(error.contains("Pediste 21 colores"), "{error}");
+}
+
+#[test]
+fn how_many_filaments_fit_is_asked_before_building_and_only_once() {
+    let app = Installed::new();
+    let out_dir = app.root.path().join("salida");
+    let two = json!(["#4A6FA5", "#D9822B"]);
+    let error = design(&app, &out_dir, two.clone(), None);
+    assert!(error.contains("Pregúntale cuántos AMS tiene"), "{error}");
+    assert!(!app.config().exists(), "sin respuesta no se guarda nada");
+
+    // Ya contestado, lo siguiente que falta en esta copia son los programas.
+    for loadable in [Some(4), None] {
+        let error = design(&app, &out_dir, two.clone(), loadable);
+        assert!(error.starts_with("Toolchain incompleto"), "{error}");
+        assert_eq!(read_json(&app.config()), json!({"filament_slots": 4}));
+    }
 }

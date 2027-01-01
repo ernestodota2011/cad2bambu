@@ -233,6 +233,43 @@ impl JobLease {
         &self.layout
     }
 
+    /// Falla si la carpeta ya tiene una pieza lista para imprimir: construir otro modelo encima la
+    /// borraría, también cuando el nuevo sale mal.
+    pub fn require_undelivered(&self) -> Result<(), CoreError> {
+        if !self.layout.manifest_json.is_file() {
+            return Ok(());
+        }
+        Err(CoreError::new(
+            ErrorCode::InvalidInput,
+            tr!(
+                es: "'{}' ya tiene una pieza lista para imprimir en {} y no se reemplaza.",
+                en: "'{}' already has a part that is ready to print in {} and it is not replaced.",
+                self.layout.job_name,
+                self.layout.gcode_3mf.display(),
+            ),
+            tr!(
+                es: "Para una corrección usa job_name '{}'. Para laminar el mismo modelo con otros ajustes usa convert_to_bambu_p2s con {}.",
+                en: "For a correction use job_name '{}'. To slice the same model with other settings use convert_to_bambu_p2s with {}.",
+                self.next_version(),
+                self.layout.cad_3mf.display(),
+            ),
+        ))
+    }
+
+    /// `caja` → `caja-v2` → `caja-v3`: el primero que no existe en la misma carpeta de salida.
+    fn next_version(&self) -> String {
+        let name = &self.layout.job_name;
+        let (base, current) = name
+            .rsplit_once("-v")
+            .and_then(|(base, number)| Some((base, number.parse::<u32>().ok()?)))
+            .filter(|(base, _)| !base.is_empty())
+            .unwrap_or((name, 1));
+        (current.saturating_add(1)..)
+            .map(|number| format!("{base}-v{number}"))
+            .find(|next| !self.layout.dir.with_file_name(next).exists())
+            .unwrap_or_else(|| name.clone())
+    }
+
     /// La carpeta de preparación. La primera vez la crea y limpia lo que dejaron los trabajos muertos.
     pub(crate) fn start(&mut self) -> Result<&mut Stage, CoreError> {
         let stage = match self.stage.take() {
@@ -765,6 +802,21 @@ mod tests {
             assert_eq!(err.code, ErrorCode::InvalidInput, "{bad}");
         }
         assert!(validate_job_name(&"a".repeat(MAX_NAME_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn a_correction_takes_the_next_name_that_is_free() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("tapa-v2")).unwrap();
+        for (name, next) in [
+            ("caja", "caja-v2"),
+            ("caja-v2", "caja-v3"),
+            ("caja-vieja", "caja-vieja-v2"),
+            ("tapa", "tapa-v3"),
+        ] {
+            let job = JobLease::open(tmp.path(), name).unwrap();
+            assert_eq!(job.next_version(), next, "{name}");
+        }
     }
 
     #[test]

@@ -331,6 +331,37 @@ fn body_boxes(design: &[DesignBody]) -> Vec<[[f64; 3]; 2]> {
     boxes.collect()
 }
 
+/// Lo que el diseño ocupa en la placa.
+pub(crate) struct Footprint {
+    /// Ancho y fondo de todos los cuerpos juntos.
+    pub size: [f64; 2],
+    /// La diagonal de apoyo más larga de un solo cuerpo.
+    pub longest_contact: f64,
+}
+
+pub(crate) fn footprint(design: &[DesignBody]) -> Footprint {
+    let points: Vec<_> = design
+        .iter()
+        .map(|body| used_vertices(&body.mesh))
+        .collect();
+    let [low, high] = bounds(points.iter().flatten());
+    let diagonal = |points: &Vec<[f64; 3]>| {
+        let touching: Vec<_> = points
+            .iter()
+            .filter(|point| point[2] <= low[2] + TOLERANCE_MM)
+            .collect();
+        if touching.is_empty() {
+            return 0.0;
+        }
+        let [low, high] = bounds(touching);
+        (high[0] - low[0]).hypot(high[1] - low[1])
+    };
+    Footprint {
+        size: [high[0] - low[0], high[1] - low[1]],
+        longest_contact: points.iter().map(diagonal).fold(0.0, f64::max),
+    }
+}
+
 /// Comprueba en el G-code que el filamento de cada cuerpo se deposita dentro de la caja que ocupa en el
 /// diseño. Bambu Studio omite sin avisar una parte de la que no sale ninguna línea. Un cuerpo dentro
 /// de la caja de otro del mismo filamento queda fuera: se funden y el G-code no los distingue.

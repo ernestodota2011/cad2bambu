@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine;
@@ -8,8 +8,9 @@ use base64::prelude::BASE64_STANDARD as BASE64;
 use cad2bambu_core::{
     ConversionDeliverable, ConversionEngine, ConvertRequest, CoreError, ErrorCode as CoreErrorCode,
     ExpectedFit, JobLease, LocalConversionEngine, ModelBuildRequest, ModelValidationReport, Notice,
-    Notifier, PrinterSpec, ToolchainPaths, deliver_notice, slice_amount_text, tr, unless_cancelled,
-    validate_expected_geometry, validate_filament_colors, validate_job_name, validate_layer_height,
+    Notifier, PrinterSpec, Strength, ToolchainPaths, deliver_notice, filaments, handoff,
+    slice_amount_text, tr, unless_cancelled, validate_expected_geometry, validate_filament_colors,
+    validate_job_name, validate_layer_height,
 };
 use cad2bambu_setup::preflight::{
     PreflightConfig, PreflightReport, WindowsSystemProbe, run_preflight,
@@ -32,6 +33,24 @@ use serde_json::{Value, json};
 pub struct CheckEnvironmentParams {
     /// Optional cad2bambu installation folder where uv and cad are checked. Omit it to use the detected installation.
     pub target_install_dir: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum StrengthParam {
+    #[default]
+    Normal,
+    Strong,
+}
+
+impl From<StrengthParam> for Strength {
+    fn from(param: StrengthParam) -> Self {
+        match param {
+            StrengthParam::Normal => Self::Normal,
+            StrengthParam::Strong => Self::Strong,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -62,7 +81,7 @@ pub struct BuildParametricModelParams {
     pub script_code: Option<String>,
     /// Output folder. The .cad.3mf model and the PNG views are saved in <output_dir>/<job_name>/.
     pub output_dir: String,
-    /// Base name of the job: names its folder and its files. If the script builds several models, use the name of the one to deliver.
+    /// Base name of the job: names its folder and its files. If the script builds several models, use the name of the one to deliver. To correct a part that is already ready to print, use a new name, such as box-v2: a finished part is never replaced.
     pub job_name: String,
     /// Size of the finished part in millimeters as [x, y, z], with all its bodies together. Take it from what the person asked for and, for a side they did not give, from the size you planned before running the script. Never copy it from a result: it is how a part that lost geometry is detected.
     pub expected_size_mm: [f64; 3],
@@ -82,12 +101,18 @@ pub struct ConvertToBambuP2sParams {
     pub output_dir: String,
     /// Base name of the job: names its folder and its files.
     pub job_name: String,
-    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. Each part uses the filament of its own color; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
+    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. Each part uses the filament of its own color. With two or more colors, a part with a color that is not in this list is rejected. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
     pub filament_colors: Vec<String>,
     /// Optional layer height in millimeters, from 0.08 to 0.28 for the 0.4 mm nozzle. Defaults to 0.20.
     pub layer_height_mm: Option<f64>,
     /// Optional filament material, by its Bambu Studio name; one for the whole part. Ask the person which one they will print with. Defaults to Bambu PLA Basic. One of: Bambu PLA Basic, Bambu PLA Matte, Bambu PLA Silk+, Bambu PLA Tough+, Bambu PETG Basic, Bambu PETG HF, Bambu ABS, Bambu ASA, Bambu TPU for AMS, Bambu TPU 95A HF, Generic PLA, Generic PLA Silk, Generic PETG, Generic ABS, Generic ASA, Generic TPU. Use the Generic ones for other brands. Bambu TPU 95A HF and Generic TPU only take 1 color.
     pub material: Option<String>,
+    /// Optional. "strong" for a part that takes weight, knocks or screws (6 walls and 25 % infill; it takes more time and filament); "normal" for anything else, decorations included. Ask the person what the part is for if it is not clear. Defaults to normal.
+    #[serde(default)]
+    pub strength: StrengthParam,
+    /// How many filaments the person can have loaded at once: 4 for each AMS or AMS 2 Pro, 1 for each AMS HT, 1 with no AMS. Needed only the first time a part has two or more colors: ask the person how many AMS units they have. It is saved for the next parts; pass it again only if they change their equipment.
+    #[schemars(range(min = 1, max = 20))]
+    pub loadable_filaments: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -99,7 +124,7 @@ pub struct DesignAndConvertP2sParams {
     pub script_path: Option<String>,
     /// Output folder. The .cad.3mf, .png, .3mf and .gcode.3mf files are saved in <output_dir>/<job_name>/.
     pub output_dir: String,
-    /// Base name of the job: names its folder and its files. If the script builds several models, use the name of the one to deliver.
+    /// Base name of the job: names its folder and its files. If the script builds several models, use the name of the one to deliver. To correct a part that is already ready to print, use a new name, such as box-v2: a finished part is never replaced.
     pub job_name: String,
     /// Size of the finished part in millimeters as [x, y, z], with all its bodies together. Take it from what the person asked for and, for a side they did not give, from the size you planned before running the script. Never copy it from a result: it is how a part that lost geometry is detected.
     pub expected_size_mm: [f64; 3],
@@ -108,12 +133,18 @@ pub struct DesignAndConvertP2sParams {
     pub expected_bodies: usize,
     /// Every round hole that another part goes into (bearing, magnet, shaft, screw), one entry per hole, with its agreed diameter and depth. They are measured on the finished model, and one that does not match rejects it. Take them from what the person asked for, never from a result. Use [] only when nothing has to fit.
     pub expected_fits: Vec<ExpectedFitParams>,
-    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. Give each part of the script the color of its filament; parts without a matching color get one by order. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
+    /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. Give every part of the script the color of its filament: with two or more colors, a part with another color, or with none, is rejected. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
     pub filament_colors: Vec<String>,
     /// Optional layer height in millimeters, from 0.08 to 0.28 for the 0.4 mm nozzle. Defaults to 0.20.
     pub layer_height_mm: Option<f64>,
     /// Optional filament material, by its Bambu Studio name; one for the whole part. Ask the person which one they will print with. Defaults to Bambu PLA Basic. One of: Bambu PLA Basic, Bambu PLA Matte, Bambu PLA Silk+, Bambu PLA Tough+, Bambu PETG Basic, Bambu PETG HF, Bambu ABS, Bambu ASA, Bambu TPU for AMS, Bambu TPU 95A HF, Generic PLA, Generic PLA Silk, Generic PETG, Generic ABS, Generic ASA, Generic TPU. Use the Generic ones for other brands. Bambu TPU 95A HF and Generic TPU only take 1 color.
     pub material: Option<String>,
+    /// Optional. "strong" for a part that takes weight, knocks or screws (6 walls and 25 % infill; it takes more time and filament); "normal" for anything else, decorations included. Ask the person what the part is for if it is not clear. Defaults to normal.
+    #[serde(default)]
+    pub strength: StrengthParam,
+    /// How many filaments the person can have loaded at once: 4 for each AMS or AMS 2 Pro, 1 for each AMS HT, 1 with no AMS. Needed only the first time a part has two or more colors: ask the person how many AMS units they have. It is saved for the next parts; pass it again only if they change their equipment.
+    #[schemars(range(min = 1, max = 20))]
+    pub loadable_filaments: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +153,8 @@ struct EnvironmentCheckOutput {
     preflight: PreflightReport,
     toolchain: Option<ToolchainPaths>,
     toolchain_error: Option<String>,
+    /// `None` si nadie se lo ha preguntado a la persona.
+    loadable_filaments: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,7 +205,7 @@ impl Cad2BambuMcpServer {
                     es: "Diseñar, validar y convertir para Bambu Lab P2S",
                     en: "Design, validate and convert for the Bambu Lab P2S",
                 ),
-                "Full flow in one call: builds and validates the CAD script (script_code or script_path) and, only if it passes validation and fits the 256 x 256 x 256 mm build volume, creates the .3mf project and the .gcode.3mf for the Bambu Lab P2S in <output_dir>/<job_name>/. If validation fails, it returns the findings and the views without slicing, so the script can be fixed. The result includes the four views as images. Use it once the views of build_parametric_model show every part the person asked for. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
+                "Full flow in one call: builds and validates the CAD script (script_code or script_path) and, only if it passes validation and fits the 256 x 256 x 256 mm build volume, creates the .3mf project and the .gcode.3mf for the Bambu Lab P2S in <output_dir>/<job_name>/. If validation fails, it returns the findings and the views without slicing, so the script can be fixed. If the call is cut short while slicing, the model is already saved: continue with convert_to_bambu_p2s. The result includes the four views as images. Use it once the views of build_parametric_model show every part the person asked for. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
                 false,
             ),
         ]
@@ -459,6 +492,7 @@ async fn handle_check_environment(params: CheckEnvironmentParams) -> CallToolRes
         preflight,
         toolchain,
         toolchain_error,
+        loadable_filaments: filaments::known_slots(),
     };
     let summary = format_environment_summary(&payload);
     match serde_json::to_value(&payload) {
@@ -511,7 +545,7 @@ async fn handle_build_parametric_model<E: ConversionEngine>(
         }
     };
 
-    let mut job = match JobLease::open(&output_dir, &job_name) {
+    let mut job = match open_for_a_new_model(&output_dir, &job_name) {
         Ok(job) => job,
         Err(e) => return err_result(e.to_string(), None),
     };
@@ -594,6 +628,10 @@ async fn handle_convert_to_bambu_p2s<E: ConversionEngine>(
     if let Err(e) = validate_layer_height(params.layer_height_mm, printer.nozzle_mm) {
         return err_result(e.to_string(), None);
     }
+    let not_saved = match filaments::settle_slots(params.loadable_filaments, colors) {
+        Ok(not_saved) => not_saved,
+        Err(e) => return err_result(e.to_string(), None),
+    };
 
     let engine = match discover() {
         Ok(engine) => engine,
@@ -612,6 +650,7 @@ async fn handle_convert_to_bambu_p2s<E: ConversionEngine>(
         job_name: params.job_name.trim().to_string(),
         filament_colors: params.filament_colors,
         layer_height_mm: params.layer_height_mm,
+        strength: params.strength.into(),
         printer,
     };
 
@@ -628,7 +667,8 @@ async fn handle_convert_to_bambu_p2s<E: ConversionEngine>(
         return cancelled_result();
     };
     match converted {
-        Ok(deliverable) => {
+        Ok(mut deliverable) => {
+            deliverable.summary.warnings.extend(not_saved);
             deliver_notice(notifier, Notice::piece_ready(&req.job_name)).await;
             let summary = format_deliverable_summary(&deliverable);
             match serde_json::to_value(&deliverable) {
@@ -685,6 +725,10 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
     if let Err(e) = validate_layer_height(params.layer_height_mm, printer.nozzle_mm) {
         return err_result(e.to_string(), None);
     }
+    let not_saved = match filaments::settle_slots(params.loadable_filaments, colors) {
+        Ok(not_saved) => not_saved,
+        Err(e) => return err_result(e.to_string(), None),
+    };
 
     let output_dir = PathBuf::from(params.output_dir.trim());
     let job_name = params.job_name.trim().to_string();
@@ -705,7 +749,7 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
     };
 
     // Cubre desde aquí hasta que se leen las vistas.
-    let mut job = match JobLease::open(&output_dir, &job_name) {
+    let mut job = match open_for_a_new_model(&output_dir, &job_name) {
         Ok(job) => job,
         Err(e) => return err_result(e.to_string(), None),
     };
@@ -723,30 +767,46 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         expected_fits,
     };
 
+    let mut saved_model = None;
     let designed = async {
         let validation = engine.build_model(&mut job, &build_req).await?;
-        let converted = if validation.passed && validation.fits_bed {
-            let convert_req = ConvertRequest {
-                job_id: None,
-                source_3mf: validation.source_3mf.clone(),
-                output_dir,
-                job_name: job_name.clone(),
-                filament_colors: params.filament_colors,
-                layer_height_mm: params.layer_height_mm,
-                printer,
-            };
-            Some(engine.convert(&mut job, &convert_req).await)
-        } else {
-            None
-        };
-        // Si la conversión falla o no se intentó, el modelo y su veredicto se entregan igual.
-        match (job.publish().await, converted) {
-            (Ok(()), converted) => Ok((validation, converted)),
-            (Err(_), Some(Err(e))) | (Err(e), _) => Err(e),
+        // El modelo se entrega antes de laminar: si la app corta la llamada a la mitad, no hay que
+        // construirlo otra vez.
+        job.publish().await?;
+        if !validation.passed || !validation.fits_bed {
+            return Ok((validation, None));
         }
+        saved_model = Some(validation.source_3mf.clone());
+        let convert_req = ConvertRequest {
+            job_id: None,
+            source_3mf: validation.source_3mf.clone(),
+            output_dir,
+            job_name: job_name.clone(),
+            filament_colors: params.filament_colors,
+            layer_height_mm: params.layer_height_mm,
+            strength: params.strength.into(),
+            printer,
+        };
+        let converted = async {
+            let deliverable = engine.convert(&mut job, &convert_req).await?;
+            job.publish().await?;
+            Ok::<_, CoreError>(deliverable)
+        };
+        let converted = converted.await;
+        Ok::<_, CoreError>((validation, Some(converted)))
     };
     let Some(designed) = unless_cancelled(cancelled, designed).await else {
-        return cancelled_result();
+        return match saved_model {
+            Some(model) => err_result(
+                tr!(
+                    es: "Trabajo cancelado antes de terminar de laminar. El modelo ya está guardado: sigue con convert_to_bambu_p2s y source_3mf {}.",
+                    en: "Job cancelled before the slicing finished. The model is already saved: continue with convert_to_bambu_p2s and source_3mf {}.",
+                    model.display(),
+                ),
+                None,
+            ),
+            None => cancelled_result(),
+        };
     };
     let (validation, converted) = match designed {
         Ok(designed) => designed,
@@ -773,7 +833,8 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         return with_views(ok_result(msg, structured), &validation.snapshot_paths);
     };
     match converted {
-        Ok(deliverable) => {
+        Ok(mut deliverable) => {
+            deliverable.summary.warnings.extend(not_saved);
             deliver_notice(notifier, Notice::piece_ready(&job_name)).await;
             let summary = format!(
                 "{}\n\n{}",
@@ -798,14 +859,21 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         Err(e) => with_views(
             err_result(
                 tr!(
-                    es: "El modelo CAD pasó validación, pero falló la conversión P2S: {e}",
-                    en: "The CAD model passed validation, but the P2S conversion failed: {e}",
+                    es: "El modelo CAD pasó validación y está guardado, pero falló la conversión P2S: {e}",
+                    en: "The CAD model passed validation and is saved, but the P2S conversion failed: {e}",
                 ),
                 serde_json::to_value(&validation).ok(),
             ),
             &validation.snapshot_paths,
         ),
     }
+}
+
+/// Un modelo nuevo no va encima de una pieza que ya está lista para imprimir.
+fn open_for_a_new_model(output_dir: &Path, job_name: &str) -> Result<JobLease, CoreError> {
+    let job = JobLease::open(output_dir, job_name)?;
+    job.require_undelivered()?;
+    Ok(job)
 }
 
 enum Script {
@@ -946,6 +1014,16 @@ fn format_environment_summary(out: &EnvironmentCheckOutput) -> String {
         }
         _ => {}
     }
+    lines.push(match out.loadable_filaments {
+        Some(count) => tr!(
+            es: "Filamentos que puede cargar la persona: {count}",
+            en: "Filaments the person can load: {count}",
+        ),
+        None => tr!(
+            es: "Filamentos que puede cargar la persona: sin preguntar. Antes de una pieza de varios colores, pregúntale cuántos AMS tiene.",
+            en: "Filaments the person can load: not asked yet. Before a part with several colors, ask them how many AMS units they have.",
+        ),
+    });
     lines.join("\n")
 }
 
@@ -1034,13 +1112,14 @@ fn format_deliverable_summary(deliverable: &ConversionDeliverable) -> String {
     ];
     for fil in &s.filaments {
         lines.push(tr!(
-            es: "  - Filamento #{} ({}, {}): {} ({})",
-            en: "  - Filament #{} ({}, {}): {} ({})",
+            es: "  - Filamento #{} ({}, {}): {} ({}){}",
+            en: "  - Filament #{} ({}, {}): {} ({}){}",
             fil.filament_id,
             fil.filament_type,
             fil.hex_color,
             slice_amount_text(fil.used_grams, "g"),
             slice_amount_text(fil.used_meters, "m"),
+            handoff::slot_note(deliverable, fil.filament_id),
         ));
     }
     if !s.warnings.is_empty() {
@@ -1073,7 +1152,6 @@ mod tests {
     use rmcp::model::{NumberOrString, ProtocolVersion};
     use rmcp::service::{RoleServer, RunningService, serve_directly};
     use std::future::pending;
-    use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1263,6 +1341,7 @@ mod tests {
         conversions: Arc<AtomicUsize>,
         expected: Arc<Mutex<Vec<ExpectedGeometry>>>,
         filaments: Arc<Mutex<Vec<String>>>,
+        strengths: Arc<Mutex<Vec<Strength>>>,
         views: Vec<PathBuf>,
     }
 
@@ -1276,6 +1355,7 @@ mod tests {
                 conversions: Arc::default(),
                 expected: Arc::default(),
                 filaments: Arc::default(),
+                strengths: Arc::default(),
                 views: Vec::new(),
             }
         }
@@ -1337,6 +1417,7 @@ mod tests {
             self.conversions.fetch_add(1, Ordering::SeqCst);
             let filament = req.printer.filament_profile_name.clone();
             self.filaments.lock().unwrap().push(filament);
+            self.strengths.lock().unwrap().push(req.strength);
             match self.scenario {
                 Scenario::ConvertFails => return Err(fake_failure()),
                 Scenario::ConvertHangs => pending().await,
@@ -1402,6 +1483,8 @@ mod tests {
             filament_colors: colors.iter().map(|c| c.to_string()).collect(),
             layer_height_mm: None,
             material: None,
+            strength: StrengthParam::Normal,
+            loadable_filaments: None,
         }
     }
 
@@ -1417,6 +1500,8 @@ mod tests {
             filament_colors: vec!["#4A6FA5".into()],
             layer_height_mm: None,
             material: None,
+            strength: StrengthParam::Normal,
+            loadable_filaments: None,
         }
     }
 
@@ -1492,6 +1577,27 @@ mod tests {
             let builds = usize::from(used.is_some());
             assert_eq!(engine.builds.load(Ordering::SeqCst), builds);
         }
+    }
+
+    #[tokio::test]
+    async fn both_conversions_slice_with_the_strength_asked_for() {
+        let engine = FakeEngine::new(Scenario::Succeeds);
+        let quiet = || Arc::new(NoopNotifier);
+        for strength in [StrengthParam::Normal, StrengthParam::Strong] {
+            let convert = ConvertToBambuP2sParams {
+                strength,
+                ..convert_params(&["#4A6FA5"])
+            };
+            let design = DesignAndConvertP2sParams {
+                strength,
+                ..design_params()
+            };
+            handle_convert_to_bambu_p2s(convert, engine.discover(), quiet(), pending()).await;
+            handle_design_and_convert_p2s(design, engine.discover(), quiet(), pending()).await;
+        }
+        let [normal, strong] = [Strength::Normal, Strength::Strong];
+        let used = engine.strengths.lock().unwrap();
+        assert_eq!(*used, [normal, normal, strong, strong]);
     }
 
     #[tokio::test]
@@ -1971,7 +2077,7 @@ Hallazgos:
 - Listo para imprimir: p.gcode.3mf
 - Vista previa PNG: no generada
 - Tiempo estimado: 1h 01m 00s | Peso total: 12.50 g | Cambios de filamento: 4
-  - Filamento #1 (PLA, #4A6FA5): 12.50 g (4.20 m)
+  - Filamento #1 (PLA, #4A6FA5): 12.50 g (4.20 m), cárgalo en la ranura A1 del AMS
 Advertencias:
 - w",
             ),
@@ -1989,7 +2095,7 @@ Findings:
 - Ready to print: p.gcode.3mf
 - PNG preview: not generated
 - Estimated time: 1h 01m 00s | Total weight: 12.50 g | Filament changes: 4
-  - Filament #1 (PLA, #4A6FA5): 12.50 g (4.20 m)
+  - Filament #1 (PLA, #4A6FA5): 12.50 g (4.20 m), load it in AMS slot A1
 Warnings:
 - w",
             ),
@@ -2016,17 +2122,19 @@ Warnings:
     #[test]
     fn environment_summary_reads_entirely_in_the_chosen_language() {
         let install_dir = PathBuf::from("carpeta-que-no-existe");
-        for (language, status, tag, others) in [
+        for (language, status, tag, unasked, others) in [
             (
                 Language::Es,
                 "INCOMPLETO",
                 "- [FALTA] ",
+                "pregúntale cuántos AMS tiene",
                 ["READY", "MISSING", "Step: "],
             ),
             (
                 Language::En,
                 "INCOMPLETE",
                 "- [MISSING] ",
+                "ask them how many AMS units they have",
                 ["LISTO", "FALTA", "Paso: "],
             ),
         ] {
@@ -2040,7 +2148,9 @@ Warnings:
                 preflight: run_preflight(&WindowsSystemProbe::new(), &config),
                 toolchain: None,
                 toolchain_error: Some("x".into()),
+                loadable_filaments: None,
             });
+            assert!(text.contains(unasked), "{text}");
             let first = text.lines().next().unwrap();
             assert!(first.ends_with(status), "{first}");
             assert!(text.contains(tag), "{text}");
@@ -2158,6 +2268,46 @@ Warnings:
         drop(running);
     }
 
+    /// Solo una pieza lista para imprimir protege su carpeta; un modelo a medias se corrige encima.
+    #[tokio::test]
+    async fn a_new_model_never_replaces_a_part_that_is_ready_to_print() {
+        let _language = use_in_this_thread(Language::Es);
+        let output = tempfile::tempdir().unwrap();
+        let output_dir = output.path().display().to_string();
+        let job = output.path().join("pieza");
+        fs::create_dir_all(&job).unwrap();
+        fs::create_dir(output.path().join("pieza-v2")).unwrap();
+        fs::write(job.join("pieza.cad.3mf"), "modelo").unwrap();
+        for (is_delivered, builds) in [(false, 2), (true, 0)] {
+            if is_delivered {
+                fs::write(job.join("manifest.json"), "{}").unwrap();
+            }
+            let engine = FakeEngine::new(Scenario::ConvertFails);
+            let build = BuildParametricModelParams {
+                output_dir: output_dir.clone(),
+                ..build_params()
+            };
+            let design = DesignAndConvertP2sParams {
+                output_dir: output_dir.clone(),
+                ..design_params()
+            };
+            let quiet = Arc::new(NoopNotifier);
+            for result in [
+                handle_build_parametric_model(build, engine.discover(), pending()).await,
+                handle_design_and_convert_p2s(design, engine.discover(), quiet, pending()).await,
+            ] {
+                let text = summary_text(&result);
+                assert_eq!(text.contains("job_name 'pieza-v3'"), is_delivered, "{text}");
+                assert!(
+                    !is_delivered || text.contains("convert_to_bambu_p2s"),
+                    "{text}"
+                );
+            }
+            assert_eq!(engine.builds.load(Ordering::SeqCst), builds);
+            assert_eq!(job.join("manifest.json").is_file(), is_delivered);
+        }
+    }
+
     async fn within_limit(call: impl Future<Output = CallToolResult>) -> CallToolResult {
         tokio::time::timeout(std::time::Duration::from_secs(20), call)
             .await
@@ -2222,10 +2372,16 @@ Warnings:
                 ))
                 .await
             };
-            for result in [designed, other] {
+            for (is_design, result) in [(true, designed), (false, other)] {
                 assert_eq!(result.is_error, Some(true));
                 let text = summary_text(&result);
-                assert_eq!(text, "Trabajo cancelado. No se guardó nada.");
+                if is_design && scenario == Scenario::ConvertHangs {
+                    let model = Path::new(&output).join("pieza.cad.3mf");
+                    let goes_on = format!("convert_to_bambu_p2s y source_3mf {}.", model.display());
+                    assert!(text.ends_with(&goes_on), "{text}");
+                } else {
+                    assert_eq!(text, "Trabajo cancelado. No se guardó nada.");
+                }
             }
             assert!(!Path::new(&output).exists());
         }

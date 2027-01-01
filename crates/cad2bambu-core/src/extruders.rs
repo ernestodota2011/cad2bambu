@@ -12,9 +12,12 @@ pub struct ItemExtruders {
     filament_colors: Vec<String>,
     /// Piezas sin color, o con uno que no está en `filament_colors`, asignadas por orden.
     assigned_by_order: usize,
-    /// Las asignadas por orden que sí tienen color propio.
-    recolored: usize,
+    /// Las asignadas por orden que sí tienen color propio, por su posición.
+    unrequested: Vec<(usize, String)>,
 }
+
+/// El color que `cad` escribe en una pieza a la que el script no le da ninguno cuando otra sí lo tiene.
+const UNCOLORED_IN_CAD: &str = "#E7E7E7";
 
 impl ItemExtruders {
     pub fn for_item(&self, index: usize) -> usize {
@@ -29,13 +32,13 @@ impl ItemExtruders {
         let [only] = self.filament_colors.as_slice() else {
             return self.multicolor_warnings();
         };
-        if self.recolored == 0 || self.extruders.len() < 2 {
+        if self.unrequested.is_empty() || self.extruders.len() < 2 {
             return Vec::new();
         }
         vec![tr!(
             es: "Pediste un solo color: {} pieza(s) que tienen otro en el diseño se imprimirán en {only}.",
             en: "You asked for a single color: {} part(s) that have another one in the design will be printed in {only}.",
-            self.recolored,
+            self.unrequested.len(),
         )]
     }
 
@@ -43,16 +46,52 @@ impl ItemExtruders {
         let mut warnings = Vec::new();
         if self.assigned_by_order > 0 {
             warnings.push(tr!(
-                es: "{} pieza(s) no tienen ninguno de los colores que pediste y recibieron uno por orden: revisa los colores en Bambu Studio antes de imprimir.",
-                en: "{} part(s) have none of the colors you asked for and were given one by order: check the colors in Bambu Studio before printing.",
+                es: "{} pieza(s) no tienen color en el diseño y recibieron uno por orden: revisa los colores en Bambu Studio antes de imprimir.",
+                en: "{} part(s) have no color in the design and were given one by order: check the colors in Bambu Studio before printing.",
                 self.assigned_by_order,
             ));
         }
         warnings
     }
 
-    pub(crate) fn require_every_color(&self) -> Result<(), CoreError> {
+    /// Falla si un diseño de varios colores no lleva exactamente los pedidos. `names` son los de las
+    /// piezas, en su orden.
+    pub(crate) fn require_agreed_colors(&self, names: &[&str]) -> Result<(), CoreError> {
+        if self.filament_colors.len() >= 2 && !self.unrequested.is_empty() {
+            return Err(self.unrequested_colors(names));
+        }
         require_filaments_used(&self.filament_colors, &self.extruders)
+    }
+
+    fn unrequested_colors(&self, names: &[&str]) -> CoreError {
+        let parts: Vec<String> = self
+            .unrequested
+            .iter()
+            .map(|(at, color)| {
+                let name = names.get(*at).copied().unwrap_or_default();
+                if color.eq_ignore_ascii_case(UNCOLORED_IN_CAD) {
+                    tr!(
+                        es: "{name} ({color}, el que queda si el script no le da color)",
+                        en: "{name} ({color}, the one left when the script gives it no color)",
+                    )
+                } else {
+                    format!("{name} ({color})")
+                }
+            })
+            .collect();
+        CoreError::new(
+            ErrorCode::ValidationFailed,
+            tr!(
+                es: "Estas piezas tienen un color que no está entre los pedidos ({}): {}.",
+                en: "These parts have a color that is not among the ones asked for ({}): {}.",
+                self.filament_colors.join(", "),
+                parts.join(", "),
+            ),
+            tr!(
+                es: "Da a cada una, en el script, uno de los colores pedidos y vuelve a construir. Añade su color a la lista solo si la persona lo quiere.",
+                en: "Give each one, in the script, one of the colors asked for and build again. Add its color to the list only if the person wants it.",
+            ),
+        )
     }
 }
 
@@ -110,7 +149,7 @@ pub fn plan_item_extruders(
     }
 
     let mut assigned_by_order = 0;
-    let mut recolored = 0;
+    let mut unrequested = Vec::new();
     let extruders = item_colors
         .iter()
         .enumerate()
@@ -123,7 +162,7 @@ pub fn plan_item_extruders(
             matching.map_or_else(
                 || {
                     assigned_by_order += 1;
-                    recolored += usize::from(color.is_some());
+                    unrequested.extend(color.clone().map(|color| (index, color)));
                     by_order(index, filament_colors.len())
                 },
                 |filament| filament + 1,
@@ -134,7 +173,7 @@ pub fn plan_item_extruders(
         extruders,
         filament_colors: filament_colors.to_vec(),
         assigned_by_order,
-        recolored,
+        unrequested,
     })
 }
 
@@ -240,11 +279,11 @@ mod tests {
         for (case, items, colors, es, en) in [
             ("cada una con el suyo", &both, &two[..], vec![], vec![]),
             (
-                "ninguno de la pieza",
-                &format!("{blue}{orange}{bare}"),
+                "una sin color",
+                &format!("{blue}{bare}"),
                 &["#4A6FA5", "#FF0000"][..],
-                vec!["2 pieza(s) no tienen ninguno de los colores que pediste"],
-                vec!["2 part(s) have none of the colors you asked for"],
+                vec!["1 pieza(s) no tienen color en el diseño"],
+                vec!["1 part(s) have no color in the design"],
             ),
             (
                 "uno para varias",
@@ -280,15 +319,54 @@ mod tests {
     }
 
     #[test]
+    fn a_color_that_nobody_asked_for_is_rejected_with_the_name_of_its_part() {
+        let uncolored = MATERIALS.replace("#00FF00FF", "#E7E7E7FF");
+        let resources = format!(
+            r#"{uncolored}<object id="3" pid="1" pindex="0"/><object id="4" pid="1" pindex="1"/><object id="5" pid="1" pindex="2"/><object id="6"/>"#
+        );
+        let item = |id: &str| format!(r#"<item objectid="{id}"/>"#);
+        let all = ["3", "4", "5"].map(item).concat();
+        let names = ["cuerpo", "ojo", "base"];
+        let two = ["#4a6fa5", "#FF0000"];
+        for (language, message) in [
+            (
+                Language::Es,
+                "Estas piezas tienen un color que no está entre los pedidos (#4a6fa5, #FF0000): cuerpo (#D9822B), base (#E7E7E7, el que queda si el script no le da color).",
+            ),
+            (
+                Language::En,
+                "These parts have a color that is not among the ones asked for (#4a6fa5, #FF0000): cuerpo (#D9822B), base (#E7E7E7, the one left when the script gives it no color).",
+            ),
+        ] {
+            let _language = use_in_this_thread(language);
+            let err = plan(&resources, &all, &two)
+                .require_agreed_colors(&names)
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationFailed);
+            assert_eq!(err.message, message);
+        }
+        // Con un solo color todo se imprime en él, y una pieza sin color no dice otro distinto.
+        plan(&resources, &all, &["#FF0000"])
+            .require_agreed_colors(&names)
+            .unwrap();
+        let bare = [item("4"), item("6")].concat();
+        plan(&resources, &bare, &two)
+            .require_agreed_colors(&names)
+            .unwrap();
+    }
+
+    #[test]
     fn every_requested_color_must_be_on_a_part() {
         let resources = format!(
             r#"{MATERIALS}<object id="3" pid="1" pindex="0"/><object id="4" pid="1" pindex="1"/>"#
         );
         let items = r#"<item objectid="3"/><item objectid="4"/>"#;
         let two = ["#4a6fa5", "#D9822B"];
-        plan(&resources, items, &two).require_every_color().unwrap();
+        plan(&resources, items, &two)
+            .require_agreed_colors(&["a", "b"])
+            .unwrap();
         plan(&resources, items, &["#FF0000"])
-            .require_every_color()
+            .require_agreed_colors(&["a", "b"])
             .unwrap();
 
         let four = ["#4A6FA5", "#FF0000", "#D9822B", "#00FF00"];
@@ -304,7 +382,7 @@ mod tests {
             ),
         ] {
             let _language = use_in_this_thread(language);
-            let err = plan.require_every_color().unwrap_err();
+            let err = plan.require_agreed_colors(&["a", "b"]).unwrap_err();
             assert_eq!(err.code, ErrorCode::ValidationFailed);
             assert_eq!(err.message, message);
         }

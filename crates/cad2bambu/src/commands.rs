@@ -8,7 +8,7 @@ use cad2bambu_core::{
     CAD_FIRST_USE_MB, CadServerStop, ConversionDeliverable, ConversionEngine, ConvertRequest,
     CoreError, JobLease, Language, LocalConversionEngine, ModelBuildRequest, ModelValidationReport,
     Notice, Notifier, PrinterSpec, ToolchainPaths, cad_guard, config, deliver_notice, filaments,
-    guard_cad_job, is_cad_prepared, lang, prepare_cad, select_notifier, slice_amount_text,
+    guard_cad_job, handoff, is_cad_prepared, lang, prepare_cad, select_notifier, slice_amount_text,
     stop_owned_cad_server, tr, unless_cancelled, validate_filament_colors, validate_layer_height,
 };
 use cad2bambu_mcp::default_install_dir;
@@ -99,6 +99,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
             name,
             layer_height,
             material,
+            strength,
             json,
             no_notify,
         } => {
@@ -116,6 +117,7 @@ pub async fn execute(cmd: CliCommand) -> ExitCode {
                 output_dir: out,
                 filament_colors: colors,
                 layer_height_mm: layer_height,
+                strength,
                 printer,
             };
             let notifier = select_notifier(no_notify);
@@ -1189,13 +1191,14 @@ fn format_convert_deliverable(deliverable: &ConversionDeliverable) -> String {
     ));
     for fil in &s.filaments {
         lines.push(tr!(
-            es: "  Filamento #{} ({}, {}): {} ({})",
-            en: "  Filament #{} ({}, {}): {} ({})",
+            es: "  Filamento #{} ({}, {}): {} ({}){}",
+            en: "  Filament #{} ({}, {}): {} ({}){}",
             fil.filament_id,
             fil.filament_type,
             fil.hex_color,
             slice_amount_text(fil.used_grams, "g"),
             slice_amount_text(fil.used_meters, "m"),
+            handoff::slot_note(deliverable, fil.filament_id),
         ));
     }
     for warning in &s.warnings {
@@ -1227,7 +1230,7 @@ mod tests {
     use super::*;
     use crate::cli::parse_args;
     use cad2bambu_core::lang::use_in_this_thread;
-    use cad2bambu_core::{ErrorCode, NoticeKind, SliceSummary};
+    use cad2bambu_core::{ErrorCode, NoticeKind, SliceSummary, Strength};
     use cad2bambu_setup::cad_tool::cad_exe;
     use cad2bambu_setup::preflight::{CommandOutput, MockSystemProbe};
     use std::future::pending;
@@ -1352,6 +1355,7 @@ mod tests {
             job_name: "pieza".into(),
             filament_colors: vec![color.into()],
             layer_height_mm: None,
+            strength: Strength::Normal,
             printer: PrinterSpec::bambu_p2s_default(),
         };
         let succeeded = run_convert(move || Ok(engine), req, false, notifier, pending()).await;
@@ -1437,6 +1441,7 @@ mod tests {
             job_name: "pieza".into(),
             filament_colors: vec!["#4A6FA5".into()],
             layer_height_mm: None,
+            strength: Strength::Normal,
             printer: PrinterSpec::bambu_p2s_default(),
         };
         let notifier = Arc::new(RecordingNotifier::default());

@@ -67,6 +67,33 @@ impl PrinterSpec {
         Ok(spec)
     }
 
+    /// Lo que hay que preparar en la impresora para este material. El PLA no pide nada, y de la puerta
+    /// abierta ya avisa Bambu Studio.
+    pub(crate) fn tips(&self) -> Vec<String> {
+        let material = self.material();
+        let is = |kind: &str| material.contains(kind);
+        let mut tips = Vec::new();
+        if NOT_FOR_AMS.contains(&material) {
+            tips.push(tr!(
+                es: "{material} no pasa por el AMS: pon la bobina en el portabobinas exterior y elígela al enviar la impresión.",
+                en: "{material} does not go through the AMS: put the spool on the external holder and choose it when you send the print.",
+            ));
+        }
+        if is("ABS") || is("ASA") {
+            tips.push(tr!(
+                es: "Imprime con la puerta y la tapa cerradas: {material} necesita calor dentro de la impresora para que no se levante ni se abra entre capas.",
+                en: "Print with the door and the lid closed: {material} needs heat inside the printer so it does not lift or split between layers.",
+            ));
+        }
+        if is("PETG") || is("TPU") {
+            tips.push(tr!(
+                es: "{material} coge humedad del aire: si la bobina lleva tiempo abierta, sécala antes para que no salgan hilos ni burbujas.",
+                en: "{material} takes in moisture from the air: if the spool has been open for a while, dry it first to avoid strings and bubbles.",
+            ));
+        }
+        tips
+    }
+
     pub(crate) fn material(&self) -> &str {
         let profile = self.filament_profile_name.as_str();
         profile.split_once(" @").map_or(profile, |(name, _)| name)
@@ -103,6 +130,25 @@ mod tests {
             assert!(PrinterSpec::bambu_p2s(Some(name), 1).is_ok(), "{name}");
             let err = PrinterSpec::bambu_p2s(Some(name), 2).unwrap_err();
             assert!(err.remedy.contains("Bambu TPU for AMS"), "{err}");
+        }
+    }
+
+    #[test]
+    fn each_material_says_only_what_it_needs() {
+        let _language = use_in_this_thread(Language::En);
+        for (name, needs) in [
+            ("Bambu PLA Basic", &[][..]),
+            ("Generic PETG", &["dry it first"]),
+            ("Bambu ABS", &["door and the lid closed"]),
+            ("Generic ASA", &["door and the lid closed"]),
+            ("Bambu TPU for AMS", &["dry it first"]),
+            ("Generic TPU", &["external holder", "dry it first"]),
+        ] {
+            let tips = PrinterSpec::bambu_p2s(Some(name), 1).unwrap().tips();
+            assert_eq!(tips.len(), needs.len(), "{name}: {tips:?}");
+            for (tip, need) in tips.iter().zip(needs) {
+                assert!(tip.contains(need) && tip.contains(name), "{tip}");
+            }
         }
     }
 }

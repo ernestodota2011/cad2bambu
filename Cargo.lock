@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "cad2bambu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cad2bambu-core",
  "cad2bambu-mcp",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "cad2bambu-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "minisign",
  "minisign-verify",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "cad2bambu-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "cad2bambu-core",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "cad2bambu-panel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "cad2bambu-core",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "cad2bambu-setup"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cad2bambu-core",
  "serde",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "yoke"

@@ -1,6 +1,7 @@
 //! Lo que `cad threemf dfm --json` encuentra, dicho en el idioma elegido y con qué hacer.
 
 use crate::cad_cli::{CadOutput, cad_failed};
+use crate::overlap::Overlap;
 use crate::placement::ColorZone;
 use crate::profiles::format_dim;
 use crate::{CoreError, tr};
@@ -24,6 +25,7 @@ pub(crate) struct Design {
     pub zones: Vec<ColorZone>,
     /// Tiene los cuerpos que se dijo antes de construirlo.
     pub has_expected_bodies: bool,
+    pub overlap: Overlap,
 }
 
 impl Design {
@@ -63,7 +65,19 @@ impl Design {
                 && at.is_some_and(|at| self.zones_touch_at(at))
         };
         let mut kept = Vec::new();
+        let mut overlap_is_said = false;
         for finding in findings {
+            // `cad` confunde a menudo el contacto con un solape, y con otro código dice algo distinto.
+            if finding["code"] == "bodies_intersect" && self.overlap != Overlap::Unknown {
+                if let (Overlap::At([x, y, z]), false) = (&self.overlap, overlap_is_said) {
+                    let mut one = finding.clone();
+                    one["message"] = "".into();
+                    one["location"] = format!("{x}, {y}, {z}").into();
+                    kept.push(one);
+                    overlap_is_said = true;
+                }
+                continue;
+            }
             match code(finding).as_str() {
                 "several_solids" if self.has_expected_bodies => {}
                 "clearance" => {
@@ -321,8 +335,8 @@ fn explain(group: &Group) -> Option<String> {
             en: "Knife edge{at}: its tip is thinner than {l} mm and will come out rounded. Flatten it if you need the exact size.",
         ),
         "warp_length" => tr!(
-            es: "Pieza larga{at}: mide {v} mm y por encima de {l} mm las esquinas pueden despegarse. Bambu Studio le agrega un borde de adherencia si lo ve necesario; si aun así se despegan, divídela.",
-            en: "Long part{at}: it measures {v} mm and above {l} mm its corners may lift. Bambu Studio adds a brim if it finds it necessary; if they still lift, split it.",
+            es: "Pieza larga{at}: mide {v} mm y por encima de {l} mm las esquinas pueden despegarse. Si pasa, divídela.",
+            en: "Long part{at}: it measures {v} mm and above {l} mm its corners may lift. If they do, split it.",
         ),
         _ => return None,
     })
@@ -424,6 +438,7 @@ mod tests {
                 zone("#D9822B", 4.3, 6.0),
             ],
             has_expected_bodies: true,
+            overlap: Overlap::Unknown,
         }
     }
 
@@ -460,6 +475,39 @@ mod tests {
         // Si el resumen no trae todos los casos, no se puede descartar.
         findings[3]["message"] = "2 more of the same (measurements.rules lists every one)".into();
         assert_eq!(report_of(&zones(), 0, findings).1.len(), 1);
+    }
+
+    #[test]
+    fn color_zones_are_said_to_overlap_only_where_they_do() {
+        let _language = use_in_this_thread(Language::Es);
+        // Respuesta real de cad 0.11.30 a dos cajas que solo se tocan.
+        let pair = json!({"severity": "warning", "code": "bodies_intersect", "message": "body 1 and body 2 pass through each other: a slicer may join them or fill the overlap twice", "location": "0, 0, 4", "hint": "join them into one body (a union), or move them apart"});
+        let more = json!({"severity": "warning", "code": "bodies_intersect", "message": "13 more pairs pass through each other (measurements.clearances lists every one)", "location": "clearances", "hint": null});
+        let doubled = json!({"severity": "warning", "code": "mesh_overlap", "message": "faces lie on faces 0.01 mm apart", "location": "1, 2, 3"});
+        let findings = json!([pair, pair, more]);
+        let with = |overlap| Design { overlap, ..zones() };
+
+        assert_eq!(
+            report_of(&with(Overlap::Nowhere), 0, findings.clone()).1,
+            [""; 0]
+        );
+        let found = report_of(&with(Overlap::At([1.5, 2.0, 3.25])), 0, findings.clone()).1;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("(cerca de X 1.5, Y 2, Z 3.25 mm)"),
+            "{found:?}"
+        );
+
+        // Sin una respuesta propia, o por otra causa, vale lo que diga cad.
+        for (overlap, findings) in [
+            (Overlap::Unknown, findings.clone()),
+            (Overlap::Nowhere, json!([doubled])),
+        ] {
+            assert_eq!(report_of(&with(overlap), 0, findings).1.len(), 1);
+        }
+        let mut one_color = with(Overlap::Nowhere);
+        one_color.zones.truncate(1);
+        assert_eq!(report_of(&one_color, 0, findings).1.len(), 1);
     }
 
     #[test]

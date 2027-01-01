@@ -7,6 +7,7 @@ use crate::fits::fit_findings;
 use crate::job::{EXTRA_VIEWS, JobLease, absolute, is_same_file};
 use crate::manifest::relative_name;
 use crate::mesh::count_bodies;
+use crate::overlap::find_overlap;
 use crate::placement::read_color_zones;
 use crate::profiles::format_dim;
 use crate::threemf::io_err;
@@ -370,6 +371,7 @@ async fn build_with_server(
     let design = dfm::Design {
         zones: read_color_zones(&staged_3mf)?,
         has_expected_bodies: req.expected_bodies == Some(geom.body_count),
+        overlap: find_overlap(&read_placed_meshes(&staged_3mf)?),
     };
     let (dfm_passed, dfm_findings) = dfm::read_report(&dfm, &design)?;
     let mut findings = geom.findings;
@@ -862,6 +864,16 @@ pub(crate) fn read_placed_items(threemf_path: &Path) -> Result<Vec<PlacedItem>, 
         })
     });
     items.collect()
+}
+
+/// Todas las mallas, cada una donde la pone el script.
+fn read_placed_meshes(threemf_path: &Path) -> Result<Vec<PlacedMesh>, CoreError> {
+    let items = read_placed_items(threemf_path)?;
+    let meshes = items.iter().flat_map(|item| {
+        let placed = item.meshes.iter();
+        placed.map(|(_, mesh)| mesh.moved(&item.transform))
+    });
+    Ok(meshes.collect())
 }
 
 /// Recibe cada malla con su transformación y la escala de su modelo.
@@ -2183,6 +2195,57 @@ def spinner():
 if __name__ == "__main__":
     spinner()
 "##;
+
+    /// Una marca de otro color en la base, con el hueco para ella o sin él.
+    const INLAY: &str = r##"import build123d as bd
+from cad import model
+
+
+@model
+def marca():
+    mark = bd.Pos(0, 0, 3) * bd.Box(6, 6, 2)
+    base = bd.Pos(0, 0, 2) * bd.Box(20, 20, 4)POCKET
+    base.label, base.color = "base", bd.Color("#1F4E79")
+    mark.label, mark.color = "marca", bd.Color("#FFFFFF")
+    return bd.Compound(children=[base, mark])
+
+
+if __name__ == "__main__":
+    marca()
+"##;
+
+    /// Uso: `CAD2BAMBU_CAD_EXE=<cad.exe>` y `--ignored`. Arranca y apaga el servidor de cad del usuario.
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real y tarda alrededor de un minuto"]
+    async fn a_real_mark_of_another_color_is_said_to_overlap_only_when_it_does() {
+        let _language = use_in_this_thread(Language::Es);
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = TempDir::new().unwrap();
+        let session = CadServerSession::open(&toolchain).await.unwrap();
+        let pocket = " - bd.Pos(0, 0, 3) * bd.Box(6, 6, 2)";
+        for (name, pocket, overlaps) in [("con_hueco", pocket, false), ("sin_hueco", "", true)] {
+            let script = root.path().join(format!("{name}.py"));
+            fs::write(&script, INLAY.replace("POCKET", pocket)).unwrap();
+            let req = ModelBuildRequest {
+                job_name: name.into(),
+                expected_size_mm: Some([20.0, 20.0, 4.0]),
+                expected_bodies: Some(2),
+                ..request(&script, root.path())
+            };
+            let mut job = JobLease::open(&req.output_dir, &req.job_name).unwrap();
+            let report = build_with_server(&toolchain, &mut job, &script, &req, session.watch())
+                .await
+                .unwrap();
+            assert!(report.passed, "{name}: {report:?}");
+            let said = |finding: &String| finding.contains("se atraviesan");
+            assert_eq!(
+                report.findings.iter().any(said),
+                overlaps,
+                "{name}: {report:?}"
+            );
+        }
+        session.close().await.unwrap();
+    }
 
     /// Uso: `CAD2BAMBU_CAD_EXE=<cad.exe>` y `--ignored`. Arranca y apaga el servidor de cad del usuario.
     #[tokio::test]
