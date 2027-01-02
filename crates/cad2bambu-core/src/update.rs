@@ -14,6 +14,7 @@ use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fmt};
 use tokio::sync::{Mutex, Notify};
@@ -229,7 +230,16 @@ pub struct Updates {
     key: String,
     searching: Mutex<()>,
     downloading: Mutex<()>,
-    cancelled: Notify,
+}
+
+/// Cancela una sola descarga, también si se pide antes de que empiece.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Notify>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.notify_one();
+    }
 }
 
 impl Updates {
@@ -244,7 +254,6 @@ impl Updates {
             key: PUBLIC_KEY.into(),
             searching: Mutex::new(()),
             downloading: Mutex::new(()),
-            cancelled: Notify::new(),
         }
     }
 
@@ -281,6 +290,7 @@ impl Updates {
     /// canceló.
     pub async fn download(
         &self,
+        cancel: &Cancel,
         free_bytes: impl FnOnce(&Path) -> Result<u64, String> + Send + 'static,
     ) -> Result<bool, CoreError> {
         let Ok(_only_one) = self.downloading.try_lock() else {
@@ -288,18 +298,15 @@ impl Updates {
         };
         let partial = self.temporary("part");
         let result = tokio::select! {
+            biased;
+            () = cancel.0.notified() => Ok(false),
             done = self.fetch_installer(&partial, free_bytes) => done.map(|()| true),
-            () = self.cancelled.notified() => Ok(false),
         };
         let _ = fs::remove_file(self.temporary("minisig"));
         if !matches!(result, Ok(true)) {
             let _ = fs::remove_file(&partial);
         }
         result
-    }
-
-    pub fn cancel(&self) {
-        self.cancelled.notify_waiters();
     }
 
     /// Cuánto lleva la descarga en curso, de 0 a 100.
@@ -1022,7 +1029,7 @@ mod tests {
             let updates = updates(&dir, &address);
             assert_eq!(found(&updates, true).await, None, "{tag}");
             assert!(updates.page().ends_with("/releases"));
-            assert!(updates.download(plenty).await.is_err());
+            assert!(updates.download(&Cancel::default(), plenty).await.is_err());
             assert!(updates.install().is_err());
         }
         for refused in [http("404 Not Found", 0, b""), http("200 OK", 2, b"{}")] {
@@ -1068,7 +1075,7 @@ mod tests {
         assert_eq!(files(&updates), [SETUP]);
 
         for _ in 0..2 {
-            assert!(updates.download(plenty).await.unwrap());
+            assert!(updates.download(&Cancel::default(), plenty).await.unwrap());
             updates.clean();
             assert_eq!(files(&updates), [SETUP, SIGNATURE]);
             assert_eq!(fs::read(updates.folder.join(SETUP)).unwrap(), content);
@@ -1107,7 +1114,10 @@ mod tests {
             let (address, _) = serve(vec![signature, (reply, stays_open)]);
             let updates = updates(&dir, &address);
             offer(&updates, content);
-            let err = updates.download(plenty).await.unwrap_err();
+            let err = updates
+                .download(&Cancel::default(), plenty)
+                .await
+                .unwrap_err();
             assert!(err.message.contains(why), "{err}");
             assert_eq!(files(&updates), Vec::<String>::new(), "{why}");
         }
@@ -1115,10 +1125,18 @@ mod tests {
         let (address, requests) = serve(vec![page(&signature_of(content)), page(content)]);
         let updates = updates(&dir, &address);
         let little = |_: &Path| Ok(INSTALL_ROOM_BYTES);
-        let err = updates.download(little).await.unwrap_err();
+        let err = updates
+            .download(&Cancel::default(), little)
+            .await
+            .unwrap_err();
         assert!(err.message.contains("no room"), "{err}");
         assert!(requests.lock().unwrap().is_empty());
-        assert!(updates.download(|_: &Path| Err("?".into())).await.unwrap());
+        assert!(
+            updates
+                .download(&Cancel::default(), |_: &Path| Err("?".into()))
+                .await
+                .unwrap()
+        );
     }
 
     /// Lo que podría publicar quien controle la cuenta de GitHub: el tamaño y la huella son siempre los
@@ -1160,7 +1178,7 @@ mod tests {
             if let Some(signature) = signature {
                 fs::write(updates.folder.join(SIGNATURE), signature).unwrap();
             }
-            assert!(updates.download(plenty).await.unwrap());
+            assert!(updates.download(&Cancel::default(), plenty).await.unwrap());
             assert_eq!(requests.lock().unwrap().len(), 2);
             assert!(updates.check_installer().is_ok());
         }
@@ -1180,7 +1198,8 @@ mod tests {
             }
             let _ = fs::remove_file(updates.temporary("minisig"));
         };
-        let (done, ()) = tokio::join!(updates.download(plenty), other_window);
+        let this_window = Cancel::default();
+        let (done, ()) = tokio::join!(updates.download(&this_window, plenty), other_window);
         assert!(done.unwrap());
         assert!(updates.check_installer().is_ok());
     }
@@ -1193,7 +1212,7 @@ mod tests {
             let (address, _) = serve(vec![page(&signature), page(content)]);
             let updates = updates(&dir, &address);
             offer(&updates, content);
-            let done = updates.download(plenty).await;
+            let done = updates.download(&Cancel::default(), plenty).await;
             assert!(
                 done.is_err_and(|err| err.message.contains("signature")),
                 "{what}"
@@ -1205,7 +1224,7 @@ mod tests {
             let (address, requests) = serve(vec![reply, page(content)]);
             let updates = updates(&dir, &address);
             offer(&updates, content);
-            assert!(updates.download(plenty).await.is_err());
+            assert!(updates.download(&Cancel::default(), plenty).await.is_err());
             assert_eq!(files(&updates), Vec::<String>::new());
             assert_eq!(requests.lock().unwrap().len(), 1);
         }
@@ -1266,22 +1285,41 @@ mod tests {
         let (address, _) = serve(vec![page(&signature_of(&content)), (half, true)]);
         let updates = updates(&dir, &address);
         offer(&updates, &content);
+        let cancelled = Cancel::default();
         let cancel = async {
             while updates.progress() == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             assert!(updates.progress() <= 50);
             assert!(
-                !updates.download(plenty).await.unwrap(),
+                !updates.download(&Cancel::default(), plenty).await.unwrap(),
                 "ya hay una en curso"
             );
-            updates.cancel();
+            cancelled.cancel();
         };
-        let both = async { tokio::join!(updates.download(plenty), cancel) };
+        let both = async { tokio::join!(updates.download(&cancelled, plenty), cancel) };
         let ended = tokio::time::timeout(Duration::from_secs(60), both).await;
         assert!(!ended.unwrap().0.unwrap());
         // Si curl siguiera abierto, Windows no dejaría borrar el archivo.
         assert_eq!(files(&updates), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_the_download_starts_stops_only_that_one() {
+        let dir = TempDir::new().unwrap();
+        let content = b"instalador";
+        let answers = vec![
+            page(&signature_of(content)),
+            (http("200 OK", content.len(), content), false),
+        ];
+        let (address, _) = serve(answers);
+        let updates = updates(&dir, &address);
+        offer(&updates, content);
+        let early = Cancel::default();
+        early.cancel();
+        assert!(!updates.download(&early, plenty).await.unwrap());
+        assert_eq!(files(&updates), Vec::<String>::new());
+        assert!(updates.download(&Cancel::default(), plenty).await.unwrap());
     }
 
     #[tokio::test]

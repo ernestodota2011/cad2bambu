@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cad2bambu_core::history::{RecentPiece, recent_pieces};
 use cad2bambu_core::settings::{self, Theme};
-use cad2bambu_core::update::{Outcome, Updates};
+use cad2bambu_core::update::{Cancel, Outcome, Updates};
 use cad2bambu_core::{CoreError, ErrorCode, Language, config, filaments, lang, tr};
 use cad2bambu_mcp::default_install_dir;
 use cad2bambu_setup::connections::{
@@ -227,9 +227,9 @@ pub fn open_help() -> Answer<()> {
 }
 
 /// `false` si la persona la canceló.
-pub async fn download_update(updates: &Updates) -> Answer<bool> {
+pub async fn download_update(updates: &Updates, cancel: &Cancel) -> Answer<bool> {
     let free_bytes = |folder: &Path| WindowsSystemProbe::new().free_disk_bytes(folder);
-    updates.download(free_bytes).await
+    updates.download(cancel, free_bytes).await
 }
 
 /// El instalador no puede cambiar los archivos de una ventana abierta: ella se cierra y él la reabre.

@@ -167,6 +167,7 @@ fn write_licenses(workspace: &metadata::Metadata) -> Outcome {
 }
 
 fn build_installer(options: &[&str]) -> Outcome {
+    installer::discard_previous(Path::new("dist/installer"), env!("CARGO_PKG_VERSION"))?;
     let env = |name: &str| env::var(name).ok();
     let sources = installer::sources(&env)?;
     let iscc = installer::find_iscc(&env, &|path: &Path| path.is_file())?;
@@ -208,7 +209,7 @@ fn sign() -> Outcome {
     let var = |name: &str| env::var(name).map_err(|e| format!("{name}: {e}"));
     let minisign = var("CAD2BAMBU_MINISIGN_EXE")?;
     let private = var("CAD2BAMBU_SIGNING_KEY")?;
-    let name = format!("cad2bambu-setup-{}-x64.exe", env!("CARGO_PKG_VERSION"));
+    let name = installer::setup_name(env!("CARGO_PKG_VERSION"));
     let setup = format!("dist/installer/{name}");
     output(
         &minisign,

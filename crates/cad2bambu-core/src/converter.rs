@@ -14,6 +14,7 @@ use crate::profiles::{
     BambuIds, FlattenedBambuProfiles, flatten_bambu_profiles, format_dim, read_bambu_ids,
     read_json_map, validate_filament_colors, write_json_map,
 };
+use crate::progress::{self, Step};
 use crate::slicer::{self, SlicerError};
 use crate::threemf::{
     MODEL_SETTINGS_ENTRY, PROJECT_SETTINGS_ENTRY, ROOT_MODEL_ENTRY, atomic_copy, invalid_xml,
@@ -336,6 +337,7 @@ impl Attempt<'_> {
         fs::create_dir_all(dir).map_err(io_err)?;
         let is_multicolor = self.req.filament_colors.len() >= 2;
         let project_name = relative_name(&self.layout.project_3mf);
+        progress::enter(Step::Placing);
         let raw_project = run_slicer(
             &self.toolchain.bambu_studio_exe,
             &[
@@ -393,6 +395,7 @@ impl Attempt<'_> {
         allow_supports(&placed, &project, changed.to_vec(), &extra)?;
         require_single_plate(&project)?;
         require_design_on_bed(self.design, &project, &project_name, &self.req.printer)?;
+        progress::enter(Step::Slicing);
         let sliced = run_slicer(
             &self.toolchain.bambu_studio_exe,
             &["--slice".into(), "0".into()],

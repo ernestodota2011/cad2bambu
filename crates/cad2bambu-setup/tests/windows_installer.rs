@@ -490,7 +490,7 @@ fn a_running_job_stops_the_update_and_the_uninstall_before_any_change() {
     let (files, values) = (pc.installed_files(), pc.values());
 
     let state = pc.path("home/cad2bambu");
-    fs::create_dir(&state).unwrap();
+    fs::create_dir_all(&state).unwrap();
     fs::write(state.join("cad-server.owned"), "").unwrap();
     let users = File::create(state.join("cad-server.users")).unwrap();
     users.lock_shared().unwrap();

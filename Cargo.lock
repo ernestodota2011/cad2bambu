@@ -535,7 +535,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cad2bambu"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cad2bambu-core",
  "cad2bambu-mcp",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "cad2bambu-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "minisign",
  "minisign-verify",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "cad2bambu-mcp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "base64",
  "cad2bambu-core",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "cad2bambu-panel"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cad2bambu-core",
  "cad2bambu-mcp",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "cad2bambu-setup"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cad2bambu-core",
  "serde",
@@ -6090,7 +6090,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.6.2"
+version = "0.6.3"
 
 [[package]]
 name = "y4m"

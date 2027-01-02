@@ -115,8 +115,20 @@ fn prepare(
     env: Vec<(&'static str, OsString)>,
 ) -> Command {
     let mut command = Command::new(&toolchain.cad_exe);
+    // La pieza puede guardarse dentro de una carpeta descargada. `cad run` busca hacia arriba un
+    // `pyproject.toml` y lo instala, y con eso ejecuta código que nadie pidió; un `uv.toml` cambia de
+    // dónde se descargan los paquetes.
+    match args {
+        ["run", rest @ ..] => command.args(["run", "--no-project"]).args(rest),
+        _ => command.args(args),
+    };
+    // Solo ahí: con esta variable `cad` prepara otro entorno, que es un minuto más en la primera pieza.
+    let configures_uv =
+        |dir: &Path| dir.join("uv.toml").exists() || dir.join("pyproject.toml").exists();
+    if cwd.ancestors().any(configures_uv) {
+        command.env("UV_NO_CONFIG", "1");
+    }
     command
-        .args(args)
         .current_dir(cwd)
         .env("DO_NOT_TRACK", "1")
         .env("CAD_TELEMETRY", "0")

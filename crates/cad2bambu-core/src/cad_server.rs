@@ -504,12 +504,15 @@ fn try_gate(gate: &File, path: &Path) -> Result<bool, CoreError> {
     }
 }
 
-/// `None` si otro proceso no suelta el candado a tiempo.
 fn lock_gate_within(dir: &Path, timeout: Duration) -> Result<Option<File>, CoreError> {
-    let path = dir.join(GATE_FILE);
-    let gate = open_lock_file(&path)?;
+    lock_within(&dir.join(GATE_FILE), timeout)
+}
+
+/// `None` si otro proceso no suelta el candado a tiempo.
+pub(crate) fn lock_within(path: &Path, timeout: Duration) -> Result<Option<File>, CoreError> {
+    let gate = open_lock_file(path)?;
     let started = Instant::now();
-    while !try_gate(&gate, &path)? {
+    while !try_gate(&gate, path)? {
         if started.elapsed() > timeout {
             return Ok(None);
         }
@@ -643,9 +646,9 @@ pub(crate) mod tests {
         if \"%1 %2\"==\"server start\" if exist \"%~dp0late\" move /y \"%~dp0late\" \"%~dp0on\" >nul & echo the cad server is already running & exit /b 0\r\n\
         if \"%1 %2\"==\"server start\" (echo {\"pid\": 41}>\"%~dp0on\" & echo started the cad server) & exit /b 0\r\n\
         if \"%1 %2\"==\"server stop\" (del \"%~dp0on\" & echo stopped) & exit /b 0\r\n\
-        if \"%~nx2\"==\"cad_measure.py\" if exist \"%~dp0measures.json\" copy /y \"%~dp0measures.json\" \"%~4\" >nul & exit /b 0\r\n\
-        if \"%~nx2\"==\"cad_measure.py\" (echo {\"features\": []}>\"%~4\") & exit /b 0\r\n\
-        if \"%~nx2\"==\"cad2bambu.py\" copy /y \"%~dp0logo.answer\" \"%~4\" >nul & exit /b 0\r\n\
+        if \"%2 %~nx3\"==\"--no-project cad_measure.py\" if exist \"%~dp0measures.json\" copy /y \"%~dp0measures.json\" \"%~5\" >nul & exit /b 0\r\n\
+        if \"%2 %~nx3\"==\"--no-project cad_measure.py\" (echo {\"features\": []}>\"%~5\") & exit /b 0\r\n\
+        if \"%2 %~nx3\"==\"--no-project cad2bambu.py\" copy /y \"%~dp0logo.answer\" \"%~5\" >nul & exit /b 0\r\n\
         if \"%1\"==\"run\" if exist \"%~dp0watch.jsonl\" for /f \"delims=;\" %%p in (\"%PYTHONPATH%\") do copy /y \"%~dp0watch.jsonl\" \"%%p\\77.jsonl\" >nul\r\n\
         if \"%1\"==\"run\" if exist \"%~dp0writes\" copy /y \"%~dp0writes\\*\" . >nul\r\n\
         if \"%1\"==\"run\" if exist \"%~dp0run.txt\" type \"%~dp0run.txt\" & exit /b 0\r\n\

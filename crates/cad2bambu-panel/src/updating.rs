@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cad2bambu_core::tr;
-use cad2bambu_core::update::{Outcome, Release, Updates};
+use cad2bambu_core::update::{Cancel, Outcome, Release, Updates};
 use cad2bambu_setup::running_apps::{RunningApps, StillOpen};
 use gpui::prelude::*;
 use gpui::{Context, Div, Role, Window, div, px, relative};
@@ -162,6 +162,8 @@ pub async fn reopen(apps: Arc<RunningApps>) -> Vec<String> {
 
 pub struct Updating {
     updates: Arc<Updates>,
+    /// Corta la descarga en curso.
+    cancel: Cancel,
     apps: Arc<RunningApps>,
     /// La versión que hay y en qué va.
     found: Option<(String, Phase)>,
@@ -175,6 +177,7 @@ impl Updating {
     pub fn new(updates: Arc<Updates>, apps: Arc<RunningApps>) -> Self {
         Self {
             updates,
+            cancel: Cancel::default(),
             apps,
             found: None,
             outcome: None,
@@ -288,8 +291,10 @@ impl Updating {
         hush(cx);
         self.downloaded = Glide::still(0.0, Duration::from_millis(500));
         self.enter(Phase::Downloading, cx);
-        let updates = self.updates.clone();
-        let download = background::wait(async move { logic::download_update(&updates).await });
+        self.cancel = Cancel::default();
+        let (updates, cancel) = (self.updates.clone(), self.cancel.clone());
+        let download =
+            background::wait(async move { logic::download_update(&updates, &cancel).await });
         cx.spawn(async move |this, cx| {
             let done = download.await;
             let _ = this.update(cx, |this, cx| match done {
@@ -417,7 +422,7 @@ impl Updating {
             Phase::Downloading => row
                 .child(
                     button("cancel", tr!(es: "Cancelar", en: "Cancel"))
-                        .on_click(cx.listener(|this, _, _, _| this.updates.cancel())),
+                        .on_click(cx.listener(|this, _, _, _| this.cancel.cancel())),
                 )
                 .child(self.percent(look)),
             Phase::Ready => row.child(changes(cx)).child(

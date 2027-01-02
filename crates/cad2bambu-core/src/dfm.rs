@@ -26,6 +26,8 @@ pub(crate) struct Design {
     pub zones: Vec<ColorZone>,
     /// Tiene los cuerpos que se dijo antes de construirlo.
     pub has_expected_bodies: bool,
+    /// Los cuerpos contados en el archivo, si se contaron.
+    pub body_count: Option<usize>,
     pub overlap: Overlap,
     pub triangles: Vec<Triangle>,
     /// Huecos cerrados a propósito, que se imprimen sin soportes.
@@ -104,6 +106,33 @@ impl Design {
         colors.any(|color| Some(color) != first)
     }
 
+    /// Cambia lo que `cad` cuenta mal cuando los cuerpos comparten una cara: los da por cruzados y cuenta
+    /// cuerpos de más. Con otro código, un cruce es otra cosa y se deja.
+    fn with_own_counts(&self, findings: &[Value]) -> Vec<Value> {
+        let mut kept = Vec::new();
+        let mut overlap_is_said = false;
+        for finding in findings {
+            let code = finding["code"].as_str().unwrap_or_default();
+            let mut one = finding.clone();
+            match (topic(code), self.body_count) {
+                ("several_solids", Some(0 | 1)) => continue,
+                ("several_solids", Some(count)) => one["message"] = count.to_string().into(),
+                _ if code == "bodies_intersect" => match self.overlap {
+                    Overlap::Unknown => {}
+                    Overlap::At([x, y, z]) if !overlap_is_said => {
+                        one["message"] = "".into();
+                        one["location"] = format!("{x}, {y}, {z}").into();
+                        overlap_is_said = true;
+                    }
+                    Overlap::At(_) | Overlap::Nowhere => continue,
+                },
+                _ => {}
+            }
+            kept.push(one);
+        }
+        kept
+    }
+
     /// Quita los avisos que solo dicen que las zonas de color son cuerpos o se tocan.
     fn without_color_zones(&self, findings: &[Value]) -> Vec<Value> {
         if !self.is_multicolor() {
@@ -117,19 +146,7 @@ impl Design {
                 && at.is_some_and(|at| self.zones_touch_at(at))
         };
         let mut kept = Vec::new();
-        let mut overlap_is_said = false;
         for finding in findings {
-            // `cad` confunde a menudo el contacto con un solape, y con otro código dice algo distinto.
-            if finding["code"] == "bodies_intersect" && self.overlap != Overlap::Unknown {
-                if let (Overlap::At([x, y, z]), false) = (&self.overlap, overlap_is_said) {
-                    let mut one = finding.clone();
-                    one["message"] = "".into();
-                    one["location"] = format!("{x}, {y}, {z}").into();
-                    kept.push(one);
-                    overlap_is_said = true;
-                }
-                continue;
-            }
             match code(finding).as_str() {
                 "several_solids" if self.has_expected_bodies => {}
                 "clearance" => kept.extend(without(
@@ -200,7 +217,8 @@ pub(crate) fn read_report(
 
     let mut findings = report["findings"]
         .as_array()
-        .map(|findings| design.without_held_faces(&design.without_pockets(findings)))
+        .map(|findings| design.with_own_counts(findings))
+        .map(|findings| design.without_held_faces(&design.without_pockets(&findings)))
         .map(|findings| describe(&design.without_color_zones(&findings)))
         .unwrap_or_default();
     if let Some(problem) = report["error"].as_str().filter(|text| !text.is_empty()) {
@@ -423,8 +441,8 @@ fn explain_shape(group: &Group, at: &str) -> Option<String> {
             first_number(group.original)?,
         ),
         "bodies_intersect" => tr!(
-            es: "Hay cuerpos o caras que se atraviesan{at} y el laminador puede leerlos mal. Únelos en un solo cuerpo o sepáralos.",
-            en: "Some bodies or faces pass through each other{at} and the slicer may misread them. Join them into one body or move them apart.",
+            es: "Hay cuerpos o caras que se atraviesan{at} y el laminador puede leerlos mal. Si son del mismo color, únelos en un solo cuerpo; si son de colores distintos, resta uno del otro.",
+            en: "Some bodies or faces pass through each other{at} and the slicer may misread them. If they share a color, join them into one body; if they have different colors, cut one out of the other.",
         ),
         "not_watertight" => tr!(
             es: "La superficie está abierta{at}: el laminador no sabe qué es interior. Ciérrala para que sea un sólido.",
@@ -508,6 +526,7 @@ mod tests {
                 zone("#D9822B", 4.3, 6.0),
             ],
             has_expected_bodies: true,
+            body_count: None,
             overlap: Overlap::Unknown,
             triangles: Vec::new(),
             pockets: Vec::new(),
@@ -615,9 +634,34 @@ mod tests {
         ] {
             assert_eq!(report_of(&with(overlap), 0, findings).1.len(), 1);
         }
-        let mut one_color = with(Overlap::Nowhere);
-        one_color.zones.truncate(1);
-        assert_eq!(report_of(&one_color, 0, findings).1.len(), 1);
+        for (overlap, said) in [(Overlap::Nowhere, 0), (Overlap::At([1.0; 3]), 1)] {
+            let without_colors = Design {
+                zones: Vec::new(),
+                ..with(overlap)
+            };
+            let found = report_of(&without_colors, 0, findings.clone()).1;
+            assert_eq!(found.len(), said, "{found:?}");
+        }
+    }
+
+    #[test]
+    fn the_bodies_are_the_ones_counted_in_the_file() {
+        let _language = use_in_this_thread(Language::Es);
+        // Lo que dice cad 0.11.30 de cuatro cajas apiladas que comparten caras.
+        let findings = json!([{"severity": "warning", "code": "several_solids", "message": "the mesh is 16 separate bodies: a process makes a part of one solid", "location": "mesh", "value": null, "limit": null}]);
+        for (body_count, said) in [
+            (Some(4), Some(" 4 ")),
+            (None, Some(" 16 ")),
+            (Some(1), None),
+        ] {
+            let design = Design {
+                body_count,
+                ..Design::default()
+            };
+            let found = report_of(&design, 0, findings.clone()).1;
+            assert_eq!(found.len(), said.iter().len(), "{found:?}");
+            assert!(said.is_none_or(|said| found[0].contains(said)), "{found:?}");
+        }
     }
 
     #[test]

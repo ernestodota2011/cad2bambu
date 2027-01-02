@@ -63,12 +63,12 @@ Windows 10 or 11 x64, with at least 2.5 GiB free on the drive where cad2bambu is
 
 ## Install
 
-Download `cad2bambu-setup-0.6.2-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Download `cad2bambu-setup-0.6.3-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 The installer does not have the signature Windows looks for, so SmartScreen may warn you. First compare the file with the SHA-256 published on the release page. In PowerShell, from the folder where you saved it:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.6.2-x64.exe
+Get-FileHash .\cad2bambu-setup-0.6.3-x64.exe
 ```
 
 If the two values match, choose **More info** and then **Run anyway**. If they do not match, do not run the file.
@@ -123,7 +123,7 @@ The reason is written in the installer's log, in your temporary folder.
 - **What it checks.** That the installer has AetherLogik's signature for that same version, and the size and SHA-256 that GitHub publishes. The signing key is not on GitHub: with access to that page alone, nobody can pass off a fake installer as ours. If the signature is missing or does not match, it is not opened and the window tells you. This signature is not the one Windows looks for when you open a program.
 - **What it closes.** The AI apps that are using cad2bambu, and only if you press **Close and update**: the window tells you which ones. It opens them again when it is done, also if the update fails or is canceled. If one only hides next to the Windows clock, it is ended; if it asks you something, it is not forced. Terminal or editor sessions are not closed, but you have to open them again to use cad2bambu in them.
 
-**By hand.** Download the installer from the [releases page](https://github.com/ernestodota2011/cad2bambu/releases) and run it over the old version; you do not need to uninstall first. This way the signature is not checked for you, so updating from the window is better. Nothing is closed for you this way: before you start, close your AI apps completely, also the icon next to the Windows clock. If something is still open, the installer says so before changing anything.
+**By hand.** Download the installer from the [releases page](https://github.com/ernestodota2011/cad2bambu/releases) and, before opening it, compare its SHA-256 as explained in [Install](#install). Run it over the old version; you do not need to uninstall first. This way the signature is not checked for you, so updating from the window is better. Nothing is closed for you this way: before you start, close your AI apps completely, also the icon next to the Windows clock. If something is still open, the installer says so before changing anything.
 
 Your settings stay either way. If a job is running, nothing is closed or changed: wait for it to finish.
 
@@ -412,8 +412,8 @@ Requirements: the Rust toolchain pinned in `rust-toolchain.toml`, and for the in
 
 - `cargo xtask check`: checks the repository rules (required files, dependency versions and comments), then runs `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
 - `cargo xtask dist`: runs `check`, then builds the release `cad2bambu.exe` and `cad2bambu-panel.exe` with the static C runtime into `dist\`, replacing local paths with fixed names, and writes `dist\THIRD_PARTY_LICENSES.txt`. It fails if a binary still needs `VCRUNTIME140.dll`, if it holds your user folder, user name or repository path, or if a linked crate ships no license text.
-- `cargo xtask installer`: runs `dist`, then the tests with the real `cad` and Bambu Studio, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.6.2-x64.exe`. `cargo xtask installer --fast` uses faster compression.
-- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.6.2-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
+- `cargo xtask installer`: runs `dist`, then the tests with the real `cad` and Bambu Studio, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.6.3-x64.exe`. `cargo xtask installer --fast` uses faster compression.
+- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.6.3-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
 
 `cargo xtask installer` needs these variables:
 

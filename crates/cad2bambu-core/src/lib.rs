@@ -35,6 +35,7 @@ mod pockets;
 mod prepare;
 mod process;
 pub mod profiles;
+pub mod progress;
 pub mod settings;
 mod slicer;
 mod state;

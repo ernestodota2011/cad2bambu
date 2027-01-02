@@ -3,9 +3,11 @@ use std::fs;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD as BASE64;
+use cad2bambu_core::progress::{self, Step};
 use cad2bambu_core::{
     ConversionDeliverable, ConversionEngine, ConvertRequest, CoreError, ErrorCode as CoreErrorCode,
     ExpectedDistance, ExpectedFit, FitShape, InspectedPart, JobLease, LocalConversionEngine,
@@ -20,14 +22,16 @@ use cad2bambu_setup::preflight::{
 use rmcp::handler::server::common::{reject_cursor, schema_for_input};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
-    Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-    Tool, ToolAnnotations,
+    Implementation, ListToolsResult, PaginatedRequestParams, ProgressNotificationParam,
+    ProgressToken, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{Peer, RequestContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler, serve_server};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep};
 
 // Los comentarios `///` de estos parámetros llegan al modelo como parte del esquema: van en inglés.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -436,9 +440,56 @@ impl ServerHandler for Cad2BambuMcpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // Se cancela a petición de la app y también cuando esta se cierra. Va en el montón porque diseñar y
+        // laminar ocupa tanto que, anidado, desborda la pila de 1 MB del hilo principal en Windows.
+        let work = Box::pin(self.run_tool(request, context.ct.cancelled()));
+        match context.meta.get_progress_token() {
+            Some(asked) => telling_progress(&context.peer, asked, work).await,
+            None => work.await,
+        }
+    }
+}
+
+/// Cada cuánto se repite el aviso mientras un paso sigue: laminar puede tomar minutos.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Le cuenta a la app en qué va `work`. Es accesorio: si un aviso no llega, el trabajo sigue, y después de
+/// la respuesta no sale ninguno.
+async fn telling_progress<T>(
+    app: &Peer<RoleServer>,
+    asked: ProgressToken,
+    work: impl Future<Output = T>,
+) -> T {
+    let (steps, mut step) = watch::channel(Step::Starting);
+    let started = Instant::now();
+    let tell = async {
+        loop {
+            let text = step.borrow_and_update().text();
+            // El protocolo pide que la cifra suba en cada aviso, y cuánto falta no se sabe.
+            let seconds = started.elapsed().as_secs_f64();
+            let message = tr!(es: "{text} ({} s)", en: "{text} ({} s)", seconds as u64);
+            let notice = ProgressNotificationParam::new(asked.clone(), seconds);
+            let _ = app.notify_progress(notice.with_message(message)).await;
+            tokio::select! {
+                Ok(()) = step.changed() => {}
+                () = sleep(PROGRESS_INTERVAL) => {}
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        done = progress::watched(steps, work) => done,
+        () = tell => unreachable!("avisa hasta que termina el trabajo"),
+    }
+}
+
+impl Cad2BambuMcpServer {
+    async fn run_tool(
+        &self,
+        request: CallToolRequestParams,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
-        // Se cancela a petición de la app y también cuando esta se cierra.
-        let cancelled = context.ct.cancelled();
         match request.name.as_ref() {
             "check_environment" => {
                 let params: CheckEnvironmentParams = match parse_params(args) {
@@ -1459,11 +1510,12 @@ mod tests {
     use std::future::pending;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
 
     struct TestServerHarness {
         server: Cad2BambuMcpServer,
         running: RunningService<RoleServer, Cad2BambuMcpServer>,
-        _client_io: tokio::io::DuplexStream,
+        client_io: tokio::io::DuplexStream,
     }
 
     impl TestServerHarness {
@@ -1474,12 +1526,21 @@ mod tests {
             Self {
                 server,
                 running,
-                _client_io: client_io,
+                client_io,
             }
         }
 
         fn ctx(&self) -> RequestContext<RoleServer> {
             RequestContext::new(NumberOrString::Number(1), self.running.peer().clone())
+        }
+
+        /// Cierra el servidor y devuelve todo lo que envió.
+        async fn sent(mut self) -> Vec<Value> {
+            let _ = self.running.cancel().await;
+            let mut text = String::new();
+            self.client_io.read_to_string(&mut text).await.unwrap();
+            let lines = text.lines().map(serde_json::from_str);
+            lines.collect::<Result<_, _>>().unwrap()
         }
     }
 
@@ -1533,6 +1594,50 @@ mod tests {
         }
         assert!(harness.server.get_tool("inexistente").is_none());
         let _ = harness.running.cancel().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_job_tells_the_app_how_it_goes_until_it_ends() {
+        let _language = use_in_this_thread(Language::Es);
+        let harness = TestServerHarness::new();
+        let app = harness.running.peer().clone();
+        let job = async {
+            progress::enter(Step::Building);
+            sleep(Duration::from_secs(7)).await;
+            progress::enter(Step::Slicing);
+            sleep(Duration::from_secs(6)).await;
+            "listo"
+        };
+        let asked = ProgressToken(NumberOrString::String("el mío".into()));
+        assert_eq!(telling_progress(&app, asked, job).await, "listo");
+        sleep(Duration::from_secs(60)).await;
+
+        let told = harness.sent().await;
+        let message = |notice: &Value| notice["params"]["message"].as_str().unwrap().to_owned();
+        assert_eq!(
+            told.iter().map(message).collect::<Vec<_>>(),
+            [
+                "Construyendo la pieza (0 s)",
+                "Construyendo la pieza (5 s)",
+                "Laminando con Bambu Studio (7 s)",
+                "Laminando con Bambu Studio (12 s)",
+            ]
+        );
+        assert!(told.iter().all(|notice| {
+            notice["method"] == "notifications/progress"
+                && notice["params"]["progressToken"] == "el mío"
+        }));
+        let amount = |notice: &Value| notice["params"]["progress"].as_f64().unwrap();
+        assert!(told.is_sorted_by(|a, b| amount(a) < amount(b)), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn an_app_that_did_not_ask_gets_no_progress() {
+        let harness = TestServerHarness::new();
+        let request = CallToolRequestParams::new("inspect_logo");
+        let answer = harness.server.call_tool(request, harness.ctx()).await;
+        assert!(answer.is_ok());
+        assert_eq!(harness.sent().await, Vec::<Value>::new());
     }
 
     #[tokio::test]

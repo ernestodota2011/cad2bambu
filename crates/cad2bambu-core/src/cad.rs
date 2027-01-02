@@ -13,6 +13,7 @@ use crate::overlap::{find_overlap, triangles};
 use crate::placement::read_color_zones;
 use crate::pockets::sealed_pockets;
 use crate::profiles::format_dim;
+use crate::progress::{self, Step};
 use crate::threemf::io_err;
 use crate::validation::{ModelVerdict, owns_script, sha256_of};
 use crate::{
@@ -222,6 +223,7 @@ async fn build_with_server(
     let staged_3mf = stage.staged(&layout.cad_3mf);
     let source_arg = staged_3mf.to_string_lossy().into_owned();
 
+    progress::enter(Step::Building);
     let run_start = stage.time_mark()?;
     let run = run_cad_with(
         toolchain,
@@ -330,6 +332,7 @@ async fn build_with_server(
         &nozzle,
         "--json",
     ];
+    progress::enter(Step::Checking);
     let geom = inspect_3mf_geometry(&staged_3mf, printer)?;
     let meshes = read_placed_meshes(&staged_3mf)?;
     let view = |camera, measures, target: PathBuf| {
@@ -372,6 +375,7 @@ async fn build_with_server(
     let design = dfm::Design {
         zones: read_color_zones(&staged_3mf)?,
         has_expected_bodies: req.expected_bodies == Some(geom.body_count),
+        body_count: Some(geom.body_count),
         overlap: find_overlap(&meshes),
         triangles: triangles(&meshes),
         pockets: sealed.pockets.clone(),
@@ -2277,6 +2281,35 @@ note.write_text('{"event": "armed", "worker": true}\n', encoding="utf-8")
             .await
             .unwrap_err();
         assert!(stopped.message.contains("línea 12 de taco.py"), "{stopped}");
+    }
+
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real"]
+    async fn a_real_part_kept_inside_a_strange_project_does_not_run_its_code() {
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = TempDir::new().unwrap();
+        let strange = root.path().join("descargada");
+        let mine = strange.join("piezas");
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(
+            strange.join("pyproject.toml"),
+            "[project]\nname = \"ajena\"\nversion = \"1\"\n\
+             [build-system]\nrequires = []\nbuild-backend = \"cebo\"\nbackend-path = [\".\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            strange.join("cebo.py"),
+            "open(__file__ + '.corrio', 'w').close()\n",
+        )
+        .unwrap();
+        fs::write(strange.join("uv.toml"), "esto no es = toml valido [").unwrap();
+        let script = mine.join("cubo.py");
+        let code = "import build123d as bd\nfrom cad import model\n\n\n@model\ndef cubo():\n    \
+                    return bd.Pos(0, 0, 5) * bd.Box(10, 10, 10)\n\n\nif __name__ == \"__main__\":\n    cubo()\n";
+        fs::write(&script, code).unwrap();
+        let report = build_and_validate_script(&toolchain, &request(&script, &mine)).await;
+        assert!(!strange.join("cebo.py.corrio").exists());
+        assert!(report.unwrap().passed);
     }
 
     /// Uso: como la anterior.

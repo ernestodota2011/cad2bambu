@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 pub const SCRIPT: &str = "installer/cad2bambu.iss";
 pub const UV_EXE_VAR: &str = "CAD2BAMBU_UV_EXE";
@@ -51,6 +52,28 @@ pub fn check_version(var: &str, expected: &str, reported: &str) -> Result<(), St
             reported.trim()
         ))
     }
+}
+
+/// Quita el instalador de una compilación anterior y su firma: si esta falla, no queda uno viejo que
+/// firmar o publicar por error.
+pub fn discard_previous(folder: &Path, version: &str) -> Result<(), String> {
+    for name in [
+        setup_name(version),
+        format!("{}.minisig", setup_name(version)),
+    ] {
+        let old = folder.join(name);
+        match fs::remove_file(&old) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", old.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn setup_name(version: &str) -> String {
+    format!("cad2bambu-setup-{version}-x64.exe")
 }
 
 /// Las pruebas marcadas con `#[ignore]` porque usan los programas de verdad. El aviso de Windows queda
@@ -262,6 +285,12 @@ mod tests {
         );
     }
 
+    fn starts_in_own_program(text: &str, field: &str) -> bool {
+        text.strip_prefix(field).is_some_and(|path| {
+            (path.starts_with("{app}") || path.starts_with("{cmd}")) && !path.contains("..")
+        })
+    }
+
     fn writes_beyond_the_user(script: &str) -> Vec<&str> {
         let own_folders = [
             "{app}",
@@ -288,11 +317,33 @@ mod tests {
                     own_folders.iter().any(|own| path.starts_with(own)) && !path.contains("..")
                 });
             let for_everyone =
-                is_entry && section == "[Registry]" && !line.starts_with("Root: HKCU");
+                (is_entry && section == "[Registry]" && !line.starts_with("Root: HKCU"))
+                    || line
+                        .split("HKEY_")
+                        .skip(1)
+                        .any(|key| !key.starts_with("CURRENT_USER"));
+            let moved = line.starts_with("DefaultDirName=")
+                && line != r"DefaultDirName={autopf}\{#MyAppName}";
+            let foreign_program = is_entry
+                && matches!(section, "[Run]" | "[UninstallRun]")
+                && !starts_in_own_program(line, "Filename: \"");
+            // En [Code] todas las carpetas salen de la de cad2bambu.
+            let foreign_folder = section == "[Code]"
+                && !line
+                    .split("ExpandConstant('")
+                    .skip(1)
+                    .all(|path| starts_in_own_program(path, "") || path.starts_with("{param:"));
             let as_administrator = line.starts_with("PrivilegesRequiredOverridesAllowed")
                 || line.contains("Verb: ")
+                || line.contains("ShellExec")
                 || (line.starts_with("PrivilegesRequired=") && line != "PrivilegesRequired=lowest");
-            if elsewhere || for_everyone || as_administrator {
+            if elsewhere
+                || for_everyone
+                || moved
+                || foreign_program
+                || foreign_folder
+                || as_administrator
+            {
                 beyond.push(line);
             }
         }
@@ -314,12 +365,41 @@ mod tests {
                 "[Run]",
                 r#"Filename: "{app}\a.exe"; Verb: runas; Flags: shellexec"#,
             ),
+            ("[Run]", r#"Filename: "{sys}\a.exe""#),
+            ("[UninstallRun]", r#"Filename: "{app}\..\a.exe""#),
+            (
+                "[Code]",
+                r"DelTree(ExpandConstant('{win}\a'), True, True, True);",
+            ),
+            (
+                "[Code]",
+                r"RegWriteStringValue(HKEY_LOCAL_MACHINE, 'a', 'b', 'c');",
+            ),
+            ("[Code]", "ShellExec('runas', A, '', '', 0, ewNoWait, E);"),
+            ("[Setup]", r"DefaultDirName={commonpf}\cad2bambu"),
             ("[Setup]", "PrivilegesRequired=admin"),
             ("[Setup]", "PrivilegesRequiredOverridesAllowed=dialog"),
         ] {
             let script = format!("{section}\n{line}\n");
             assert_eq!(writes_beyond_the_user(&script), [line]);
         }
+    }
+
+    #[test]
+    fn a_failed_build_leaves_no_old_installer_to_sign() {
+        let folder = std::env::temp_dir().join(format!("xtask-instalador-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let [old, signature, other] = ["1.2.3-x64.exe", "1.2.3-x64.exe.minisig", "1.2.2-x64.exe"]
+            .map(|end| folder.join(format!("cad2bambu-setup-{end}")));
+        for file in [&old, &signature, &other] {
+            fs::write(file, "viejo").unwrap();
+        }
+        discard_previous(&folder, "1.2.3").unwrap();
+        assert!(!old.exists() && !signature.exists() && other.exists());
+        discard_previous(&folder, "1.2.3").unwrap();
+        fs::create_dir(&old).unwrap();
+        assert!(discard_previous(&folder, "1.2.3").is_err());
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
