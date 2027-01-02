@@ -10,11 +10,12 @@ use base64::prelude::BASE64_STANDARD as BASE64;
 use cad2bambu_core::progress::{self, Step};
 use cad2bambu_core::{
     ConversionDeliverable, ConversionEngine, ConvertRequest, CoreError, ErrorCode as CoreErrorCode,
-    ExpectedDistance, ExpectedFit, FitShape, InspectedPart, JobLease, LocalConversionEngine,
-    LogoReport, LogoRequest, LogoZone, ModelBuildRequest, ModelValidationReport, Notice, Notifier,
-    PartRequest, PartUnit, PrinterSpec, Profile, Strength, ToolchainPaths, deliver_notice,
-    filaments, handoff, slice_amount_text, tr, unless_cancelled, validate_expected_geometry,
-    validate_filament_colors, validate_job_name, validate_layer_height,
+    ExpectedDistance, ExpectedFit, FitConditions, FitFeel, FitRecord, FitShape, FitTest,
+    InspectedPart, JobLease, KnownFit, LocalConversionEngine, LogoReport, LogoRequest, LogoZone,
+    ModelBuildRequest, ModelValidationReport, Notice, Notifier, PartRequest, PartUnit, PrinterSpec,
+    Profile, Strength, ToolchainPaths, deliver_notice, filaments, handoff, local_path,
+    plan_fit_test, record_fit_test, save_fit_result, slice_amount_text, tr, unless_cancelled,
+    validate_expected_geometry, validate_filament_colors, validate_job_name, validate_layer_height,
 };
 use cad2bambu_setup::preflight::{
     PreflightConfig, PreflightReport, WindowsSystemProbe, run_preflight,
@@ -34,12 +35,10 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 
 // Los comentarios `///` de estos parámetros llegan al modelo como parte del esquema: van en inglés.
+// Sin carpeta a propósito: comprobar una instalación ejecuta los programas que tiene dentro.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct CheckEnvironmentParams {
-    /// Optional cad2bambu installation folder where uv and cad are checked. Omit it to use the detected installation.
-    pub target_install_dir: Option<String>,
-}
+pub struct CheckEnvironmentParams {}
 
 #[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -265,6 +264,70 @@ pub struct DesignAndConvertP2sParams {
     pub loadable_filaments: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MakeFitTestParams {
+    /// Outline of the object: "round" takes diameter_mm; "hexagon" (nuts) takes width_mm; "slot" (round ends) and "rectangle" take width_mm and length_mm; "d" (motor shafts) takes diameter_mm and width_mm. Defaults to round.
+    #[serde(default)]
+    pub shape: FitShapeParam,
+    /// false when an object goes into a hole of the part, the default. true when a peg of the part goes into an object: then the sizes are those of the hole of the object.
+    #[serde(default)]
+    pub peg: bool,
+    /// Real diameter of the object in millimeters, as the person measured it, without any allowance. In a "d", that of its circle.
+    pub diameter_mm: Option<f64>,
+    /// Real short side in millimeters, without any allowance. In a "hexagon", across flats; in a "d", from the flat to the opposite side.
+    pub width_mm: Option<f64>,
+    /// Real long side in millimeters, without any allowance. In a "slot", the full length from end to end.
+    pub length_mm: Option<f64>,
+    /// Depth of the hole, or length of the peg, that the finished part will have, in millimeters. The test uses 6 mm at most.
+    pub depth_mm: f64,
+    /// Output folder. The files are saved in <output_dir>/<job_name>/.
+    pub output_dir: String,
+    /// Name of this test, such as bearing-test: names its folder and its files. The person will use it to say which number fit. Another test needs another name.
+    pub job_name: String,
+    /// Total allowance of number 1 in millimeters, from -0.5 to 1. Each following number adds 0.1. Defaults to 0. Change it only for a second test: 0.5 if the object went into none, -0.5 if it was loose in all of them.
+    #[serde(default)]
+    pub first_allowance_mm: f64,
+    /// The layer height that the finished part will have. Defaults to 0.20.
+    pub layer_height_mm: Option<f64>,
+    /// Optional filament material, by its Bambu Studio name; one for the whole part. Ask the person which one they will print with. Defaults to Bambu PLA Basic. One of: Bambu PLA Basic, Bambu PLA Matte, Bambu PLA Silk+, Bambu PLA Tough+, Bambu PETG Basic, Bambu PETG HF, Bambu ABS, Bambu ASA, Bambu TPU for AMS, Bambu TPU 95A HF, Generic PLA, Generic PLA Silk, Generic PETG, Generic ABS, Generic ASA, Generic TPU. Use the Generic ones for other brands. Bambu TPU 95A HF and Generic TPU only take 1 color.
+    pub material: Option<String>,
+    /// The strength that the finished part will have: its walls change how an object goes in. Defaults to normal.
+    #[serde(default)]
+    pub strength: StrengthParam,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum FitFeelParam {
+    Press,
+    Slide,
+    Loose,
+}
+
+impl From<FitFeelParam> for FitFeel {
+    fn from(param: FitFeelParam) -> Self {
+        match param {
+            FitFeelParam::Press => Self::Press,
+            FitFeelParam::Slide => Self::Slide,
+            FitFeelParam::Loose => Self::Loose,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveFitResultParams {
+    /// Name of the fit test. check_environment lists the ones that wait for an answer.
+    pub job_name: String,
+    /// The number engraved next to the one the person says.
+    #[schemars(range(min = 1, max = 5))]
+    pub number: usize,
+    /// How the object goes in, in the words of the person: "press" goes in with force and stays, "slide" goes in by hand without play, "loose" has play. Call the tool once for each one they tell you.
+    pub feel: FitFeelParam,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct EnvironmentCheckOutput {
     target_install_dir: PathBuf,
@@ -273,6 +336,8 @@ struct EnvironmentCheckOutput {
     toolchain_error: Option<String>,
     /// `None` si nadie se lo ha preguntado a la persona.
     loadable_filaments: Option<usize>,
+    fits: FitRecord,
+    fits_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -299,14 +364,14 @@ impl Cad2BambuMcpServer {
                     es: "Verificar entorno Windows y P2S",
                     en: "Check the Windows and P2S environment",
                 ),
-                "Checks the 6 Windows requirements (system and free disk space, Visual C++ x64 runtime, an AI client, Bambu Studio with the P2S 0.4 mm profile, the Bambu Studio setup wizard, and the included tools uv and cad) and locates the programs used to model and slice. It changes nothing. Returns the state of each requirement, official links and the manual steps still pending. Use it first on a new PC or when another tool reports that something is missing.",
-                true,
+                "Checks the 6 Windows requirements (system and free disk space, Visual C++ x64 runtime, an AI client, Bambu Studio with the P2S 0.4 mm profile, the Bambu Studio setup wizard, and the included tools uv and cad) and locates the programs used to model and slice. It changes nothing. Returns the state of each requirement, official links and the manual steps still pending, how many filaments the person can load, the allowances they already tested and the fit tests that wait for an answer. Use it first on a new PC, when another tool reports that something is missing, and before a part that must fit.",
+                Effect::Reads,
             ),
             tool::<BuildParametricModelParams>(
                 "build_parametric_model",
                 tr!(es: "Compilar y validar modelo CAD", en: "Build and validate a CAD model"),
                 "Runs a Python build123d/cad script on this PC, saves the model as <output_dir>/<job_name>/<job_name>.cad.3mf with PNG views (iso, front, right and top) to review, and checks that the mesh is closed, printable and fits the Bambu Lab P2S bed (256 x 256 x 256 mm). Give either script_path or script_code. The script must import model with `from cad import model`, declare a function with @model that returns the part and call it at the end. Take expected_size_mm, expected_bodies and expected_fits from what the person asked for, never from the output of the script. Returns the validation result, dimensions, findings, file paths, the measured holes and pegs, and the four views as images, where a letter marks each of them. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
-                false,
+                Effect::RunsScript,
             ),
             tool::<ConvertToBambuP2sParams>(
                 "convert_to_bambu_p2s",
@@ -315,7 +380,7 @@ impl Cad2BambuMcpServer {
                     en: "Convert and slice a .3mf for the Bambu Lab P2S",
                 ),
                 "Turns a CAD .3mf into a .3mf project set up for the Bambu Lab P2S (0.4 mm nozzle, Textured PEI Plate, the material asked for, with supports only where they are needed) and slices it with Bambu Studio to a .gcode.3mf that is ready to print. The files are saved in <output_dir>/<job_name>/; nothing is sent to the printer. A model that did not pass validation is rejected. Returns the file paths, estimated time, grams per filament, filament changes and warnings.",
-                false,
+                Effect::WritesItsFiles,
             ),
             tool::<DesignAndConvertP2sParams>(
                 "design_and_convert_p2s",
@@ -324,22 +389,46 @@ impl Cad2BambuMcpServer {
                     en: "Design, validate and convert for the Bambu Lab P2S",
                 ),
                 "Full flow in one call: builds and validates the CAD script (script_code or script_path) and, only if it passes validation and fits the 256 x 256 x 256 mm build volume, creates the .3mf project and the .gcode.3mf for the Bambu Lab P2S in <output_dir>/<job_name>/. If validation fails, it returns the findings and the views without slicing, so the script can be fixed. If the call is cut short while slicing, the model is already saved: continue with convert_to_bambu_p2s. The result includes the four views as images. Use it once the views of build_parametric_model show every part the person asked for. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
-                false,
+                Effect::RunsScript,
             ),
             tool::<InspectLogoParams>(
                 "inspect_logo",
                 tr!(es: "Revisar un logo o dibujo", en: "Inspect a logo or drawing"),
                 "Reads a logo or drawing from a file, before it goes on a part, and changes nothing. Returns its height at that width, its colors, how many separate bodies each color makes (add them to expected_bodies) and what would be lost for being too thin. In the script, `from cad2bambu import logo` and `logo(path, width, colors=[...])` give the same zones as parts. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
-                true,
+                Effect::Reads,
             ),
             tool::<InspectPartParams>(
                 "inspect_part",
                 tr!(es: "Revisar una pieza que ya existe", en: "Inspect an existing part"),
                 "Opens a part the person already has (STL, 3MF or STEP), before it is changed, and changes nothing. Returns its size, its separate bodies, its measured holes and pegs, what the check says of it as it is, and the four views as images. In the script, `from cad2bambu import load_part` and `load_part(path)` give the same part in the same place, resting on z = 0 and centered on the Z axis, to cut, join or scale it. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
-                true,
+                Effect::Reads,
+            ),
+            tool::<MakeFitTestParams>(
+                "make_fit_test",
+                tr!(es: "Hacer una prueba de encaje", en: "Make a fit test"),
+                "Makes a small plate with five numbered holes, or pegs, for one real object (bearing, magnet, nut, shaft), each 0.1 mm looser than the one before, and slices it. The person prints it, tries the object and says which number fits, before printing the whole part. You write no script: give the real sizes of the object and the same material, layer height and strength as the finished part. Offer it when a fit matters and check_environment knows no allowance for that material. Returns the files, the allowance of each number, what to tell the person and the four views as images. Save their answer with save_fit_result. The first run on a PC downloads the CAD components (about 240 MB) and can take several minutes.",
+                Effect::WritesItsFiles,
+            ),
+            tool::<SaveFitResultParams>(
+                "save_fit_result",
+                tr!(
+                    es: "Guardar qué número de la prueba encaja",
+                    en: "Save which number of the test fits",
+                ),
+                "Saves which number of a printed fit test the person says fits, and how. Returns the allowance to use. check_environment lists it from then on, also in other chats. Call it only with what the person says after trying the printed plate, never with a guess.",
+                Effect::WritesItsFiles,
             ),
         ]
     }
+}
+
+/// Lo que una herramienta puede hacer en la PC. Con esto cada app decide si pregunta antes de usarla.
+#[derive(Clone, Copy, PartialEq)]
+enum Effect {
+    Reads,
+    WritesItsFiles,
+    /// El script corre con los permisos de la persona: puede borrar archivos o usar internet.
+    RunsScript,
 }
 
 /// La descripción la lee el modelo y es fija en inglés; el título lo ve la persona en su app.
@@ -347,17 +436,21 @@ fn tool<T: JsonSchema + 'static>(
     name: &'static str,
     title: String,
     description: &'static str,
-    read_only: bool,
+    effect: Effect,
 ) -> Tool {
-    let schema = schema_for_input::<T>().unwrap_or_else(|e| panic!("{name}: {e}"));
+    let mut schema = schema_for_input::<T>().unwrap_or_else(|e| panic!("{name}: {e}"));
+    // schemars lo omite si no hay parámetros, y hay apps de IA que lo exigen aunque esté vacío.
+    Arc::make_mut(&mut schema)
+        .entry("properties")
+        .or_insert_with(|| json!({}));
     Tool::new(name, description, schema)
         .with_title(title)
         .with_annotations(
             ToolAnnotations::new()
-                .read_only(read_only)
-                .destructive(false)
-                .idempotent(true)
-                .open_world(false),
+                .read_only(effect == Effect::Reads)
+                .destructive(effect == Effect::RunsScript)
+                .idempotent(effect != Effect::RunsScript)
+                .open_world(effect == Effect::RunsScript),
         )
 }
 
@@ -378,8 +471,8 @@ expected_bodies is the number of separate solids in the finished model. \
 A figure in one color is 1; each zone of another color adds 1. \
 Separate pieces count one by one, and so does each raised letter that touches nothing. \
 expected_fits lists every hole that another part goes into and every peg that goes into another part, one entry each. \
-The depth is that of the straight wall, without chamfers. \
-expected_distances gives the agreed distances between their centers. \
+Before choosing an allowance, call check_environment: it says which ones the person already tested. \
+If it knows none for that material, offer make_fit_test. \
 A magnet or nut that stays inside goes in a hole closed on every side: the printer stops by itself to put it in. \
 Each hole and peg has a letter in the front, right and top views and a line with its real sizes in the result. \
 Show the person those measures before slicing a part that must fit, and use the letters to agree on changes: \"make B 2 mm wider\".
@@ -398,7 +491,6 @@ Make each zone of another color its own body, with a label and a color, and retu
 Bodies of different colors share faces and never overlap: subtract the insert from the part around it. \
 For a logo or drawing in a file, call inspect_logo first. \
 To change a part that already exists only as a file (STL, 3MF or STEP), call inspect_part first. \
-Give each filament color once; a repeated color is rejected. \
 The P2S has one nozzle and prints up to 20 filaments; 21 or more are rejected. \
 If the result warns that the design needs more filaments than the person has set, tell them; do not drop colors on your own. \
 Compare the requested #RRGGBB values with the used filaments in the tool result or manifest.json (summary.filaments).
@@ -413,7 +505,7 @@ If you cannot see images, ask the person to look at them.
 To print, open the .gcode.3mf in Bambu Studio and press Print plate: it is already sliced. \
 The .3mf project is only for changing something in Bambu Studio and slicing again there.";
 
-const TOOL_GUIDE: &str = "Use check_environment to check the PC, build_parametric_model to iterate on the geometry and review PNG views, convert_to_bambu_p2s to package and slice an existing .3mf, design_and_convert_p2s to run the whole flow, inspect_logo before using a logo, or inspect_part before changing a part that exists. Results come in the language the user chose (Spanish or English).";
+const TOOL_GUIDE: &str = "Use check_environment for the PC, build_parametric_model to iterate on the geometry and review PNG views, convert_to_bambu_p2s to slice an existing .3mf, design_and_convert_p2s for the whole flow, inspect_logo before using a logo, inspect_part before changing a part that exists, or make_fit_test and save_fit_result for a fit. Results come in the language the user chose (Spanish or English).";
 
 impl ServerHandler for Cad2BambuMcpServer {
     fn get_info(&self) -> ServerConfig {
@@ -492,11 +584,11 @@ impl Cad2BambuMcpServer {
         let args = request.arguments.unwrap_or_default();
         match request.name.as_ref() {
             "check_environment" => {
-                let params: CheckEnvironmentParams = match parse_params(args) {
+                let CheckEnvironmentParams {} = match parse_params(args) {
                     Ok(p) => p,
                     Err(err_res) => return Ok((*err_res).into()),
                 };
-                Ok(handle_check_environment(params).await.into())
+                Ok(handle_check_environment().await.into())
             }
             "inspect_logo" => {
                 let params: InspectLogoParams = match parse_params(args) {
@@ -519,6 +611,28 @@ impl Cad2BambuMcpServer {
                         .await
                         .into(),
                 )
+            }
+            "make_fit_test" => {
+                let params: MakeFitTestParams = match parse_params(args) {
+                    Ok(p) => p,
+                    Err(err_res) => return Ok((*err_res).into()),
+                };
+                Ok(handle_make_fit_test(
+                    params,
+                    LocalConversionEngine::discover,
+                    self.notifier.clone(),
+                    cancelled,
+                    record_fit_test,
+                )
+                .await
+                .into())
+            }
+            "save_fit_result" => {
+                let params: SaveFitResultParams = match parse_params(args) {
+                    Ok(p) => p,
+                    Err(err_res) => return Ok((*err_res).into()),
+                };
+                Ok(handle_save_fit_result(&params, save_fit_result).into())
             }
             "build_parametric_model" => {
                 let params: BuildParametricModelParams = match parse_params(args) {
@@ -642,14 +756,8 @@ fn parse_params<T: for<'de> Deserialize<'de>>(
     })
 }
 
-async fn handle_check_environment(params: CheckEnvironmentParams) -> CallToolResult {
-    let target_install_dir = params
-        .target_install_dir
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_install_dir);
-
+async fn handle_check_environment() -> CallToolResult {
+    let target_install_dir = default_install_dir();
     let dir_clone = target_install_dir.clone();
     let probe_res = tokio::task::spawn_blocking(move || {
         let probe = WindowsSystemProbe::new();
@@ -683,12 +791,18 @@ async fn handle_check_environment(params: CheckEnvironmentParams) -> CallToolRes
         Err(err) => (None, Some(err.to_string())),
     };
 
+    let (fits, fits_error) = match FitRecord::load() {
+        Ok(fits) => (fits, None),
+        Err(err) => (FitRecord::default(), Some(err.to_string())),
+    };
     let payload = EnvironmentCheckOutput {
         target_install_dir,
         preflight,
         toolchain,
         toolchain_error,
         loadable_filaments: filaments::known_slots(),
+        fits,
+        fits_error,
     };
     let summary = format_environment_summary(&payload);
     match serde_json::to_value(&payload) {
@@ -708,8 +822,12 @@ async fn handle_inspect_logo<E: ConversionEngine>(
     discover: impl FnOnce() -> Result<E, CoreError>,
     cancelled: impl Future<Output = ()>,
 ) -> CallToolResult {
+    let path = match local_path(&params.file_path) {
+        Ok(path) => path,
+        Err(e) => return err_result(e.to_string(), None),
+    };
     let req = LogoRequest {
-        path: params.file_path.trim().into(),
+        path,
         width_mm: params.width_mm,
         colors: params.colors,
         keep_background: params.keep_background,
@@ -753,8 +871,12 @@ async fn handle_inspect_part<E: ConversionEngine>(
     discover: impl FnOnce() -> Result<E, CoreError>,
     cancelled: impl Future<Output = ()>,
 ) -> CallToolResult {
+    let path = match local_path(&params.file_path) {
+        Ok(path) => path,
+        Err(e) => return err_result(e.to_string(), None),
+    };
     let req = PartRequest {
-        path: params.file_path.trim().into(),
+        path,
         unit: params.unit.into(),
     };
     let engine = match discover() {
@@ -794,13 +916,16 @@ async fn handle_build_parametric_model<E: ConversionEngine>(
     discover: impl FnOnce() -> Result<E, CoreError>,
     cancelled: impl Future<Output = ()>,
 ) -> CallToolResult {
-    let output_dir = PathBuf::from(params.output_dir.trim());
     if params.output_dir.trim().is_empty() {
         return err_result(
             tr!(es: "output_dir no puede estar vacío.", en: "output_dir cannot be empty."),
             None,
         );
     }
+    let output_dir = match local_path(&params.output_dir) {
+        Ok(dir) => dir,
+        Err(e) => return err_result(e.to_string(), None),
+    };
     if let Err(e) = validate_job_name(params.job_name.trim()) {
         return err_result(e.to_string(), None);
     }
@@ -902,6 +1027,13 @@ async fn handle_convert_to_bambu_p2s<E: ConversionEngine>(
             None,
         );
     }
+    let (source_3mf, output_dir) = match (
+        local_path(&params.source_3mf),
+        local_path(&params.output_dir),
+    ) {
+        (Ok(source), Ok(output)) => (source, output),
+        (Err(e), _) | (_, Err(e)) => return err_result(e.to_string(), None),
+    };
     if let Err(e) = validate_job_name(params.job_name.trim()) {
         return err_result(e.to_string(), None);
     }
@@ -934,8 +1066,8 @@ async fn handle_convert_to_bambu_p2s<E: ConversionEngine>(
 
     let req = ConvertRequest {
         job_id: None,
-        source_3mf: PathBuf::from(params.source_3mf.trim()),
-        output_dir: PathBuf::from(params.output_dir.trim()),
+        source_3mf,
+        output_dir,
         job_name: params.job_name.trim().to_string(),
         filament_colors: params.filament_colors,
         layer_height_mm: params.layer_height_mm,
@@ -996,18 +1128,20 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
             None,
         );
     }
+    let output_dir = match local_path(&params.output_dir) {
+        Ok(dir) => dir,
+        Err(e) => return err_result(e.to_string(), None),
+    };
     if let Err(e) = validate_job_name(params.job_name.trim()) {
         return err_result(e.to_string(), None);
     }
-    let expected_size_mm = Some(params.expected_size_mm);
-    let expected_bodies = Some(params.expected_bodies);
-    let expected_fits = expected_fits(&params.expected_fits);
-    let expected_distances = expected_distances(&params.expected_distances);
+    let fits = expected_fits(&params.expected_fits);
+    let distances = expected_distances(&params.expected_distances);
     if let Err(e) = validate_expected_geometry(
-        expected_size_mm,
-        expected_bodies,
-        &expected_fits,
-        &expected_distances,
+        Some(params.expected_size_mm),
+        Some(params.expected_bodies),
+        &fits,
+        &distances,
     ) {
         return err_result(e.to_string(), None);
     }
@@ -1027,43 +1161,84 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         Ok(not_saved) => not_saved,
         Err(e) => return err_result(e.to_string(), None),
     };
-
-    let output_dir = PathBuf::from(params.output_dir.trim());
-    let job_name = params.job_name.trim().to_string();
-
     let script = match Script::from_params(params.script_path, params.script_code) {
         Ok(script) => script,
         Err(msg) => return err_result(msg, None),
     };
+    let design = Design {
+        script,
+        output_dir,
+        job_name: params.job_name.trim().to_string(),
+        size_mm: params.expected_size_mm,
+        bodies: params.expected_bodies,
+        fits,
+        distances,
+        filament_colors: params.filament_colors,
+        layer_height_mm: params.layer_height_mm,
+        strength: params.strength.into(),
+        printer,
+        not_saved,
+    };
+    match design_and_convert(design, discover, notifier, cancelled).await {
+        Ok(delivered) => delivered,
+        Err(not_delivered) => *not_delivered,
+    }
+}
 
+/// Una pieza ya revisada, lista para construir y laminar.
+struct Design {
+    script: Script,
+    output_dir: PathBuf,
+    job_name: String,
+    size_mm: [f64; 3],
+    bodies: usize,
+    fits: Vec<ExpectedFit>,
+    distances: Vec<ExpectedDistance>,
+    filament_colors: Vec<String>,
+    layer_height_mm: Option<f64>,
+    strength: Strength,
+    printer: PrinterSpec,
+    /// Por qué no se guardó un ajuste de la persona.
+    not_saved: Option<String>,
+}
+
+/// `Err` si no quedó nada listo para imprimir, también cuando el modelo no pasa la revisión.
+async fn design_and_convert<E: ConversionEngine>(
+    design: Design,
+    discover: impl FnOnce() -> Result<E, CoreError>,
+    notifier: Arc<dyn Notifier>,
+    cancelled: impl Future<Output = ()>,
+) -> Result<CallToolResult, Box<CallToolResult>> {
+    let Design {
+        script,
+        output_dir,
+        job_name,
+        printer,
+        ..
+    } = design;
+    let failed = |e: CoreError| Box::new(err_result(e.to_string(), None));
     let engine = match discover() {
         Ok(engine) => engine,
         Err(e) => {
-            return err_result(
+            return Err(Box::new(err_result(
                 tr!(es: "Toolchain incompleto: {e}", en: "Toolchain incomplete: {e}"),
                 None,
-            );
+            )));
         }
     };
 
     // Cubre desde aquí hasta que se leen las vistas.
-    let mut job = match open_for_a_new_model(&output_dir, &job_name) {
-        Ok(job) => job,
-        Err(e) => return err_result(e.to_string(), None),
-    };
-    let script_path = match script.place_in(&mut job) {
-        Ok(path) => path,
-        Err(e) => return err_result(e.to_string(), None),
-    };
+    let mut job = open_for_a_new_model(&output_dir, &job_name).map_err(failed)?;
+    let script_path = script.place_in(&mut job).map_err(failed)?;
     let build_req = ModelBuildRequest {
         script_path,
         output_dir: output_dir.clone(),
         job_name: job_name.clone(),
         printer: printer.clone(),
-        expected_size_mm,
-        expected_bodies,
-        expected_fits,
-        expected_distances,
+        expected_size_mm: Some(design.size_mm),
+        expected_bodies: Some(design.bodies),
+        expected_fits: design.fits,
+        expected_distances: design.distances,
     };
 
     let mut saved_model = None;
@@ -1081,9 +1256,9 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
             source_3mf: validation.source_3mf.clone(),
             output_dir,
             job_name: job_name.clone(),
-            filament_colors: params.filament_colors,
-            layer_height_mm: params.layer_height_mm,
-            strength: params.strength.into(),
+            filament_colors: design.filament_colors,
+            layer_height_mm: design.layer_height_mm,
+            strength: design.strength,
             printer,
         };
         let converted = async {
@@ -1095,7 +1270,7 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         Ok::<_, CoreError>((validation, Some(converted)))
     };
     let Some(designed) = unless_cancelled(cancelled, designed).await else {
-        return match saved_model {
+        return Err(Box::new(match saved_model {
             Some(model) => err_result(
                 tr!(
                     es: "Trabajo cancelado antes de terminar de laminar. El modelo ya está guardado: sigue con convert_to_bambu_p2s y source_3mf {}.",
@@ -1105,18 +1280,18 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
                 None,
             ),
             None => cancelled_result(),
-        };
+        }));
     };
     let (validation, converted) = match designed {
         Ok(designed) => designed,
         Err(e) => {
-            return err_result(
+            return Err(Box::new(err_result(
                 tr!(
                     es: "Error compilando o validando el modelo: {e}",
                     en: "Could not build or validate the model: {e}",
                 ),
                 None,
-            );
+            )));
         }
     };
 
@@ -1129,11 +1304,12 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
         // No va como error: de un resultado con error, Claude Code solo pasa el texto a la IA, y las
         // vistas son lo que enseña qué corregir.
         let structured = serde_json::to_value(&validation).unwrap_or_default();
-        return with_views(ok_result(msg, structured), &validation.snapshot_paths);
+        let rejected = with_views(ok_result(msg, structured), &validation.snapshot_paths);
+        return Err(Box::new(rejected));
     };
     match converted {
         Ok(mut deliverable) => {
-            deliverable.summary.warnings.extend(not_saved);
+            deliverable.summary.warnings.extend(design.not_saved);
             deliver_notice(notifier, Notice::piece_ready(&job_name)).await;
             let summary = format!(
                 "{}\n\n{}",
@@ -1145,17 +1321,20 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
                 deliverable,
             };
             match serde_json::to_value(&combined) {
-                Ok(val) => with_views(ok_result(summary, val), &combined.validation.snapshot_paths),
-                Err(e) => err_result(
+                Ok(val) => {
+                    let views = &combined.validation.snapshot_paths;
+                    Ok(with_views(ok_result(summary, val), views))
+                }
+                Err(e) => Err(Box::new(err_result(
                     tr!(
                         es: "Error serializando resultado completo: {e}",
                         en: "Could not serialize the full result: {e}",
                     ),
                     None,
-                ),
+                ))),
             }
         }
-        Err(e) => with_views(
+        Err(e) => Err(Box::new(with_views(
             err_result(
                 tr!(
                     es: "El modelo CAD pasó validación y está guardado, pero falló la conversión P2S: {e}",
@@ -1164,6 +1343,146 @@ async fn handle_design_and_convert_p2s<E: ConversionEngine>(
                 serde_json::to_value(&validation).ok(),
             ),
             &validation.snapshot_paths,
+        ))),
+    }
+}
+
+/// El color no cambia el encaje: la persona la imprime con el que tenga puesto.
+const TEST_COLOR: &str = "#808080";
+const DEFAULT_LAYER_MM: f64 = 0.2;
+
+async fn handle_make_fit_test<E: ConversionEngine>(
+    params: MakeFitTestParams,
+    discover: impl FnOnce() -> Result<E, CoreError>,
+    notifier: Arc<dyn Notifier>,
+    cancelled: impl Future<Output = ()>,
+    record: impl FnOnce(FitTest) -> Result<(), CoreError>,
+) -> CallToolResult {
+    if params.output_dir.trim().is_empty() {
+        return err_result(
+            tr!(es: "output_dir no puede estar vacío.", en: "output_dir cannot be empty."),
+            None,
+        );
+    }
+    let object = Profile {
+        shape: params.shape.into(),
+        diameter_mm: params.diameter_mm,
+        width_mm: params.width_mm,
+        length_mm: params.length_mm,
+        depth_mm: params.depth_mm,
+    };
+    let job_name = params.job_name.trim();
+    let checked = (|| {
+        let output_dir = local_path(&params.output_dir)?;
+        validate_job_name(job_name)?;
+        let printer = PrinterSpec::bambu_p2s(params.material.as_deref(), 1)?;
+        validate_layer_height(params.layer_height_mm, printer.nozzle_mm)?;
+        let plan = plan_fit_test(&object, params.peg, params.first_allowance_mm)?;
+        Ok::<_, CoreError>((output_dir, printer, plan))
+    })();
+    let (output_dir, printer, plan) = match checked {
+        Ok(checked) => checked,
+        Err(e) => return err_result(e.to_string(), None),
+    };
+    let strength = params.strength.into();
+    let test = FitTest {
+        job_name: job_name.to_string(),
+        conditions: FitConditions {
+            object,
+            peg: params.peg,
+            material: printer.material().to_string(),
+            layer_height_mm: params.layer_height_mm.unwrap_or(DEFAULT_LAYER_MM),
+            strength,
+        },
+        allowances_mm: plan.allowances_mm,
+        answered: false,
+    };
+    let design = Design {
+        script: Script::Code(plan.script),
+        output_dir,
+        job_name: job_name.to_string(),
+        size_mm: plan.size_mm,
+        bodies: 1,
+        fits: plan.fits,
+        distances: Vec::new(),
+        filament_colors: vec![TEST_COLOR.into()],
+        layer_height_mm: params.layer_height_mm,
+        strength,
+        printer,
+        not_saved: None,
+    };
+    let mut result = match design_and_convert(design, discover, notifier, cancelled).await {
+        Ok(delivered) => delivered,
+        Err(not_delivered) => return *not_delivered,
+    };
+    let mut text = format_fit_test(&test);
+    if let Err(e) = record(test) {
+        text.push_str(&tr!(
+            es: "\nNo se pudo apuntar esta prueba, así que save_fit_result no la conocerá: {e}",
+            en: "\nThis test could not be recorded, so save_fit_result will not know it: {e}",
+        ));
+    }
+    result.content.insert(0, ContentBlock::text(text));
+    result
+}
+
+fn format_fit_test(test: &FitTest) -> String {
+    let allowances: Vec<String> = (1..)
+        .zip(&test.allowances_mm)
+        .map(|(number, allowance)| format!("{number}: {allowance:.2} mm"))
+        .collect();
+    let allowances = allowances.join(", ");
+    let steps = if test.conditions.peg {
+        tr!(
+            es: "que pruebe el objeto en cada espiga, del 5 al 1, sin forzar",
+            en: "try the object on each peg, from 5 to 1, without forcing it",
+        )
+    } else {
+        tr!(
+            es: "que meta el objeto por la cara de los números, del 5 al 1, sin forzar (sale empujando desde abajo)",
+            en: "put the object in from the side with the numbers, from 5 to 1, without forcing it (it comes out by pushing from below)",
+        )
+    };
+    tr!(
+        es: "Prueba de encaje lista. {}.\nHolgura total de cada número: {allowances}.\nDile a la persona que la imprima con ese material, {steps}, y que te diga qué número entra a presión y cuál entra a mano. Guarda cada respuesta con save_fit_result y job_name '{}'. El color del archivo da igual.",
+        en: "Fit test ready. {}.\nTotal allowance of each number: {allowances}.\nTell the person to print it with that material, {steps}, and to tell you which number goes in with force and which one slides in by hand. Save each answer with save_fit_result and job_name '{}'. The color in the file does not matter.",
+        test.text(),
+        test.job_name,
+    )
+}
+
+fn handle_save_fit_result(
+    params: &SaveFitResultParams,
+    save: impl FnOnce(&str, usize, FitFeel) -> Result<KnownFit, CoreError>,
+) -> CallToolResult {
+    let known = match save(params.job_name.trim(), params.number, params.feel.into()) {
+        Ok(known) => known,
+        Err(e) => return err_result(e.to_string(), None),
+    };
+    let how = if known.conditions.peg {
+        tr!(
+            es: "En la pieza, resta esa holgura a la medida real del objeto",
+            en: "In the part, subtract that allowance from the real size of the object",
+        )
+    } else {
+        tr!(
+            es: "En la pieza, suma esa holgura a la medida real del objeto",
+            en: "In the part, add that allowance to the real size of the object",
+        )
+    };
+    let summary = tr!(
+        es: "Guardado. {}.\n{how}, en el script y en expected_fits.",
+        en: "Saved. {}.\n{how}, in the script and in expected_fits.",
+        known.text(),
+    );
+    match serde_json::to_value(&known) {
+        Ok(value) => ok_result(summary, value),
+        Err(e) => err_result(
+            tr!(
+                es: "Error serializando la holgura: {e}",
+                en: "Could not serialize the allowance: {e}",
+            ),
+            None,
         ),
     }
 }
@@ -1193,7 +1512,7 @@ impl Script {
                 es: "Debes proporcionar script_path o script_code.",
                 en: "You must give script_path or script_code.",
             )),
-            (Some(path), None) => Ok(Self::Path(path.trim().into())),
+            (Some(path), None) => local_path(&path).map(Self::Path).map_err(|e| e.to_string()),
             (None, Some(code)) => Ok(Self::Code(code)),
         }
     }
@@ -1323,7 +1642,34 @@ fn format_environment_summary(out: &EnvironmentCheckOutput) -> String {
             en: "Filaments the person can load: not asked yet. Before a part with several colors, ask them how many AMS units they have.",
         ),
     });
+    lines.extend(fit_lines(&out.fits));
+    if let Some(err) = &out.fits_error {
+        lines.push(tr!(
+            es: "No se pudieron leer las holguras guardadas: {err}",
+            en: "The saved allowances could not be read: {err}",
+        ));
+    }
     lines.join("\n")
+}
+
+fn fit_lines(fits: &FitRecord) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !fits.known.is_empty() {
+        lines.push(tr!(
+            es: "Holguras que la persona ya probó (totales, no por lado):",
+            en: "Allowances the person already tested (total, not per side):",
+        ));
+        lines.extend(fits.known.iter().map(|known| format!("- {}", known.text())));
+    }
+    let waiting: Vec<&FitTest> = fits.tests.iter().filter(|test| !test.answered).collect();
+    if !waiting.is_empty() {
+        lines.push(tr!(
+            es: "Pruebas de encaje sin respuesta. Si la persona ya la imprimió, pregúntale qué número entró y guárdalo con save_fit_result:",
+            en: "Fit tests without an answer. If the person already printed it, ask which number went in and save it with save_fit_result:",
+        ));
+        lines.extend(waiting.iter().map(|test| format!("- {}", test.text())));
+    }
+    lines
 }
 
 fn format_logo_summary(report: &LogoReport) -> String {
@@ -1555,7 +1901,7 @@ mod tests {
             .list_tools(None, harness.ctx())
             .await
             .expect("list_tools debe responder");
-        assert_eq!(listed.tools.len(), 6);
+        assert_eq!(listed.tools.len(), 8);
 
         let expected = [
             "check_environment",
@@ -1564,6 +1910,8 @@ mod tests {
             "design_and_convert_p2s",
             "inspect_logo",
             "inspect_part",
+            "make_fit_test",
+            "save_fit_result",
         ];
         for name in expected {
             let tool = listed
@@ -1597,6 +1945,110 @@ mod tests {
         }
         assert!(harness.server.get_tool("inexistente").is_none());
         let _ = harness.running.cancel().await;
+    }
+
+    #[test]
+    fn each_tool_declares_what_it_can_do_on_the_pc() {
+        for tool in Cad2BambuMcpServer::tools() {
+            let hints = tool.annotations.unwrap();
+            let declared = [
+                hints.read_only_hint,
+                hints.destructive_hint,
+                hints.idempotent_hint,
+                hints.open_world_hint,
+            ]
+            .map(Option::unwrap);
+            let expected = match &*tool.name {
+                "build_parametric_model" | "design_and_convert_p2s" => [false, true, false, true],
+                "convert_to_bambu_p2s" | "make_fit_test" | "save_fit_result" => {
+                    [false, false, true, false]
+                }
+                "check_environment" | "inspect_logo" | "inspect_part" => [true, false, true, false],
+                name => panic!("{name}: di aquí lo que puede hacer en la PC"),
+            };
+            assert_eq!(declared, expected, "{}", tool.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_tool_touches_a_network_path() {
+        let _language = use_in_this_thread(Language::Es);
+        const SHARE: &str = r"\\\\servidor\\piezas";
+        let server = Cad2BambuMcpServer::new(Arc::new(NoopNotifier));
+        let size = r#""expected_size_mm": [1, 1, 1], "expected_bodies": 1, "expected_fits": []"#;
+        let (script, out) = (r#""script_path""#, r#""output_dir""#);
+        let colors = r##""filament_colors": ["#4A6FA5"]"##;
+        let job = r#""job_name": "pieza""#;
+        let mut checked = Vec::new();
+        for (tool, arguments) in [
+            (
+                "make_fit_test",
+                format!(r#""diameter_mm": 22, "depth_mm": 7, {out}: "{SHARE}", {job}"#),
+            ),
+            (
+                "inspect_logo",
+                format!(r#""file_path": "{SHARE}", "width_mm": 50"#),
+            ),
+            ("inspect_part", format!(r#""file_path": "{SHARE}""#)),
+            (
+                "build_parametric_model",
+                format!(r#"{script}: "a.py", {out}: "{SHARE}", {job}, {size}"#),
+            ),
+            (
+                "build_parametric_model",
+                format!(r#"{script}: "{SHARE}", {out}: "salida", {job}, {size}"#),
+            ),
+            (
+                "design_and_convert_p2s",
+                format!(r#"{script}: "a.py", {out}: "{SHARE}", {job}, {size}, {colors}"#),
+            ),
+            (
+                "design_and_convert_p2s",
+                format!(r#"{script}: "{SHARE}", {out}: "salida", {job}, {size}, {colors}"#),
+            ),
+            (
+                "convert_to_bambu_p2s",
+                format!(r#""source_3mf": "a.3mf", {out}: "{SHARE}", {job}, {colors}"#),
+            ),
+            (
+                "convert_to_bambu_p2s",
+                format!(r#""source_3mf": "{SHARE}", {out}: "salida", {job}, {colors}"#),
+            ),
+        ] {
+            let arguments: Value = serde_json::from_str(&format!("{{{arguments}}}")).unwrap();
+            for (name, value) in arguments.as_object().unwrap() {
+                if value == r"\\servidor\piezas" {
+                    checked.push((tool.to_string(), name.clone()));
+                }
+            }
+            let request = CallToolRequestParams::new(tool)
+                .with_arguments(arguments.as_object().unwrap().clone());
+            let CallToolResponse::Complete(answer) =
+                server.run_tool(request, pending()).await.unwrap()
+            else {
+                panic!("se esperaba CallToolResponse::Complete");
+            };
+            let text = summary_text(&answer);
+            assert!(text.contains("es una ruta de red"), "{tool}: {text}");
+            assert_eq!(answer.is_error, Some(true), "{tool}");
+        }
+
+        // Un texto nuevo es una ruta, y se prueba arriba, o se apunta aquí porque no lo es.
+        const NOT_PATHS: [&str; 3] = ["job_name", "material", "script_code"];
+        for tool in Cad2BambuMcpServer::tools() {
+            for (name, schema) in tool.input_schema["properties"].as_object().unwrap() {
+                let is_text = schema.get("enum").is_none()
+                    && match &schema["type"] {
+                        Value::Array(types) => types.iter().any(|kind| kind == "string"),
+                        kind => kind == "string",
+                    };
+                let parameter = (tool.name.to_string(), name.clone());
+                assert!(
+                    !is_text || NOT_PATHS.contains(&&**name) || checked.contains(&parameter),
+                    "{parameter:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1757,6 +2209,7 @@ mod tests {
         expected: Arc<Mutex<Vec<ExpectedGeometry>>>,
         filaments: Arc<Mutex<Vec<String>>>,
         strengths: Arc<Mutex<Vec<Strength>>>,
+        layer_heights: Arc<Mutex<Vec<Option<f64>>>>,
         views: Vec<PathBuf>,
     }
 
@@ -1776,6 +2229,7 @@ mod tests {
                 expected: Arc::default(),
                 filaments: Arc::default(),
                 strengths: Arc::default(),
+                layer_heights: Arc::default(),
                 views: Vec::new(),
             }
         }
@@ -1883,6 +2337,7 @@ mod tests {
             let filament = req.printer.filament_profile_name.clone();
             self.filaments.lock().unwrap().push(filament);
             self.strengths.lock().unwrap().push(req.strength);
+            self.layer_heights.lock().unwrap().push(req.layer_height_mm);
             match self.scenario {
                 Scenario::ConvertFails => return Err(fake_failure()),
                 Scenario::ConvertHangs => pending().await,
@@ -2419,7 +2874,7 @@ mod tests {
             .0
             .iter()
             .filter(|tool| tool.description.as_deref().unwrap().contains(&download));
-        assert_eq!(announced.count(), 4, "las herramientas que ejecutan cad");
+        assert_eq!(announced.count(), 5, "las herramientas que ejecutan cad");
         let titles = |tools: &[Tool]| tools.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
         assert_eq!(
             titles(&spanish.0)[3].as_deref(),
@@ -2689,6 +3144,8 @@ Warnings:
                 toolchain: None,
                 toolchain_error: Some("x".into()),
                 loadable_filaments: None,
+                fits: FitRecord::default(),
+                fits_error: None,
             });
             assert!(text.contains(unasked), "{text}");
             let first = text.lines().next().unwrap();
@@ -2698,6 +3155,174 @@ Warnings:
                 assert!(!text.contains(other), "{text}");
             }
         }
+    }
+
+    fn fit_params() -> MakeFitTestParams {
+        MakeFitTestParams {
+            shape: FitShapeParam::Round,
+            peg: false,
+            diameter_mm: Some(22.0),
+            width_mm: None,
+            length_mm: None,
+            depth_mm: 7.0,
+            output_dir: output_dir(),
+            job_name: " rodamiento ".into(),
+            first_allowance_mm: 0.0,
+            layer_height_mm: None,
+            material: Some("PETG HF".into()),
+            strength: StrengthParam::Strong,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fit_test_is_sliced_like_the_part_and_waits_for_its_answer() {
+        let _language = use_in_this_thread(Language::En);
+        let engine = FakeEngine::new(Scenario::Succeeds);
+        let recorded = Mutex::new(Vec::new());
+        let record = |test| {
+            recorded.lock().unwrap().push(test);
+            Ok(())
+        };
+        let quiet = || Arc::new(NoopNotifier);
+        let done =
+            handle_make_fit_test(fit_params(), engine.discover(), quiet(), pending(), record).await;
+        assert_ne!(done.is_error, Some(true));
+        let text = summary_text(&done);
+        for part in [
+            "hole for an object of Ø22 mm, in Bambu PETG HF, strong, 0.2 mm layers",
+            "1: 0.00 mm, 2: 0.10 mm, 3: 0.20 mm, 4: 0.30 mm, 5: 0.40 mm",
+            "save_fit_result and job_name 'rodamiento'",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert_eq!(
+            *engine.filaments.lock().unwrap(),
+            ["Bambu PETG HF @BBL P2S"]
+        );
+        assert_eq!(*engine.strengths.lock().unwrap(), [Strength::Strong]);
+        let (size, bodies, fits, _) = engine.expected.lock().unwrap()[0].clone();
+        assert_eq!((size.unwrap()[2], bodies, fits.len()), (6.0, Some(1), 5));
+        let test = recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(test.job_name, "rodamiento");
+        assert_eq!(test.conditions.layer_height_mm, 0.2);
+
+        for fits in [
+            FitRecord {
+                tests: vec![test.clone()],
+                ..FitRecord::default()
+            },
+            FitRecord {
+                tests: vec![FitTest {
+                    answered: true,
+                    ..test
+                }],
+                ..FitRecord::default()
+            },
+        ] {
+            let waits = !fits.tests[0].answered;
+            let lines = fit_lines(&fits).join("\n");
+            assert_eq!(lines.contains("- rodamiento: hole for"), waits, "{lines}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peg_test_is_made_and_recorded_as_it_was_asked() {
+        let _language = use_in_this_thread(Language::En);
+        let engine = FakeEngine::new(Scenario::Succeeds);
+        let params = MakeFitTestParams {
+            peg: true,
+            first_allowance_mm: 0.5,
+            layer_height_mm: Some(0.12),
+            ..fit_params()
+        };
+        let recorded = Mutex::new(None);
+        let record = |test| {
+            *recorded.lock().unwrap() = Some(test);
+            Ok(())
+        };
+        let quiet = Arc::new(NoopNotifier);
+        let done = handle_make_fit_test(params, engine.discover(), quiet, pending(), record).await;
+        let text = summary_text(&done);
+        for part in [
+            "peg for a hole of Ø22 mm",
+            "1: 0.50 mm",
+            "5: 0.90 mm",
+            "try the object on each peg",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert_eq!(*engine.layer_heights.lock().unwrap(), [Some(0.12)]);
+        let (_, _, fits, _) = engine.expected.lock().unwrap()[0].clone();
+        assert!(fits.iter().all(|fit| fit.peg));
+        assert_eq!(fits[0].profile.diameter_mm, Some(21.5));
+        let test = recorded.lock().unwrap().take().unwrap();
+        assert!(test.conditions.peg);
+        assert_eq!(test.conditions.layer_height_mm, 0.12);
+        assert_eq!(test.allowances_mm, [0.5, 0.6, 0.7, 0.8, 0.9]);
+    }
+
+    #[tokio::test]
+    async fn a_fit_test_that_was_not_delivered_is_not_recorded() {
+        let never = |_| panic!("no se entregó nada");
+        for scenario in [
+            Scenario::ModelRejected,
+            Scenario::BuildFails,
+            Scenario::ConvertFails,
+        ] {
+            let engine = FakeEngine::new(scenario);
+            let quiet = Arc::new(NoopNotifier);
+            handle_make_fit_test(fit_params(), engine.discover(), quiet, pending(), never).await;
+        }
+        let wrong = MakeFitTestParams {
+            diameter_mm: None,
+            ..fit_params()
+        };
+        let engine = FakeEngine::new(Scenario::Succeeds);
+        let quiet = Arc::new(NoopNotifier);
+        let refused = handle_make_fit_test(wrong, engine.discover(), quiet, pending(), never).await;
+        assert_eq!(refused.is_error, Some(true));
+        assert_eq!(engine.builds.load(Ordering::SeqCst), 0);
+
+        let _language = use_in_this_thread(Language::En);
+        let quiet = Arc::new(NoopNotifier);
+        let fails = |_| Err(fake_failure());
+        let told =
+            handle_make_fit_test(fit_params(), engine.discover(), quiet, pending(), fails).await;
+        assert_ne!(told.is_error, Some(true), "la placa sirve igual");
+        assert!(summary_text(&told).contains("could not be recorded"));
+    }
+
+    #[test]
+    fn an_answer_says_how_to_use_the_allowance() {
+        let _language = use_in_this_thread(Language::En);
+        let params = SaveFitResultParams {
+            job_name: " rodamiento ".into(),
+            number: 3,
+            feel: FitFeelParam::Press,
+        };
+        for (peg, how) in [
+            (false, "add that allowance"),
+            (true, "subtract that allowance"),
+        ] {
+            let result = handle_save_fit_result(&params, |name, number, feel| {
+                assert_eq!((name, number, feel), ("rodamiento", 3, FitFeel::Press));
+                Ok(KnownFit {
+                    conditions: FitConditions {
+                        object: Profile::round(22.0, 7.0),
+                        peg,
+                        material: "Bambu PLA Basic".into(),
+                        layer_height_mm: 0.2,
+                        strength: Strength::Normal,
+                    },
+                    allowance_mm: 0.2,
+                    feel,
+                })
+            });
+            let text = summary_text(&result);
+            assert!(text.contains(how) && text.contains("0.2 mm"), "{text}");
+        }
+        let failed = handle_save_fit_result(&params, |_, _, _| Err(fake_failure()));
+        assert_eq!(failed.is_error, Some(true));
     }
 
     fn write_views(dir: &Path, sizes: [usize; 4]) -> Vec<PathBuf> {

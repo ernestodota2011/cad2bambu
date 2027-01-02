@@ -5,7 +5,7 @@ description: Design 3D models and printable parts for the Bambu Lab P2S with the
 
 # Parts for the Bambu Lab P2S with cad2bambu
 
-You write a build123d script. cad2bambu runs it on the person's PC, checks the result, renders four views and slices it. Tools: `build_parametric_model` to iterate, `design_and_convert_p2s` for the final files, `convert_to_bambu_p2s` for a .3mf that already exists, `inspect_logo` for a logo or drawing, `inspect_part` for a part that already exists.
+You write a build123d script. cad2bambu runs it on the person's PC, checks the result, renders four views and slices it. Tools: `build_parametric_model` to iterate, `design_and_convert_p2s` for the final files, `convert_to_bambu_p2s` for a .3mf that already exists, `inspect_logo` for a logo or drawing, `inspect_part` for a part that already exists, `make_fit_test` and `save_fit_result` to find the allowance of a fit.
 
 ## 1. Before any code, write down what was asked
 
@@ -21,7 +21,14 @@ Decide `expected_size_mm`, `expected_bodies` and `expected_fits` from the reques
 
 **Parts that must fit.** Ask for missing fit-critical dimensions before building. Ask for measured dimensions in millimetres or a dimensioned drawing of the mating part and the intended fit (press, sliding, or free rotation). For a spinner with a bearing, ask for its outside diameter and width, and for the shaft diameter if the design fits the inner race. Confirm the seat diameter and depth, and record any allowance as diametral or per side. Do not guess a fit-critical dimension.
 
-**Magnets and nuts inside.** A magnet or nut that stays inside goes in a hole closed on every side: the printer stops by itself to put it in. List the hole in `expected_fits`, with its outline seen from above. You do not add the pause, and the hole gets no supports. Ask for the measured size of the magnet. Unless the person already knows what works on their printer, make the hole 0.2 mm wider and 0.3 mm deeper than the magnet, leave at least 0.8 mm of plastic under and over it, and tell them it is a starting value, not one tested with their magnet: a small piece with one hole is a cheap test. A thinner wall between two magnets holds more. Say which way each magnet faces when the parts must attract each other, and repeat the note of the result that says at what height the printer stops. A hole left open on one end needs no pause: the magnet is glued in afterwards.
+**Which allowance.** Before choosing an allowance, call `check_environment`: it says which ones the person already tested. Use the one for the same material, a similar size and the fit they want, and tell them which one you used. If it knows none for that material, offer `make_fit_test`. Say what it is for: a small plate with five numbered holes, or pegs, to print before the whole part. Give it the real sizes of the object, without any allowance, and the material, layer height and strength of the finished part.
+
+- When the person says which number went in, and how, call `save_fit_result` once for each answer. Never save a guess. If they come back in another chat, `check_environment` lists the tests that wait for an answer.
+- If the object went into none of them, make another test with `first_allowance_mm` 0.5. If it was loose in all of them, use -0.5.
+- For a hole, add the allowance to the real size; for a peg, subtract it. It is the total, not per side.
+- If the person prefers to skip the test, choose a starting value and say that it is not tested.
+
+**Magnets and nuts inside.** A magnet or nut that stays inside goes in a hole closed on every side: the printer stops by itself to put it in. List the hole in `expected_fits`, with its outline seen from above. You do not add the pause, and the hole gets no supports. Ask for the measured size of the magnet. Unless the person already knows what works on their printer, make the hole 0.2 mm wider and 0.3 mm deeper than the magnet, leave at least 0.8 mm of plastic under and over it, and tell them it is a starting value, not one tested with their magnet. `make_fit_test` gives the right width. A thinner wall between two magnets holds more. Say which way each magnet faces when the parts must attract each other, and repeat the note of the result that says at what height the printer stops. A hole left open on one end needs no pause: the magnet is glued in afterwards.
 
 **Material.** Ask which material the person will print with and pass it in `material`. If they already said it, do not ask again. The box and the spool say the brand and the type. For Bambu Lab filament use its name, such as `Bambu PETG HF`; for any other brand use the one that starts with `Generic`. If they do not know, use `Bambu PLA Basic` and tell them. The whole part is printed in one material. Ask this together with your other questions, in one message.
 

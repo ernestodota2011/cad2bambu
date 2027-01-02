@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-/// Copia del ejecutable con su `config.json` y sin toolchain: nada de la PC de pruebas se usa.
+/// Copia del ejecutable con sus ajustes y sin toolchain: nada de la PC de pruebas se usa.
 struct Installed {
     root: TempDir,
     exe: PathBuf,
@@ -19,11 +19,15 @@ impl Installed {
         fs::create_dir(&dir).unwrap();
         let exe = dir.join("cad2bambu.exe");
         fs::copy(env!("CARGO_BIN_EXE_cad2bambu"), &exe).unwrap();
-        Self { root, exe }
+        let app = Self { root, exe };
+        fs::create_dir_all(app.config().parent().unwrap()).unwrap();
+        app
     }
 
     fn config(&self) -> PathBuf {
-        self.exe.with_file_name("config.json")
+        ["estado", "cad2bambu", "config.json"]
+            .iter()
+            .fold(self.root.path().to_path_buf(), |at, name| at.join(name))
     }
 
     fn command(&self, language: &str, args: &[&str]) -> Command {
@@ -151,8 +155,8 @@ fn convert_rejects_twenty_one_colors_before_looking_for_the_programs() {
     }
 }
 
-/// Una llamada a `design_and_convert_p2s` por el servidor de verdad. Devuelve el texto del error.
-fn design(app: &Installed, out_dir: &Path, colors: Value, loadable: Option<usize>) -> String {
+/// Una llamada a una herramienta por el servidor de verdad, abierto solo para ella.
+fn call(app: &Installed, tool: &str, arguments: Value) -> Value {
     let mut server = app
         .command("es", &["mcp", "--no-notify"])
         .stdin(Stdio::piped())
@@ -161,18 +165,6 @@ fn design(app: &Installed, out_dir: &Path, colors: Value, loadable: Option<usize
         .spawn()
         .unwrap();
     let mut stdin = server.stdin.take().unwrap();
-    let mut arguments = json!({
-        "script_code": "print('no debe correr')",
-        "output_dir": out_dir,
-        "job_name": "pieza",
-        "expected_size_mm": [40, 31, 48],
-        "expected_bodies": 1,
-        "expected_fits": [],
-        "filament_colors": colors,
-    });
-    if let Some(count) = loadable {
-        arguments["loadable_filaments"] = json!(count);
-    }
     for message in [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18",
@@ -181,7 +173,7 @@ fn design(app: &Installed, out_dir: &Path, colors: Value, loadable: Option<usize
         }}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "design_and_convert_p2s",
+            "name": tool,
             "arguments": arguments,
         }}),
     ] {
@@ -194,11 +186,69 @@ fn design(app: &Installed, out_dir: &Path, colors: Value, loadable: Option<usize
         .expect("el servidor responde a la llamada");
     drop(stdin);
     server.wait().unwrap();
+    reply["result"].clone()
+}
 
-    assert_eq!(reply["result"]["isError"], true, "{reply}");
+fn answer(result: &Value) -> &str {
+    result["content"][0]["text"].as_str().unwrap()
+}
+
+/// Devuelve el texto del error de `design_and_convert_p2s`.
+fn design(app: &Installed, out_dir: &Path, colors: Value, loadable: Option<usize>) -> String {
+    let mut arguments = json!({
+        "script_code": "print('no debe correr')",
+        "output_dir": out_dir,
+        "job_name": "pieza",
+        "expected_size_mm": [40, 31, 48],
+        "expected_bodies": 1,
+        "expected_fits": [],
+        "filament_colors": colors,
+    });
+    if let Some(count) = loadable {
+        arguments["loadable_filaments"] = json!(count);
+    }
+    let result = call(app, "design_and_convert_p2s", arguments);
+    assert_eq!(result["isError"], true, "{result}");
     assert!(!out_dir.exists(), "ni el script se llegó a escribir");
-    let error = reply["result"]["content"][0]["text"].as_str().unwrap();
-    error.to_string()
+    answer(&result).to_string()
+}
+
+#[test]
+fn a_tested_fit_is_saved_and_listed_in_another_chat() {
+    let app = Installed::new();
+    let fits = app.config().with_file_name("fits.json");
+    let waiting = json!({"known": [], "tests": [{
+        "job_name": "rodamiento",
+        "object": {"shape": "round", "diameter_mm": 22.0, "depth_mm": 7.0},
+        "peg": false,
+        "material": "Bambu PETG HF",
+        "layer_height_mm": 0.2,
+        "strength": "normal",
+        "allowances_mm": [0.0, 0.1, 0.2, 0.3, 0.4],
+    }]});
+    fs::write(&fits, waiting.to_string()).unwrap();
+    let pending = "- rodamiento: hueco para un objeto de Ø22 mm, en Bambu PETG HF, capas de 0.2 mm";
+    let tested = "en Bambu PETG HF, capas de 0.2 mm: con 0.2 mm de holgura entra a mano, sin juego";
+    let listed = || {
+        let result = call(&app, "check_environment", json!({}));
+        let text = answer(&result).to_string();
+        (text.contains(pending), text.contains(tested))
+    };
+    assert_eq!(listed(), (true, false));
+
+    let save = |name: &str| {
+        let arguments = json!({"job_name": name, "number": 3, "feel": "slide"});
+        call(&app, "save_fit_result", arguments)
+    };
+    assert_eq!(save("otra")["isError"], true);
+    assert_eq!(
+        read_json(&fits),
+        waiting,
+        "un nombre que no existe no cambia nada"
+    );
+    let saved = save("rodamiento");
+    assert!(answer(&saved).contains(tested), "{saved}");
+    assert_eq!(listed(), (false, true));
 }
 
 #[test]

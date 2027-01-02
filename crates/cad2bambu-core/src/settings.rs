@@ -61,7 +61,8 @@ fn read<T: DeserializeOwned>(
     by_default: T,
     options: &str,
 ) -> Result<T, CoreError> {
-    let config = read_config(path).map_err(|why| unreadable(path, &why))?;
+    let (path, config) = read_config(path);
+    let config = config.map_err(|why| unreadable(&path, &why))?;
     let Some(value) = config.get(key) else {
         return Ok(by_default);
     };

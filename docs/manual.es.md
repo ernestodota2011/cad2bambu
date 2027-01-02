@@ -19,6 +19,7 @@ cad2bambu es una herramienta local para Windows. Conecta Claude, ChatGPT/Codex y
 - [La ventana de cad2bambu](#la-ventana-de-cad2bambu)
 - [Uso](#uso)
 - [Cómo imprimir](#cómo-imprimir)
+- [Prueba de encaje](#prueba-de-encaje)
 - [Protección contra piezas incompletas](#protección-contra-piezas-incompletas)
 - [Vistas con medidas y letras](#vistas-con-medidas-y-letras)
 - [Carpeta de salida de cada trabajo](#carpeta-de-salida-de-cada-trabajo)
@@ -35,7 +36,7 @@ cad2bambu es una herramienta local para Windows. Conecta Claude, ChatGPT/Codex y
 1. Ejecuta `cad` sobre un script de Python que construye la pieza. Comprueba que cada malla esté cerrada y que la pieza quepa en la cama de la P2S (256 × 256 × 256 mm).
 2. Empaqueta el modelo en un proyecto P2S con el perfil aplanado de la Bambu Lab P2S: boquilla de 0,4 mm, Textured PEI Plate, proceso `0.20mm Standard @BBL P2S` y el filamento del material que elijas, Bambu PLA Basic si no dices otro.
 3. Lamina el proyecto con Bambu Studio, sin abrir su ventana, y pone soportes solo donde hacen falta. Con 2 o más colores, coloca el diseño entero en la cama con torre de purga. El resultado queda listo para imprimir.
-4. Ofrece el mismo trabajo como CLI y como servidor MCP por stdio, con seis herramientas.
+4. Ofrece el mismo trabajo como CLI y como servidor MCP por stdio, con ocho herramientas.
 5. Tiene una ventana para conectar tus apps de IA, ver tus últimas piezas, revisar esta PC y cambiar los ajustes.
 
 ```mermaid
@@ -63,12 +64,12 @@ Windows 10 u 11 x64, con al menos 2,5 GiB libres en la unidad donde se instala c
 
 ## Instalación
 
-Descarga `cad2bambu-setup-0.6.4-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Descarga `cad2bambu-setup-0.7.0-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 El instalador no lleva la firma que busca Windows, así que SmartScreen puede mostrarte un aviso. Antes, compara el archivo con el SHA-256 publicado en la página de la versión. En PowerShell, desde la carpeta donde lo guardaste:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.6.4-x64.exe
+Get-FileHash .\cad2bambu-setup-0.7.0-x64.exe
 ```
 
 Si los dos valores coinciden, elige **Más información** y luego **Ejecutar de todas formas**. Si no coinciden, no ejecutes el archivo.
@@ -131,7 +132,7 @@ Tus ajustes se conservan en los dos casos. Si hay un trabajo en curso, no se cie
 
 El desinstalador borra la carpeta del programa, `tools\cad\`, la entrada del PATH y las tres variables que creó el instalador. También quita las entradas de cad2bambu y la skill. Deja sin tocar una skill que hayas cambiado y cualquier archivo que no pudo leer, y te indica cuáles. Si hay un trabajo en curso o cad2bambu está abierto, primero te pide que esperes o que lo cierres.
 
-No borra tus piezas. Sí borra la lista de últimas piezas que enseña la ventana. Deja `~/.cache/cad`, la carpeta de descargas de cad (hasta cerca de 1 GB), porque otra instalación de cad puede usarla; si no usas cad para nada más, puedes borrarla.
+No borra tus piezas. Sí borra tus ajustes, las holguras que probaste y la lista de últimas piezas que enseña la ventana. Deja `~/.cache/cad`, la carpeta de descargas de cad (hasta cerca de 1 GB), porque otra instalación de cad puede usarla; si no usas cad para nada más, puedes borrarla.
 
 ### Pedir ayuda
 
@@ -139,7 +140,7 @@ Abre un caso en [github.com/ernestodota2011/cad2bambu/issues](https://github.com
 
 ## Idioma
 
-El instalador pregunta si quieres español o inglés y guarda la elección en `config.json`, junto a `cad2bambu.exe`. Para cambiarla después, usa los ajustes de la ventana o ejecuta `cad2bambu language es` o `cad2bambu language en`; sin valor, `cad2bambu language` muestra el idioma activo y de dónde sale. La variable `CAD2BAMBU_LANG=es` o `CAD2BAMBU_LANG=en` tiene prioridad sobre la elección guardada. Si no hay elección, cad2bambu usa español cuando Windows está en español y, si no, inglés. Después de cambiar el idioma, reinicia tu app de IA para que el servidor MCP lo tome.
+El instalador pregunta si quieres español o inglés y guarda la elección en `%USERPROFILE%\.local\state\cad2bambu\config.json`, el archivo de ajustes que comparten la ventana y todas tus apps de IA. Para cambiarla después, usa los ajustes de la ventana o ejecuta `cad2bambu language es` o `cad2bambu language en`; sin valor, `cad2bambu language` muestra el idioma activo y de dónde sale. La variable `CAD2BAMBU_LANG=es` o `CAD2BAMBU_LANG=en` tiene prioridad sobre la elección guardada. Si no hay elección, cad2bambu usa español cuando Windows está en español y, si no, inglés. Después de cambiar el idioma, reinicia tu app de IA para que el servidor MCP lo tome.
 
 ## La ventana de cad2bambu
 
@@ -196,7 +197,7 @@ Con un solo AMS de 4 ranuras, ejecuta `cad2bambu filaments 4`. Desde una app de 
 
 ### Herramientas MCP
 
-Cuando una app de IA se conecta, ve seis herramientas:
+Cuando una app de IA se conecta, ve ocho herramientas:
 
 - `check_environment`: revisa Windows, Bambu Studio y el perfil P2S.
 - `build_parametric_model`: construye el modelo con cad, revisa la cama y devuelve las cuatro vistas como imágenes, para que la IA vea la pieza.
@@ -204,8 +205,10 @@ Cuando una app de IA se conecta, ve seis herramientas:
 - `design_and_convert_p2s`: construye y valida el script y, solo si pasa y cabe en el volumen de impresión de 256 × 256 × 256 mm, genera el proyecto y el archivo laminado. Si la validación falla, devuelve los hallazgos sin laminar. Los dos casos incluyen las cuatro vistas. El modelo y su `validation.json` se guardan antes de laminar, así que no se pierden si el laminado falla o la app corta la espera.
 - `inspect_logo`: lee el archivo PNG, JPG, WebP o SVG de un logo o un dibujo y devuelve su alto para el ancho que elijas, sus colores, cuántos cuerpos salen de cada uno y qué se pierde por ser más fino que 0,8 mm.
 - `inspect_part`: abre una pieza que ya existe, en STL, 3MF o STEP, y devuelve su tamaño, sus cuerpos, sus agujeros con sus medidas y las cuatro vistas. Con eso la app puede agrandar un agujero, cortarla, añadirle algo o cambiarle la escala.
+- `make_fit_test`: hace una placa pequeña con cinco huecos, o espigas, numerados para un objeto real, como un rodamiento, un imán o un eje. Cada número es 0,1 mm más holgado que el anterior.
+- `save_fit_result`: guarda qué número dice la persona que le sirvió y cómo entra. `check_environment` lo recuerda en las piezas siguientes.
 
-Las dos herramientas que construyen un modelo no reemplazan una pieza que ya está lista para imprimir: una corrección va con otro nombre, como `caja-v2`, y la anterior queda intacta. `convert_to_bambu_p2s` tampoco lo hace si le das otro archivo; con el modelo de esa misma pieza la lamina de nuevo. Los comandos `build` y `convert` sí la reemplazan.
+Las herramientas que construyen un modelo no reemplazan una pieza que ya está lista para imprimir: una corrección va con otro nombre, como `caja-v2`, y la anterior queda intacta. `convert_to_bambu_p2s` tampoco lo hace si le das otro archivo; con el modelo de esa misma pieza la lamina de nuevo. Los comandos `build` y `convert` sí la reemplazan.
 
 Las vistas forman parte de la respuesta a tu app de IA, así que llegan a su servicio de IA igual que el resto del chat. Si son demasiado grandes para una sola respuesta, o un archivo no se puede leer, la respuesta da la ruta de cada vista que falta.
 
@@ -224,6 +227,22 @@ El resumen dice también qué preparar para cada material: cerrar la puerta y la
 Para cambiar algo, como el relleno o la posición, abre el proyecto `<nombre>.3mf`, haz el cambio y pulsa **Laminar placa**. Para imprimir con otro material, pide que la pieza se lamine con ese.
 
 Los filamentos se numeran en el orden de tus colores, y el resumen dice en qué ranura del AMS cargar cada uno. Si los tienes en otras, elígelas en Bambu Studio al enviar la impresión.
+
+## Prueba de encaje
+
+Un imán, un rodamiento o un eje entra o no entra por una o dos décimas de milímetro, y eso depende de tu filamento y de tu impresora. Con una prueba lo sabes antes de imprimir la pieza entera.
+
+1. Pídesela a tu app de IA: «hazme una prueba de encaje para un rodamiento de 22 mm en PETG». Mide el objeto real con un calibre.
+2. Imprime la placa. Lleva cinco huecos con su número grabado, cada uno 0,1 mm más holgado que el anterior. Si es tu pieza la que entra en el objeto, lleva cinco espigas.
+3. Mete el objeto por la cara de los números, del 5 al 1 y sin forzar. Sale empujando desde abajo.
+4. Dile a la app cuál entra y cómo: «el 2 a presión y el 3 a mano».
+
+cad2bambu guarda esa holgura con su material. Tu app la usa en las piezas siguientes y te lo dice, también en un chat nuevo. Si no entra en ninguno, o queda flojo en todos, pide otra prueba más holgada o más apretada.
+
+- Usa el mismo filamento, la misma altura de capa y la misma resistencia que tendrá la pieza.
+- Sirve para objetos de 1 a unos 75 mm, redondos, hexagonales, rectangulares, con forma de ranura o de D. No sirve para roscas.
+- El hueco se prueba de pie, como sale en la placa. Uno tumbado en la pieza puede quedar distinto.
+- Las holguras se guardan en `%USERPROFILE%\.local\state\cad2bambu\fits.json`, para que las vean todas tus apps de IA. Actualizar las conserva y desinstalar las borra. No salen de tu PC, salvo en la respuesta a tu app de IA.
 
 ## Protección contra piezas incompletas
 
@@ -396,7 +415,8 @@ El instalador y setup también definen `CAD_TELEMETRY`, `CAD_UPDATE_CHECK` y `DO
 
 - **Logos de colores lisos.** Cada tono del logo pasa al filamento más parecido. Una foto o un degradado se reduce a pocos colores lisos. Un fondo liso no se imprime, salvo que lo pidas. En un SVG, el texto tiene que estar convertido en trazos; si no, guárdalo como PNG. Pegar la imagen en el chat no basta: da la ruta del archivo.
 - **Piezas de otra persona.** Un STEP se modifica como si la pieza fuera tuya. Un STL o un 3MF solo tiene triángulos: se puede cortar, perforar, unir y escalar, y se miden sus agujeros redondos, pero no cambiar el radio de una curva. Admite hasta 60 000 triángulos, y una pieza cerca del tope tarda unos tres minutos. Sus colores no se conservan: dile a la app cuáles quieres. Si la malla está rota o pesa demasiado, el error explica cómo arreglarla en Bambu Studio.
-- **Los scripts se ejecutan con tus permisos de Windows.** La protección contra piezas incompletas detecta errores; no contiene un script malicioso. Ejecuta solo scripts en los que confíes.
+- **Los scripts se ejecutan con tus permisos de Windows.** La protección contra piezas incompletas detecta errores; no contiene un script malicioso. Ejecuta solo scripts en los que confíes. Las dos herramientas que ejecutan un script lo declaran así, y tu app de IA puede pedirte permiso cada vez que las usa. Codex lo hace, según cómo tengas sus permisos.
+- **Sin rutas de red.** Las herramientas de la app de IA rechazan las que empiezan por `\\servidor`: con solo abrirlas, Windows le manda a ese servidor una prueba de tu contraseña. Copia el archivo a tu PC. Una unidad de red con letra, como `Z:`, sí vale. Los comandos de la terminal no lo comprueban, y un script puede abrir la ruta que quiera.
 - **Un extrusor por pieza.** Cada pieza usa un filamento, el que coincide con su color. No hay colores por cara. Si pides 2 o más colores, una pieza con un color que no pediste, o a la que el script no le dio ninguno, se rechaza. Solo en un `.3mf` de otro origen que no guarda colores se reparten por orden, con un aviso.
 - **Una sola placa.** Las piezas conservan la posición que tienen en el diseño, una respecto a otra. Si el conjunto entero empieza por encima de la cama, baja hasta apoyarse. Por eso el diseño entero debe caber en una placa de la P2S (256 × 256 × 256 mm). Con 2 o más colores, la torre de purga también ocupa sitio. Si algo no cabe, `build` lo rechaza y `convert` no lo lamina. Un `.3mf` de otro origen, sin `validation.json`, lo acomoda el laminador: puede girarlo o bajarlo a la cama, y un aviso lo dice.
 - **Los cambios de color gastan plástico.** Cada capa con dos colores es un cambio, y el resultado dice cuántos gramos se van en ellos. Gasta menos un color que solo tiene el fondo que se ve. En una placa de 60 × 40 × 10 mm, una franja que la atraviesa entera lleva el laminado a 40 g y 1 h 49 min; con 0,6 mm de fondo se queda en 13 g y 27 min.
@@ -412,8 +432,8 @@ Requisitos: el toolchain de Rust fijado en `rust-toolchain.toml`, y para el inst
 
 - `cargo xtask check`: revisa las reglas del repositorio (archivos obligatorios, versiones de dependencias y comentarios) y luego ejecuta `cargo fmt --check`, `cargo clippy --workspace --all-targets` y `cargo test --workspace`.
 - `cargo xtask dist`: ejecuta `check` y luego compila `cad2bambu.exe` y `cad2bambu-panel.exe` en modo release con el runtime de C estático, en `dist\`, sustituyendo las rutas locales por nombres fijos, y genera `dist\THIRD_PARTY_LICENSES.txt`. Falla si un binario aún necesita `VCRUNTIME140.dll`, si contiene tu carpeta de usuario, tu nombre de usuario o la ruta del repositorio, o si una crate enlazada no trae el texto de su licencia.
-- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad` y Bambu Studio de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.6.4-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
-- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.6.4-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
+- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad` y Bambu Studio de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.7.0-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
+- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.7.0-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
 
 `cargo xtask installer` necesita estas variables:
 

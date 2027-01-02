@@ -217,10 +217,11 @@ fn from_config(
     path: &Path,
     warnings: &mut Vec<LanguageWarning>,
 ) -> Option<(Language, LanguageSource)> {
-    let config = match read_config(path) {
+    let (path, config) = read_config(path);
+    let config = match config {
         Ok(config) => config,
         Err(why) => {
-            warnings.push(LanguageWarning::UnreadableConfig(path.to_path_buf(), why));
+            warnings.push(LanguageWarning::UnreadableConfig(path, why));
             return None;
         }
     };
@@ -228,12 +229,9 @@ fn from_config(
     let language = value.as_str().and_then(Language::from_code);
     if language.is_none() {
         let value = value.to_string();
-        warnings.push(LanguageWarning::UnknownConfigValue(
-            path.to_path_buf(),
-            value,
-        ));
+        warnings.push(LanguageWarning::UnknownConfigValue(path.clone(), value));
     }
-    Some((language?, LanguageSource::Config(path.to_path_buf())))
+    Some((language?, LanguageSource::Config(path)))
 }
 
 /// Cambia solo el idioma de `config.json`; las demás claves se conservan.

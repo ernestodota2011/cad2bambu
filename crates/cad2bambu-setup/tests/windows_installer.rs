@@ -374,7 +374,8 @@ fn the_path_comes_back_exactly_as_it_was() {
             ],
             "{time}"
         );
-        assert!(pc.path("app/config.json").is_file());
+        assert!(pc.path("home/cad2bambu/config.json").is_file());
+        assert!(!pc.path("app/config.json").exists());
     }
     assert_eq!(pc.uninstall().0, 0);
     assert_eq!(pc.values(), [expandable(THEIRS), None, None, None]);
@@ -438,6 +439,9 @@ fn updating_from_0_1_0_and_uninstalling_leaves_nothing_behind() {
     assert_eq!(pc.install(&old, "add_to_path").0, 0);
     let after_old = pc.values();
     let config = pc.path("app/config.json");
+    let shared = pc.path("home/cad2bambu/config.json");
+    // El instalador de entonces llamó al programa de ahora, que ya guarda en el sitio nuevo.
+    let _ = fs::remove_file(&shared);
     fs::write(&config, "{\n  \"language\": \"en\",\n  \"suyo\": 1\n}\n").unwrap();
     let theirs = fs::read(&config).unwrap();
     let under_way = pc.path("datos-panel/updates/state.json");
@@ -448,14 +452,24 @@ fn updating_from_0_1_0_and_uninstalling_leaves_nothing_behind() {
 
     // Como la lanzaría un gestor de programas: sin idioma ni tareas, que se recuerdan.
     let dir = format!("/DIR={}", pc.app());
-    let mut child = pc
-        .command(&new)
-        .args(["/VERYSILENT", "/NORESTART", &dir])
-        .spawn()
-        .unwrap();
-    assert_eq!(wait(&mut child), 0);
+    let update = || {
+        let mut child = pc
+            .command(&new)
+            .args(["/VERYSILENT", "/NORESTART", &dir])
+            .spawn()
+            .unwrap();
+        assert_eq!(wait(&mut child), 0);
+    };
+    update();
     assert_eq!(pc.values(), after_old);
     assert_eq!(fs::read(&config).unwrap(), theirs);
+    assert!(!shared.exists());
+    // Lo mismo cuando los ajustes ya están en su sitio nuevo.
+    fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    fs::rename(&config, &shared).unwrap();
+    update();
+    assert_eq!(fs::read(&shared).unwrap(), theirs);
+    assert!(!config.exists());
     let installed = fs::read(pc.path("app/cad2bambu.exe")).unwrap();
     assert!(installed == fs::read(built_exe()).unwrap());
     assert!(pc.path("app/cad2bambu-panel.exe").is_file());

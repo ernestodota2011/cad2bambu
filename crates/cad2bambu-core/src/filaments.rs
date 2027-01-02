@@ -75,9 +75,10 @@ fn resolve(config: Option<&Path>) -> FilamentSlots {
     let Some(path) = config else {
         return by_default(None);
     };
-    let settings = match read_config(path) {
+    let (path, settings) = read_config(path);
+    let settings = match settings {
         Ok(settings) => settings,
-        Err(why) => return by_default(Some(SlotsWarning::UnreadableConfig(path.into(), why))),
+        Err(why) => return by_default(Some(SlotsWarning::UnreadableConfig(path, why))),
     };
     let Some(value) = settings.get(CONFIG_KEY) else {
         return by_default(None);
@@ -85,11 +86,11 @@ fn resolve(config: Option<&Path>) -> FilamentSlots {
     match value.as_u64().and_then(in_range) {
         Some(count) => FilamentSlots {
             count,
-            source: SlotsSource::Config(path.into()),
+            source: SlotsSource::Config(path),
             warning: None,
         },
         None => by_default(Some(SlotsWarning::InvalidConfigValue(
-            path.into(),
+            path,
             value.to_string(),
         ))),
     }

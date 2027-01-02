@@ -12,12 +12,34 @@ pub(crate) const CONFIG_FILE: &str = "config.json";
 /// Guardar toma milisegundos: quien tarda más está colgado.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// `config.json` vive junto al ejecutable: ahí lo deja el instalador.
+/// Donde se guardan los ajustes de la persona, para todas sus apps de IA.
 pub fn config_path() -> Option<PathBuf> {
-    Some(env::current_exe().ok()?.parent()?.join(CONFIG_FILE))
+    Some(state::dir().ok()?.join(CONFIG_FILE))
 }
 
-pub(crate) fn read_config(path: &Path) -> Result<Map<String, Value>, String> {
+/// El archivo que vale ahora: hasta que se guarda algo, el que la 0.6.4 y anteriores dejaban junto al
+/// ejecutable. Si no se puede saber si está, se intenta leer: el fallo se dice, no se da por vacío.
+/// Se decide en cada lectura, porque otro proceso puede guardar mientras este sigue abierto.
+fn in_use(path: &Path) -> PathBuf {
+    let before = || Some(env::current_exe().ok()?.parent()?.join(CONFIG_FILE));
+    if config_path().as_deref() == Some(path)
+        && matches!(path.try_exists(), Ok(false))
+        && let Some(before) = before()
+        && !matches!(before.try_exists(), Ok(false))
+    {
+        return before;
+    }
+    path.to_path_buf()
+}
+
+/// Los ajustes y el archivo del que salen, que es el que hay que nombrar si algo está mal.
+pub(crate) fn read_config(path: &Path) -> (PathBuf, Result<Map<String, Value>, String>) {
+    let path = in_use(path);
+    let read = read_file(&path);
+    (path, read)
+}
+
+fn read_file(path: &Path) -> Result<Map<String, Value>, String> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
@@ -42,7 +64,7 @@ pub(crate) fn unreadable(path: &Path, why: &str) -> CoreError {
 }
 
 /// La ventana, una app de IA y el instalador pueden guardar a la vez: sin turno, uno borraría lo del otro.
-fn take_turn() -> Result<fs::File, CoreError> {
+pub(crate) fn take_turn() -> Result<fs::File, CoreError> {
     let dir = state::dir()?;
     fs::create_dir_all(&dir).map_err(io_err)?;
     lock_within(&dir.join("config.lock"), SAVE_TIMEOUT)?.ok_or_else(|| {
@@ -68,7 +90,8 @@ pub(crate) fn save_key(
     not_saved: impl FnOnce(&str) -> String,
 ) -> Result<(), CoreError> {
     let _turn = take_turn()?;
-    let mut config = read_config(path).map_err(|why| unreadable(path, &why))?;
+    let (current, config) = read_config(path);
+    let mut config = config.map_err(|why| unreadable(&current, &why))?;
     config.insert(key.into(), value);
     write_atomic(path, |file| {
         writeln!(file, "{:#}", Value::Object(config)).map_err(io_err)
@@ -95,7 +118,7 @@ mod tests {
             drop(other_process);
             saving.join().unwrap().unwrap();
         });
-        let saved = Value::Object(read_config(&path).unwrap());
+        let saved = Value::Object(read_config(&path).1.unwrap());
         assert_eq!(saved, serde_json::json!({"theirs": 2, "mine": 1}));
     }
 }

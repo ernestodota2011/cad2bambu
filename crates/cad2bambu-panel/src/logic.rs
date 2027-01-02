@@ -35,8 +35,8 @@ pub fn unexpected(why: &str) -> CoreError {
 fn config_file() -> Answer<PathBuf> {
     config::config_path().ok_or_else(|| {
         unexpected(&tr!(
-            es: "Windows no dice en qué carpeta está cad2bambu",
-            en: "Windows does not say which folder cad2bambu is in",
+            es: "Windows no indica cuál es la carpeta de tu usuario",
+            en: "Windows does not say which folder is your user folder",
         ))
     })
 }

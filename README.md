@@ -6,9 +6,9 @@
 
 Write something like "make me a box with a lid" to Claude, ChatGPT/Codex or Antigravity, and cad2bambu gives you a file that is ready to print on the Bambu Lab P2S, in one or several colors. You do not need to know 3D design or programming.
 
-[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.6.4/cad2bambu-setup-0.6.4-x64.exe)
+[![Download for Windows](docs/assets/download.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.7.0/cad2bambu-setup-0.7.0-x64.exe)
 
-Version 0.6.4 · Windows 10 or 11, 64-bit · about 19 MB · free
+Version 0.7.0 · Windows 10 or 11, 64-bit · about 19 MB · free
 
 ![A blue box and its orange lid on the printer plate](docs/assets/box-with-lid.png)
 
@@ -39,6 +39,10 @@ Copy this message into your AI app and change it as you like:
 It can also carry your logo. Say where the file is, as a PNG, JPG or SVG:
 
 > Use cad2bambu to make me an 80 × 50 mm plate with my logo in its colors. The file is `C:\Users\Ana\Pictures\logo.png`.
+
+If something has to go into the part, ask first for a small test to find out how loose the fit must be:
+
+> Use cad2bambu to make me a fit test for a bearing 22 mm in diameter and 7 mm high, in PETG.
 
 If you already have a part as an STL, 3MF or STEP, you can ask for a change:
 

@@ -6,9 +6,9 @@
 
 Le escribes a Claude, ChatGPT/Codex o Antigravity algo como «hazme una caja con tapa», y cad2bambu te entrega el archivo listo para imprimir en la Bambu Lab P2S, de uno o de varios colores. No tienes que saber diseñar en 3D ni programar.
 
-[![Descargar para Windows](docs/assets/descargar.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.6.4/cad2bambu-setup-0.6.4-x64.exe)
+[![Descargar para Windows](docs/assets/descargar.svg)](https://github.com/ernestodota2011/cad2bambu/releases/download/v0.7.0/cad2bambu-setup-0.7.0-x64.exe)
 
-Versión 0.6.4 · Windows 10 u 11 de 64 bits · unos 19 MB · gratis
+Versión 0.7.0 · Windows 10 u 11 de 64 bits · unos 19 MB · gratis
 
 ![Una caja azul y su tapa naranja sobre la placa de la impresora](docs/assets/box-with-lid.png)
 
@@ -39,6 +39,10 @@ Copia este mensaje en tu app de IA y cámbialo a tu gusto:
 También puede llevar tu logo. Dile dónde está el archivo, en PNG, JPG o SVG:
 
 > Usa cad2bambu para hacerme una placa de 80 × 50 mm con mi logo en sus colores. El archivo es `C:\Users\Ana\Pictures\logo.png`.
+
+Si algo tiene que entrar en la pieza, pide antes una prueba pequeña para saber cuánta holgura necesita:
+
+> Usa cad2bambu para hacerme una prueba de encaje de un rodamiento de 22 mm de diámetro y 7 mm de alto, en PETG.
 
 Si ya tienes una pieza en STL, 3MF o STEP, puedes pedir un cambio:
 

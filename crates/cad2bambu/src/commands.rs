@@ -933,8 +933,8 @@ fn run_language(change_to: Option<Language>) -> ExitCode {
             eprintln!(
                 "{}",
                 tr!(
-                    es: "No se pudo determinar la carpeta de cad2bambu.exe para guardar el idioma.",
-                    en: "Could not find the folder of cad2bambu.exe to save the language.",
+                    es: "Windows no indica cuál es la carpeta de tu usuario, y ahí se guarda el idioma.",
+                    en: "Windows does not say which folder is your user folder, where the language is saved.",
                 )
             );
             return ExitCode::FAILURE;
@@ -972,8 +972,8 @@ fn run_filaments(change_to: Option<usize>) -> ExitCode {
             eprintln!(
                 "{}",
                 tr!(
-                    es: "No se pudo determinar la carpeta de cad2bambu.exe para guardar el ajuste.",
-                    en: "Could not find the folder of cad2bambu.exe to save the setting.",
+                    es: "Windows no indica cuál es la carpeta de tu usuario, y ahí se guarda el ajuste.",
+                    en: "Windows does not say which folder is your user folder, where the setting is saved.",
                 )
             );
             return ExitCode::FAILURE;

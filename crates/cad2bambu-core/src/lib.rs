@@ -16,11 +16,13 @@ pub mod engine;
 mod expected;
 pub mod extruders;
 pub mod filaments;
+mod fit_test;
 mod fits;
 pub mod handoff;
 pub mod history;
 pub mod job;
 pub mod lang;
+mod local_path;
 mod logo;
 pub mod manifest;
 mod materials;
@@ -54,9 +56,14 @@ pub use converter::{convert_for_printer, parse_slice_summary, validate_layer_hei
 pub use engine::{ConversionEngine, LocalConversionEngine};
 pub use expected::validate_expected_geometry;
 pub use extruders::{ItemExtruders, plan_item_extruders};
+pub use fit_test::{
+    FitConditions, FitFeel, FitRecord, FitTest, FitTestPlan, KnownFit, plan_fit_test,
+    record_fit_test, save_fit_result,
+};
 pub use fits::{ExpectedDistance, ExpectedFit};
 pub use job::{JobLease, unless_cancelled, validate_job_name};
 pub use lang::Language;
+pub use local_path::local_path;
 pub use logo::{LogoReport, LogoRequest, LogoZone, inspect_logo};
 pub use manifest::{JobManifest, MANIFEST_SCHEMA_VERSION, ManifestFiles, ManifestPrinter};
 pub use materials::MATERIALS;

@@ -94,7 +94,7 @@ impl PrinterSpec {
         tips
     }
 
-    pub(crate) fn material(&self) -> &str {
+    pub fn material(&self) -> &str {
         let profile = self.filament_profile_name.as_str();
         profile.split_once(" @").map_or(profile, |(name, _)| name)
     }

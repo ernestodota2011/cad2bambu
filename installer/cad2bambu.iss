@@ -5,7 +5,7 @@
 #ifndef IdApp
   #define IdApp "{{8D6B5A3C-4B3D-4F55-9D5E-8B59B4E2A711}"
 #endif
-#define MyAppVersion "0.6.4"
+#define MyAppVersion "0.7.0"
 #define MyAppPublisher "AetherLogik"
 #define MyAppURL "https://github.com/ernestodota2011/cad2bambu"
 #define MyAppExeName "cad2bambu.exe"
@@ -155,7 +155,7 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "stop-cad-server"; RunOnceId: "St
 [UninstallDelete]
 ; Lo que guarda la ventana: las actualizaciones y, si viene de la 0.4.0, los restos de WebView2.
 Type: filesandordirs; Name: "{#DatosPanel}"
-; La lista de piezas recientes y los turnos entre programas. Las piezas están donde las guardó la persona.
+; Los ajustes, la lista de piezas recientes, las holguras probadas y los turnos entre programas. Las piezas están donde las guardó la persona.
 Type: filesandordirs; Name: "{code:StateDir}"
 Type: files; Name: "{app}\is-*.tmp"
 Type: files; Name: "{app}\bin\is-*.tmp"
@@ -543,10 +543,13 @@ end;
 procedure SaveLanguage;
 var
   ConfigFile, Reason: String;
+  HasChoice: Boolean;
 begin
-  ConfigFile := ExpandConstant('{app}\config.json');
+  ConfigFile := StateDir('') + '\config.json';
+  { Hasta la 0.6.4 estaba junto al programa, y vale hasta que se guarda algo. }
+  HasChoice := FileExists(ConfigFile) or FileExists(ExpandConstant('{app}\config.json'));
   { Una actualización silenciosa sin /LANG no trae una elección nueva: se respeta la guardada. }
-  if WizardSilent and FileExists(ConfigFile) and (ExpandConstant('{param:LANG}') = '') then
+  if WizardSilent and HasChoice and (ExpandConstant('{param:LANG}') = '') then
     exit;
   if RunApp('language ' + ActiveLanguage, Reason) <> 0 then
     Warn(FmtMessage(CustomMessage('ConfigNotSaved'), [ConfigFile]) + #13#10#13#10 + Reason);

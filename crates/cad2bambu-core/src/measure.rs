@@ -96,13 +96,16 @@ impl Profile {
 
     /// Como se escribe junto a su letra en una vista.
     pub(crate) fn short_text(&self) -> String {
-        let depth = format_dim(self.depth_mm);
+        format!("{} x {}", self.outline_text(), format_dim(self.depth_mm))
+    }
+
+    pub(crate) fn outline_text(&self) -> String {
         let [diameter, width, length] = self.texts();
         match self.shape {
-            FitShape::Round => format!("Ø{diameter} x {depth}"),
-            FitShape::Hexagon => format!("hex {width} x {depth}"),
-            FitShape::Slot | FitShape::Rectangle => format!("{length} x {width} x {depth}"),
-            FitShape::D => format!("D {diameter}/{width} x {depth}"),
+            FitShape::Round => format!("Ø{diameter}"),
+            FitShape::Hexagon => format!("hex {width}"),
+            FitShape::Slot | FitShape::Rectangle => format!("{length} x {width}"),
+            FitShape::D => format!("D {diameter}/{width}"),
         }
     }
 

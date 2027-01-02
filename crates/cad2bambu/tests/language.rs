@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-/// Copia del ejecutable en su propia carpeta: `config.json` se lee junto a él.
+/// Copia del ejecutable en su propia carpeta y con sus propios ajustes.
 struct Installed {
     root: TempDir,
     exe: PathBuf,
@@ -18,11 +18,15 @@ impl Installed {
         fs::create_dir(&dir).unwrap();
         let exe = dir.join("cad2bambu.exe");
         fs::copy(env!("CARGO_BIN_EXE_cad2bambu"), &exe).unwrap();
-        Self { root, exe }
+        let app = Self { root, exe };
+        fs::create_dir_all(app.config().parent().unwrap()).unwrap();
+        app
     }
 
     fn config(&self) -> PathBuf {
-        self.exe.with_file_name("config.json")
+        ["estado", "cad2bambu", "config.json"]
+            .iter()
+            .fold(self.root.path().to_path_buf(), |at, name| at.join(name))
     }
 
     fn run(&self, variable: Option<&str>, args: &[&str]) -> Output {
@@ -112,6 +116,44 @@ fn changing_the_language_keeps_the_rest_of_the_config() {
         json!({"language": "en", "otra": "año"})
     );
     assert!(app.stdout(None, &["--help"]).contains("Shows the version"));
+}
+
+#[test]
+fn the_settings_of_an_older_version_are_used_until_something_is_saved() {
+    let app = Installed::new();
+    let older = app.exe.with_file_name("config.json");
+    let theirs = r#"{"language":"es","filament_slots":12,"otra":"año"}"#;
+    fs::write(&older, theirs).unwrap();
+    for (command, value) in [
+        ("language", "Idioma actual: español (es)"),
+        ("filaments", "Filamentos cargables: 12"),
+    ] {
+        let shown = app.stdout(None, &[command]);
+        assert!(shown.starts_with(value), "{shown}");
+        assert!(shown.contains(&older.display().to_string()), "{shown}");
+    }
+    assert!(!app.config().exists(), "mostrar no escribe");
+
+    app.stdout(None, &["language", "en"]);
+    assert_eq!(
+        read_json(&app.config()),
+        json!({"language": "en", "filament_slots": 12, "otra": "año"})
+    );
+    assert_eq!(fs::read_to_string(&older).unwrap(), theirs);
+    let shown = app.stdout(None, &["language"]);
+    assert!(
+        shown.starts_with("Current language: English (en)"),
+        "{shown}"
+    );
+
+    // Uno dañado no se da por vacío: al guardar encima se perdería lo demás.
+    fs::remove_file(app.config()).unwrap();
+    fs::write(&older, "{").unwrap();
+    let out = app.run(Some("es"), &["filaments", "4"]);
+    assert_eq!(out.status.code(), Some(1));
+    let error = text(out.stderr);
+    assert!(error.contains(&older.display().to_string()), "{error}");
+    assert!(!app.config().exists());
 }
 
 #[test]
