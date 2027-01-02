@@ -1,7 +1,7 @@
 use crate::manifest::relative_name;
 use crate::temp_dirs::{TrackedDir, for_each_abandoned, removed};
 use crate::threemf::io_err;
-use crate::validation::owns_script;
+use crate::validation::{owns_script, sha256_of};
 use crate::{CoreError, ErrorCode, history, state, tr};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -254,6 +254,17 @@ impl JobLease {
                 self.layout.cad_3mf.display(),
             ),
         ))
+    }
+
+    /// Lo mismo para un `.3mf` que ya existe: el de la propia pieza sí se lamina otra vez, con otros ajustes.
+    pub fn require_no_other_model(&self, source: &Path) -> Result<(), CoreError> {
+        let own = &self.layout.cad_3mf;
+        let is_own = is_same_file(source, own)
+            || matches!((sha256_of(source), sha256_of(own)), (Ok(a), Ok(b)) if a == b);
+        if is_own || !source.is_file() {
+            return Ok(());
+        }
+        self.require_undelivered()
     }
 
     /// `caja` → `caja-v2` → `caja-v3`: el primero que no existe en la misma carpeta de salida.
@@ -817,6 +828,26 @@ mod tests {
             let job = JobLease::open(tmp.path(), name).unwrap();
             assert_eq!(job.next_version(), next, "{name}");
         }
+    }
+
+    #[test]
+    fn a_finished_part_is_only_sliced_again_from_its_own_model() {
+        let tmp = TempDir::new().unwrap();
+        let [other, copy, missing] =
+            ["otro.3mf", "copia.3mf", "falta.3mf"].map(|name| tmp.path().join(name));
+        fs::write(&other, "otro").unwrap();
+        fs::write(&copy, "modelo").unwrap();
+        let job = JobLease::open(tmp.path(), "caja").unwrap();
+        let own = job.layout().cad_3mf.clone();
+        fs::write(&own, "modelo").unwrap();
+        job.require_no_other_model(&other).unwrap();
+
+        fs::write(&job.layout().manifest_json, "{}").unwrap();
+        for source in [&own, &copy, &missing] {
+            job.require_no_other_model(source).unwrap();
+        }
+        let error = job.require_no_other_model(&other).unwrap_err();
+        assert!(error.to_string().contains("caja-v2"), "{error}");
     }
 
     #[test]

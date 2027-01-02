@@ -63,12 +63,12 @@ Windows 10 u 11 x64, con al menos 2,5 GiB libres en la unidad donde se instala c
 
 ## Instalación
 
-Descarga `cad2bambu-setup-0.6.3-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Descarga `cad2bambu-setup-0.6.4-x64.exe` desde la [última versión publicada](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 El instalador no lleva la firma que busca Windows, así que SmartScreen puede mostrarte un aviso. Antes, compara el archivo con el SHA-256 publicado en la página de la versión. En PowerShell, desde la carpeta donde lo guardaste:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.6.3-x64.exe
+Get-FileHash .\cad2bambu-setup-0.6.4-x64.exe
 ```
 
 Si los dos valores coinciden, elige **Más información** y luego **Ejecutar de todas formas**. Si no coinciden, no ejecutes el archivo.
@@ -205,7 +205,7 @@ Cuando una app de IA se conecta, ve seis herramientas:
 - `inspect_logo`: lee el archivo PNG, JPG, WebP o SVG de un logo o un dibujo y devuelve su alto para el ancho que elijas, sus colores, cuántos cuerpos salen de cada uno y qué se pierde por ser más fino que 0,8 mm.
 - `inspect_part`: abre una pieza que ya existe, en STL, 3MF o STEP, y devuelve su tamaño, sus cuerpos, sus agujeros con sus medidas y las cuatro vistas. Con eso la app puede agrandar un agujero, cortarla, añadirle algo o cambiarle la escala.
 
-Las dos herramientas que construyen un modelo no reemplazan una pieza que ya está lista para imprimir: una corrección va con otro nombre, como `caja-v2`, y la anterior queda intacta. El comando `build` sí la reemplaza.
+Las dos herramientas que construyen un modelo no reemplazan una pieza que ya está lista para imprimir: una corrección va con otro nombre, como `caja-v2`, y la anterior queda intacta. `convert_to_bambu_p2s` tampoco lo hace si le das otro archivo; con el modelo de esa misma pieza la lamina de nuevo. Los comandos `build` y `convert` sí la reemplazan.
 
 Las vistas forman parte de la respuesta a tu app de IA, así que llegan a su servicio de IA igual que el resto del chat. Si son demasiado grandes para una sola respuesta, o un archivo no se puede leer, la respuesta da la ruta de cada vista que falta.
 
@@ -217,7 +217,7 @@ Las vistas forman parte de la respuesta a tu app de IA, así que llegan a su ser
 
 Bambu Studio pone soportes debajo de lo que no se sostiene. Si la pieza los lleva, un aviso lo dice: quítalos con cuidado al terminar.
 
-Una pieza larga tiende a levantarse por las esquinas al enfriarse. Si apoya más de 200 mm en diagonal (100 mm en ABS o ASA), cad2bambu le pone alrededor un borde de una capa que la sujeta a la placa, y un aviso lo dice: arráncalo a mano cuando se enfríe. Al TPU no se lo pone. Si el borde no cabe en la placa, la pieza sale sin él.
+Una pieza larga tiende a levantarse por las esquinas al enfriarse. Si apoya más de 200 mm en diagonal (100 mm en ABS o ASA), cad2bambu le pone alrededor un borde de una capa que la sujeta a la placa, y un aviso lo dice: arráncalo a mano cuando se enfríe. Al TPU no se lo pone. Si el borde no cabe en la placa, la pieza sale sin él y un aviso lo dice.
 
 El resumen dice también qué preparar para cada material: cerrar la puerta y la tapa con ABS o ASA, secar el PETG o el TPU si la bobina lleva tiempo abierta, y usar el portabobinas exterior con el TPU que no pasa por el AMS.
 
@@ -412,8 +412,8 @@ Requisitos: el toolchain de Rust fijado en `rust-toolchain.toml`, y para el inst
 
 - `cargo xtask check`: revisa las reglas del repositorio (archivos obligatorios, versiones de dependencias y comentarios) y luego ejecuta `cargo fmt --check`, `cargo clippy --workspace --all-targets` y `cargo test --workspace`.
 - `cargo xtask dist`: ejecuta `check` y luego compila `cad2bambu.exe` y `cad2bambu-panel.exe` en modo release con el runtime de C estático, en `dist\`, sustituyendo las rutas locales por nombres fijos, y genera `dist\THIRD_PARTY_LICENSES.txt`. Falla si un binario aún necesita `VCRUNTIME140.dll`, si contiene tu carpeta de usuario, tu nombre de usuario o la ruta del repositorio, o si una crate enlazada no trae el texto de su licencia.
-- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad` y Bambu Studio de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.6.3-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
-- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.6.3-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
+- `cargo xtask installer`: ejecuta `dist`, luego las pruebas con `cad` y Bambu Studio de verdad, y después las de instalación, actualización y desinstalación en carpetas temporales. Solo si pasan compila `installer\cad2bambu.iss` con Inno Setup 7, en `dist\installer\cad2bambu-setup-0.6.4-x64.exe`. `cargo xtask installer --fast` usa una compresión más rápida.
+- `cargo xtask sign`: firma ese instalador con [minisign](https://jedisct1.github.io/minisign/) 2 y deja al lado `cad2bambu-setup-0.6.4-x64.exe.minisig`. Falla si la firma no corresponde a `installer\cad2bambu.pub`, la clave que lleva la ventana. Los dos archivos se publican juntos: sin el segundo, la ventana no instala esa versión. Necesita `CAD2BAMBU_MINISIGN_EXE` y `CAD2BAMBU_SIGNING_KEY`, las rutas de `minisign.exe` y de la clave privada, que nunca se guarda en el repositorio.
 
 `cargo xtask installer` necesita estas variables:
 

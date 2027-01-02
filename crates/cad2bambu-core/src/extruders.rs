@@ -46,8 +46,8 @@ impl ItemExtruders {
         let mut warnings = Vec::new();
         if self.assigned_by_order > 0 {
             warnings.push(tr!(
-                es: "{} pieza(s) no tienen color en el diseño y recibieron uno por orden: revisa los colores en Bambu Studio antes de imprimir.",
-                en: "{} part(s) have no color in the design and were given one by order: check the colors in Bambu Studio before printing.",
+                es: "{} pieza(s) no tienen color en el diseño, o tienen uno que cad2bambu no sabe leer, y recibieron uno por orden: revisa los colores en Bambu Studio antes de imprimir.",
+                en: "{} part(s) have no color in the design, or have one that cad2bambu cannot read, and were given one by order: check the colors in Bambu Studio before printing.",
                 self.assigned_by_order,
             ));
         }
@@ -183,25 +183,38 @@ pub(crate) fn read_item_colors(model_xml: &str) -> Result<Vec<Option<String>>, C
     let mut materials: HashMap<String, Vec<String>> = HashMap::new();
     let mut material_id = String::new();
     let mut object_material: HashMap<String, (String, usize)> = HashMap::new();
+    let mut object_id = String::new();
+    let mut object_parts: HashMap<String, Vec<String>> = HashMap::new();
     let mut items = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 match e.name().as_ref().rsplit(':').next().unwrap_or_default() {
-                    "basematerials" => material_id = xml_attr(e, "id")?.unwrap_or_default(),
+                    "basematerials" | "colorgroup" => {
+                        material_id = xml_attr(e, "id")?.unwrap_or_default();
+                    }
                     "base" => materials
                         .entry(material_id.clone())
                         .or_default()
                         .push(xml_attr(e, "displaycolor")?.unwrap_or_default()),
+                    "color" => materials
+                        .entry(material_id.clone())
+                        .or_default()
+                        .push(xml_attr(e, "color")?.unwrap_or_default()),
                     "object" => {
-                        if let (Some(id), Some(pid)) = (xml_attr(e, "id")?, xml_attr(e, "pid")?) {
+                        object_id = xml_attr(e, "id")?.unwrap_or_default();
+                        if let Some(pid) = xml_attr(e, "pid")? {
                             let index = xml_attr(e, "pindex")?
                                 .and_then(|raw| raw.parse().ok())
                                 .unwrap_or(0);
-                            object_material.insert(id, (pid, index));
+                            object_material.insert(object_id.clone(), (pid, index));
                         }
                     }
+                    "component" => object_parts
+                        .entry(object_id.clone())
+                        .or_default()
+                        .push(xml_attr(e, "objectid")?.unwrap_or_default()),
                     "item" => items.push(xml_attr(e, "objectid")?.unwrap_or_default()),
                     _ => {}
                 }
@@ -213,14 +226,22 @@ pub(crate) fn read_item_colors(model_xml: &str) -> Result<Vec<Option<String>>, C
         buf.clear();
     }
 
+    let color_of = |object: &String| {
+        let (pid, index) = object_material.get(object)?;
+        let color = materials.get(pid)?.get(*index)?;
+        // Es #RRGGBB o #RRGGBBAA; el filamento no tiene transparencia.
+        color.get(..7).map(str::to_uppercase)
+    };
+    // Un objeto hecho de otros puede llevar el color en ellos, y solo sirve si es el mismo en todos.
+    let color_of_parts = |object: &String| {
+        let (first, others) = object_parts.get(object)?.split_first()?;
+        let color = color_of(first)?;
+        let is_shared = |part: &String| color_of(part).as_ref() == Some(&color);
+        others.iter().all(is_shared).then_some(color)
+    };
     Ok(items
         .iter()
-        .map(|object| {
-            let (pid, index) = object_material.get(object)?;
-            let color = materials.get(pid)?.get(*index)?;
-            // displaycolor es #RRGGBB o #RRGGBBAA; el filamento no tiene transparencia.
-            color.get(..7).map(str::to_string)
-        })
+        .map(|object| color_of(object).or_else(|| color_of_parts(object)))
         .collect())
 }
 
@@ -266,6 +287,19 @@ mod tests {
         assert_eq!(plan.extruders, [2, 2, 1, 2]);
         assert_eq!(plan.assigned_by_order, 2);
         assert_eq!(plan.for_item(4), 1);
+    }
+
+    #[test]
+    fn the_color_is_also_read_from_a_color_group_and_from_the_parts_of_an_object() {
+        let resources = r##"<m:colorgroup id="9"><m:color color="#FF0000FF"/><m:color color="#0000ff"/></m:colorgroup>
+<object id="1" pid="9" pindex="1"/><object id="2" pid="9" pindex="0"/>
+<object id="3"><components><component objectid="1"/><component objectid="1"/></components></object>
+<object id="4"><components><component objectid="1"/><component objectid="2"/></components></object>"##;
+        let items =
+            r#"<item objectid="1"/><item objectid="2"/><item objectid="3"/><item objectid="4"/>"#;
+        let plan = plan(resources, items, &["#FF0000", "#0000FF"]);
+        assert_eq!(plan.extruders, [2, 1, 2, 2]);
+        assert_eq!(plan.assigned_by_order, 1);
     }
 
     #[test]

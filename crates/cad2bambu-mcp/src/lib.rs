@@ -214,7 +214,7 @@ pub struct ConvertToBambuP2sParams {
     pub source_3mf: String,
     /// Output folder. The .3mf project and the sliced .gcode.3mf are saved in <output_dir>/<job_name>/.
     pub output_dir: String,
-    /// Base name of the job: names its folder and its files.
+    /// Base name of the job: names its folder and its files. Another file needs a name of its own: a finished part is never replaced, only sliced again from its own model.
     pub job_name: String,
     /// Filament colors in #RRGGBB format, each one only once, in the order of the filaments. Each part uses the filament of its own color. With two or more colors, a part with a color that is not in this list is rejected. At most 20 colors; the result carries a warning when there are more than the user's `cad2bambu filaments` setting (8 by default).
     pub filament_colors: Vec<String>,
@@ -947,6 +947,9 @@ async fn handle_convert_to_bambu_p2s<E: ConversionEngine>(
         Ok(job) => job,
         Err(e) => return err_result(e.to_string(), None),
     };
+    if let Err(e) = job.require_no_other_model(&req.source_3mf) {
+        return err_result(e.to_string(), None);
+    }
     let converted = async {
         let deliverable = engine.convert(&mut job, &req).await?;
         job.publish().await?;
@@ -2842,6 +2845,36 @@ Warnings:
             }
             assert_eq!(engine.builds.load(Ordering::SeqCst), builds);
             assert_eq!(job.join("manifest.json").is_file(), is_delivered);
+        }
+    }
+
+    #[tokio::test]
+    async fn another_file_never_replaces_a_part_that_is_ready_to_print() {
+        let _language = use_in_this_thread(Language::Es);
+        let output = tempfile::tempdir().unwrap();
+        let job = output.path().join("pieza");
+        fs::create_dir(&job).unwrap();
+        let [own, other] = [job.join("pieza.cad.3mf"), output.path().join("otra.3mf")];
+        fs::write(&own, "modelo").unwrap();
+        fs::write(&other, "otro").unwrap();
+        fs::write(job.join("manifest.json"), "{}").unwrap();
+        for (source, conversions) in [(&other, 0), (&own, 1)] {
+            let engine = FakeEngine::new(Scenario::Succeeds);
+            let params = ConvertToBambuP2sParams {
+                source_3mf: source.display().to_string(),
+                output_dir: output.path().display().to_string(),
+                ..convert_params(&["#4A6FA5"])
+            };
+            let quiet = Arc::new(NoopNotifier);
+            let result =
+                handle_convert_to_bambu_p2s(params, engine.discover(), quiet, pending()).await;
+            assert_eq!(engine.conversions.load(Ordering::SeqCst), conversions);
+            let text = summary_text(&result);
+            assert_eq!(
+                text.contains("job_name 'pieza-v2'"),
+                conversions == 0,
+                "{text}"
+            );
         }
     }
 

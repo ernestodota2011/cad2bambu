@@ -3,6 +3,7 @@ use crate::converter::{
     MODEL_ONLY_RELS, PACKAGE_RELS_ENTRY, PLATE_GCODE_ENTRY, escape_xml_attr, read_part_extruders,
 };
 use crate::extruders::{ItemExtruders, read_item_colors};
+use crate::mesh::is_open;
 use crate::pockets::Pocket;
 use crate::threemf::{ROOT_MODEL_ENTRY, open_3mf, read_zip_string, rewrite_3mf};
 use crate::{CoreError, ErrorCode, PrinterSpec, tr};
@@ -24,6 +25,12 @@ pub(crate) struct DesignBody {
     /// Desde 1.
     pub extruder: usize,
     mesh: PlacedMesh,
+}
+
+impl DesignBody {
+    pub fn has_open_mesh(&self) -> bool {
+        is_open(&self.mesh.vertices, &self.mesh.triangles)
+    }
 }
 
 pub(crate) fn read_design(

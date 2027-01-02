@@ -335,7 +335,9 @@ def main(source, target):
         for item in features_of(solid):
             item["through"] = all(open_ends(item, [body]))
             item["open"] = open_ends(item, bodies)
-            item["filled"] = item["hole"] and is_covered(item, 0, bodies)
+            # También estorba lo que solo ocupa un trozo del fondo o de la boca.
+            item["filled"] = item["hole"] and any(
+                is_covered(item, share * item["depth_mm"], bodies) for share in (-0.4, 0, 0.4))
             del item["reach"]
             found.append({key: rounded(value) for key, value in item.items()})
     with open(target, "w", encoding="ascii") as out:

@@ -296,7 +296,7 @@ fn join(a: Feature, b: Feature) -> Feature {
             .map(|i| (a.center[i] * deep_a + b.center[i] * deep_b) / (deep_a + deep_b)),
         through: a.through && b.through,
         open: [low.open[0], high.open[1]],
-        filled: a.filled && b.filled,
+        filled: a.filled || b.filled,
         ..a
     }
 }

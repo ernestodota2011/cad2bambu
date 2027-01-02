@@ -493,6 +493,38 @@ def _volume(points, faces):
     return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6)
 
 
+def _surrounds(points, faces, piece):
+    """Si la superficie cerrada `faces` rodea a `piece`, mire hacia dentro o hacia fuera."""
+    around, inside = points[faces].reshape(-1, 3), points[piece].reshape(-1, 3)
+    if (around.min(axis=0) > inside.min(axis=0)).any() or (around.max(axis=0) < inside.max(axis=0)).any():
+        return False
+    # El ángulo sólido de la superficie vista desde un punto de `piece`: todo alrededor si la rodea, la mitad
+    # si el punto está en ella y nada si queda fuera.
+    a, b, c = (points[faces[:, at]] - points[piece[0]].mean(axis=0) for at in range(3))
+    far_a, far_b, far_c = (np.linalg.norm(side, axis=1) for side in (a, b, c))
+    volume = np.einsum("ij,ij->i", a, np.cross(b, c))
+    spread = (far_a * far_b * far_c + np.einsum("ij,ij->i", a, b) * far_c + np.einsum("ij,ij->i", b, c) * far_a
+              + np.einsum("ij,ij->i", c, a) * far_b)
+    return abs(np.arctan2(volume, spread).sum()) > 1.98 * np.pi
+
+
+def _outward(points, pieces):
+    """Cada superficie con su volumen, de mayor a menor y negativo solo si es la pared de un hueco. Hay programas
+    que guardan un cuerpo, o la pieza entera, con las caras hacia dentro: la de fuera dice cómo van las demás."""
+    sized = sorted(((_volume(points, piece), piece) for piece in pieces), key=lambda pair: -abs(pair[0]))
+    sized = [(volume, piece) for volume, piece in sized if abs(volume) >= 1e-6]
+    if all(volume > 0 for volume, _ in sized):
+        return sized
+    outer, turned = [], []
+    for volume, piece in sized:
+        around = next((found for found in outer if _surrounds(points, found[0], piece)), None)
+        if around is None:
+            around = piece, volume < 0
+            outer.append(around)
+        turned.append((-volume, piece[:, ::-1]) if around[1] else (volume, piece))
+    return turned
+
+
 def _shell(points, faces):
     from OCP.BRep import BRep_Builder
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeShapeOnMesh
@@ -527,34 +559,21 @@ def _shell(points, faces):
 def _solids(corners):
     import build123d as bd
     from OCP.BRep import BRep_Builder
-    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
-    from OCP.gp import gp_Pnt
-    from OCP.TopAbs import TopAbs_IN
     from OCP.TopoDS import TopoDS_Solid
 
     points, pieces = _pieces(corners)
-    builder, sized = BRep_Builder(), sorted(((_volume(points, piece), piece) for piece in pieces),
-                                            key=lambda pair: -pair[0])
-    if sized and sized[0][0] <= 0:
-        sized = [(-volume, piece[:, ::-1]) for volume, piece in reversed(sized)]
-    solids = []
-    # Una superficie vuelta hacia dentro es la pared de un hueco cerrado del cuerpo que la rodea.
-    for volume, piece in sized:
-        if abs(volume) < 1e-6:
-            continue
+    builder, bodies = BRep_Builder(), []
+    # De mayor a menor, el último cuerpo que rodea un hueco es el suyo.
+    for volume, piece in _outward(points, pieces):
         shell = _shell(points, piece)
         if volume > 0:
             solid = TopoDS_Solid()
             builder.MakeSolid(solid)
-            solids.append(solid)
-            builder.Add(solid, shell)
-            continue
-        inside = gp_Pnt(*points[piece[0, 0]].tolist())
-        for solid in reversed(solids):
-            if BRepClass3d_SolidClassifier(solid, inside, 1e-4).State() == TopAbs_IN:
-                builder.Add(solid, shell)
-                break
-    solids = [bd.Solid(solid) for solid in solids]
+            bodies.append((solid, piece))
+        else:
+            solid = next(solid for solid, faces in reversed(bodies) if _surrounds(points, faces, piece))
+        builder.Add(solid, shell)
+    solids = [bd.Solid(solid) for solid, _ in bodies]
     if not all(solid.is_valid for solid in solids):
         raise CannotUse("part_open", "the mesh is not a closed solid")
     return solids

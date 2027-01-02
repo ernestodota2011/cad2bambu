@@ -64,7 +64,11 @@ pub(crate) fn fit_findings(
             en: "The requested fits could not be measured, so the part is not approved. Return the part from a @model function, without saving your own .3mf; if you already do, try again.",
         )];
     };
-    let mut left: Vec<&Feature> = features.iter().collect();
+    let (occupied, free): (Vec<Feature>, Vec<Feature>) = features
+        .iter()
+        .cloned()
+        .partition(|feature| feature.hole && feature.filled);
+    let mut left: Vec<&Feature> = free.iter().collect();
     let missing: Vec<&ExpectedFit> = expected
         .iter()
         .filter(|fit| {
@@ -73,14 +77,19 @@ pub(crate) fn fit_findings(
         })
         .collect();
     if missing.is_empty() {
-        return distance_findings(expected, distances, features);
+        return distance_findings(expected, distances, &free);
     }
     missing
         .into_iter()
         .map(|fit| {
             let requested = fit.text();
             let found = nearest(fit, &left);
-            if found.is_empty() {
+            if occupied.iter().any(|feature| fit.is(feature)) {
+                tr!(
+                    es: "Encaje ocupado: {requested} existe, pero otro cuerpo de la pieza está dentro y no cabrá nada más. Corta ese cuerpo para dejarlo libre. Si va dentro a propósito, no es un encaje: quítalo de la lista.",
+                    en: "Occupied fit: {requested} exists, but another body of the part is inside it and nothing else will go in. Cut that body to leave it free. If it is there on purpose, it is not a fit: take it off the list.",
+                )
+            } else if found.is_empty() {
                 tr!(
                     es: "Encaje distinto del pedido. Falta: {requested}. La pieza no tiene otro. Corrige el script, no la medida esperada.",
                     en: "Fit other than requested. Missing: {requested}. The part has no other. Fix the script, not the expected size.",
@@ -355,6 +364,32 @@ pub(crate) mod tests {
         let magnets = [at(6.1, 0.0, 0.0), at(6.1, 30.0, 0.0)];
         assert!(findings(&[magnet; 2], &magnets).is_empty());
         assert_eq!(findings(&[magnet; 3], &magnets).len(), 1);
+    }
+
+    #[test]
+    fn a_hole_with_another_body_inside_is_not_a_fit() {
+        let _language = use_in_this_thread(Language::Es);
+        let taken = Feature {
+            filled: true,
+            ..hole(22.2, 7.0, [30.0, 0.0, 0.0], true)
+        };
+        let free = hole(22.2, 7.0, [0.0; 3], true);
+        let found = findings(&[BEARING_SEAT], std::slice::from_ref(&taken));
+        assert!(
+            matches!(found.as_slice(), [one] if one.starts_with("Encaje ocupado")),
+            "{found:?}"
+        );
+        let both = [taken, free];
+        assert!(findings(&[BEARING_SEAT], &both).is_empty());
+        assert_eq!(findings(&[BEARING_SEAT; 2], &both).len(), 1);
+        let apart = [ExpectedDistance {
+            from: 1,
+            to: 2,
+            mm: 30.0,
+        }];
+        let third = [both.as_slice(), &[hole(22.2, 7.0, [0.0, 50.0, 0.0], true)]].concat();
+        let wrong = fit_findings(&[BEARING_SEAT; 2], &apart, Some(&third));
+        assert!(wrong[0].contains("la pieza tiene 50.00 mm"), "{wrong:?}");
     }
 
     #[test]

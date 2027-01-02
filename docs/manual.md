@@ -63,12 +63,12 @@ Windows 10 or 11 x64, with at least 2.5 GiB free on the drive where cad2bambu is
 
 ## Install
 
-Download `cad2bambu-setup-0.6.3-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
+Download `cad2bambu-setup-0.6.4-x64.exe` from the [latest release](https://github.com/ernestodota2011/cad2bambu/releases/latest).
 
 The installer does not have the signature Windows looks for, so SmartScreen may warn you. First compare the file with the SHA-256 published on the release page. In PowerShell, from the folder where you saved it:
 
 ```powershell
-Get-FileHash .\cad2bambu-setup-0.6.3-x64.exe
+Get-FileHash .\cad2bambu-setup-0.6.4-x64.exe
 ```
 
 If the two values match, choose **More info** and then **Run anyway**. If they do not match, do not run the file.
@@ -205,7 +205,7 @@ When an AI app connects, it sees six tools:
 - `inspect_logo`: reads the PNG, JPG, WebP or SVG file of a logo or drawing and returns its height for the width you choose, its colors, how many bodies each one makes and what is lost for being thinner than 0.8 mm.
 - `inspect_part`: opens a part that already exists, as an STL, 3MF or STEP, and returns its size, its bodies, its holes with their sizes and the four views. With that, the app can widen a hole, cut the part, add something to it or scale it.
 
-The two tools that build a model do not replace a part that is ready to print: a correction goes under another name, such as `box-v2`, and the earlier one stays as it was. The `build` command does replace it.
+The two tools that build a model do not replace a part that is ready to print: a correction goes under another name, such as `box-v2`, and the earlier one stays as it was. `convert_to_bambu_p2s` does not either if you give it another file; with the model of that same part, it slices it again. The `build` and `convert` commands do replace it.
 
 The views are part of the answer to your AI app, so they go to its AI service like the rest of the chat. If they are too large for one answer, or a file cannot be read, the answer gives the path of each missing view.
 
@@ -217,7 +217,7 @@ The views are part of the answer to your AI app, so they go to its AI service li
 
 Bambu Studio puts supports under whatever cannot hold itself up. If the part has them, a warning says so: remove them carefully when the print is done.
 
-A long part tends to lift at the corners as it cools. If it rests on more than 200 mm diagonally (100 mm in ABS or ASA), cad2bambu adds a one-layer brim around it that holds it to the plate, and a warning says so: peel it off by hand once it cools down. TPU does not get one. If the brim does not fit on the plate, the part is sliced without it.
+A long part tends to lift at the corners as it cools. If it rests on more than 200 mm diagonally (100 mm in ABS or ASA), cad2bambu adds a one-layer brim around it that holds it to the plate, and a warning says so: peel it off by hand once it cools down. TPU does not get one. If the brim does not fit on the plate, the part is sliced without it and a warning says so.
 
 The summary also says what to prepare for each material: close the door and the lid with ABS or ASA, dry PETG or TPU if the spool has been open for a while, and use the external holder with the TPU that does not go through the AMS.
 
@@ -412,8 +412,8 @@ Requirements: the Rust toolchain pinned in `rust-toolchain.toml`, and for the in
 
 - `cargo xtask check`: checks the repository rules (required files, dependency versions and comments), then runs `cargo fmt --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace`.
 - `cargo xtask dist`: runs `check`, then builds the release `cad2bambu.exe` and `cad2bambu-panel.exe` with the static C runtime into `dist\`, replacing local paths with fixed names, and writes `dist\THIRD_PARTY_LICENSES.txt`. It fails if a binary still needs `VCRUNTIME140.dll`, if it holds your user folder, user name or repository path, or if a linked crate ships no license text.
-- `cargo xtask installer`: runs `dist`, then the tests with the real `cad` and Bambu Studio, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.6.3-x64.exe`. `cargo xtask installer --fast` uses faster compression.
-- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.6.3-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
+- `cargo xtask installer`: runs `dist`, then the tests with the real `cad` and Bambu Studio, then the install, update and uninstall tests in temporary folders. Only if they pass does it compile `installer\cad2bambu.iss` with Inno Setup 7 into `dist\installer\cad2bambu-setup-0.6.4-x64.exe`. `cargo xtask installer --fast` uses faster compression.
+- `cargo xtask sign`: signs that installer with [minisign](https://jedisct1.github.io/minisign/) 2 and writes `cad2bambu-setup-0.6.4-x64.exe.minisig` next to it. It fails if the signature does not belong to `installer\cad2bambu.pub`, the key the window carries. Both files are published together: without the second one, the window does not install that version. It needs `CAD2BAMBU_MINISIGN_EXE` and `CAD2BAMBU_SIGNING_KEY`, the paths of `minisign.exe` and of the private key, which is never stored in the repository.
 
 `cargo xtask installer` needs these variables:
 

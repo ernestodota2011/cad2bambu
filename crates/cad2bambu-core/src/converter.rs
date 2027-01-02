@@ -1,4 +1,4 @@
-use crate::brim::brim_width;
+use crate::brim::{Brim, brim_for};
 use crate::extruders::{plan_item_extruders, require_filaments_used};
 use crate::filaments::conversion_warnings;
 use crate::job::{JobLayout, JobLease, is_same_file};
@@ -197,10 +197,10 @@ pub(crate) async fn convert_in_job(
         profiles: &flattened_bambu,
         pauses: &pauses,
     };
-    let brim = brim_width(&design, &req.printer);
+    let brim = brim_for(&design, &req.printer);
     let mut with_brim = process.clone();
     let mut changed_with_brim = changed.clone();
-    if let Some(width) = brim {
+    if let Brim::Width(width) = brim {
         for (key, value) in [
             ("brim_type", "outer_only".to_string()),
             ("brim_width", format_dim(width)),
@@ -214,7 +214,7 @@ pub(crate) async fn convert_in_job(
     let (project, sliced) = match sliced {
         // El borde también ocupa sitio, y no es motivo para quedarse sin la pieza.
         Err(e)
-            if brim.is_some()
+            if matches!(brim, Brim::Width(_))
                 && matches!(
                     e.code,
                     ErrorCode::ValidationFailed | ErrorCode::ProcessFailed
@@ -235,6 +235,9 @@ pub(crate) async fn convert_in_job(
     let mut summary = slice.summary;
     summary.warnings.splice(0..0, pause_note(&pauses));
     summary.warnings.extend(known.warnings);
+    if known.verdict.is_none() {
+        summary.warnings.extend(open_mesh_warning(&design));
+    }
     summary
         .warnings
         .extend(conversion_warnings(req.filament_colors.len(), config));
@@ -253,6 +256,11 @@ pub(crate) async fn convert_in_job(
         summary.warnings.push(tr!(
             es: "La pieza lleva alrededor un borde de una capa que la sujeta a la placa: arráncalo a mano cuando se enfríe.",
             en: "The part has a one-layer brim around it that holds it to the plate: peel it off by hand once it cools down.",
+        ));
+    } else if brim != Brim::NotNeeded {
+        summary.warnings.push(tr!(
+            es: "La pieza es larga y va sin el borde que la sujeta a la placa, porque no se le pudo poner: al enfriarse pueden levantarse las esquinas. Limpia bien la placa y usa pegamento de barra, o acorta la pieza.",
+            en: "The part is long and goes without the brim that holds it to the plate, because it could not be added: its corners may lift as it cools. Clean the plate well and use a glue stick, or make the part shorter.",
         ));
     }
 
@@ -315,6 +323,22 @@ pub(crate) async fn convert_in_job(
         preview_png,
         is_multicolor,
         summary,
+    })
+}
+
+/// Bambu Studio cierra a su manera una malla abierta y no lo dice al laminar.
+fn open_mesh_warning(design: &[DesignBody]) -> Option<String> {
+    let open: Vec<&str> = design
+        .iter()
+        .filter(|body| body.has_open_mesh())
+        .map(|body| body.name.as_str())
+        .collect();
+    (!open.is_empty()).then(|| {
+        tr!(
+            es: "La malla de {} está abierta o rota, y Bambu Studio la cerró a su manera: puede faltar o sobrar material. Vuelve a exportarla cerrada desde el programa donde se hizo o, si no puedes, revisa sus capas una a una en Bambu Studio antes de imprimir.",
+            en: "The mesh of {} is open or broken, and Bambu Studio closed it in its own way: material may be missing or added. Export it again as a closed mesh from the program it was made in or, if you cannot, check its layers one by one in Bambu Studio before printing.",
+            open.join(", "),
+        )
     })
 }
 
@@ -3209,24 +3233,59 @@ mod tests {
         write_package(path, &model);
     }
 
+    #[tokio::test]
+    async fn an_open_mesh_that_was_not_reviewed_is_told() {
+        let _language = use_in_this_thread(Language::Es);
+        for is_open in [false, true] {
+            let studio = FakeStudio::new();
+            let source = studio.root.path().join("origen.3mf");
+            write_source(&source);
+            let model = studio.root.path().join("modelo.3mf");
+            rewrite_3mf(&source, &model, &[], |_, xml| {
+                let xml = String::from_utf8(xml).unwrap();
+                let face = r#"<triangle v1="0" v2="3" v3="2"/>"#;
+                let (start, end) = xml.rsplit_once(face).unwrap();
+                let kept = if is_open { "" } else { face };
+                Ok(Some([start, kept, end].concat().into_bytes()))
+            })
+            .unwrap();
+            let warnings = studio
+                .convert(&model, "pieza")
+                .await
+                .unwrap()
+                .summary
+                .warnings;
+            let told: Vec<_> = warnings
+                .iter()
+                .filter(|text| text.contains("abierta o rota"))
+                .collect();
+            assert_eq!(told.len(), usize::from(is_open), "{warnings:?}");
+            assert!(
+                told.iter()
+                    .all(|text| text.starts_with("La malla de base está")),
+                "{told:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_brim_depends_on_the_material_the_contact_and_the_room_left() {
         let tmp = TempDir::new().unwrap();
         let source = tmp.path().join("placa.3mf");
-        for (material, size, width) in [
-            ("Bambu ABS", [70.0, 70.0], None),
-            ("Bambu ABS", [75.0, 75.0], Some(8.0)),
-            ("Generic ASA", [200.0, 200.0], Some(8.0)),
-            ("Bambu PLA Basic", [140.0, 140.0], None),
-            ("Generic PETG", [200.0, 200.0], Some(5.0)),
-            ("Bambu TPU for AMS", [200.0, 200.0], None),
-            ("Bambu ABS", [245.0, 100.0], Some(4.0)),
-            ("Bambu ABS", [250.0, 100.0], None),
+        for (material, size, brim) in [
+            ("Bambu ABS", [70.0, 70.0], Brim::NotNeeded),
+            ("Bambu ABS", [75.0, 75.0], Brim::Width(8.0)),
+            ("Generic ASA", [200.0, 200.0], Brim::Width(8.0)),
+            ("Bambu PLA Basic", [140.0, 140.0], Brim::NotNeeded),
+            ("Generic PETG", [200.0, 200.0], Brim::Width(5.0)),
+            ("Bambu TPU for AMS", [200.0, 200.0], Brim::NotNeeded),
+            ("Bambu ABS", [245.0, 100.0], Brim::Width(4.0)),
+            ("Bambu ABS", [250.0, 100.0], Brim::NoRoom),
         ] {
             write_plate(&source, size, 2);
             let design = design_of(&source, &colors()).unwrap();
             let printer = PrinterSpec::bambu_p2s(Some(material), 1).unwrap();
-            assert_eq!(brim_width(&design, &printer), width, "{material} {size:?}");
+            assert_eq!(brim_for(&design, &printer), brim, "{material} {size:?}");
         }
     }
 
@@ -3262,6 +3321,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn a_part_whose_brim_cannot_be_sliced_is_delivered_without_it() {
+        let _language = use_in_this_thread(Language::Es);
         let studio = FakeStudio::new();
         let source = studio.root.path().join("origen.3mf");
         write_plate(&source, [150.0; 2], 1);
@@ -3274,7 +3334,13 @@ mod tests {
         assert!(brim_of(&studio.convert(&source, "pieza").await.unwrap()));
 
         fs::write(&fails, "@del \"%~f0\" & exit /b -100\r\n").unwrap();
-        assert!(!brim_of(&studio.convert(&source, "pieza").await.unwrap()));
+        let done = studio.convert(&source, "pieza").await.unwrap();
+        assert!(!brim_of(&done));
+        let warnings = &done.summary.warnings;
+        let told = warnings
+            .iter()
+            .filter(|text| text.contains("va sin el borde"));
+        assert_eq!(told.count(), 1, "{warnings:?}");
         assert!(!fails.exists());
 
         fs::write(&fails, "@exit /b -100\r\n").unwrap();
@@ -3306,6 +3372,13 @@ mod tests {
             assert_eq!(has_brim, brim.is_some(), "{case}");
             let told = |text: &String| text.contains("arráncalo a mano");
             assert_eq!(done.summary.warnings.iter().any(told), has_brim, "{case}");
+            let lacks_it = |text: &String| text.contains("va sin el borde");
+            let is_too_wide = size[0] >= 250.0;
+            assert_eq!(
+                done.summary.warnings.iter().any(lacks_it),
+                is_too_wide,
+                "{case}"
+            );
             let project = read_project_settings(&mut open_3mf(&done.project_3mf).unwrap()).unwrap();
             let changed = project[CHANGED_SETTINGS][0].as_str().unwrap();
             assert_eq!(changed.contains("brim_type"), has_brim, "{case}: {changed}");

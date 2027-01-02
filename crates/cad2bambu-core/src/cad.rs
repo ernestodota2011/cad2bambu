@@ -2410,6 +2410,55 @@ if __name__ == "__main__":
 
     #[tokio::test]
     #[ignore = "ejecuta el cad real"]
+    async fn a_real_part_turned_inside_out_keeps_its_size_and_its_bodies() {
+        let toolchain = ToolchainPaths::discover_cad().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let hollow = [
+            ([0.0; 3], [20.0; 3], false),
+            ([5.0; 3], [15.0; 3], true),
+            ([8.0; 3], [12.0; 3], false),
+        ];
+        let apart = ([30.0, 0.0, 0.0], [40.0, 10.0, 10.0], true);
+        let inside_out = hollow.map(|(min, max, inward)| (min, max, !inward));
+        for (case, boxes, size, bodies) in [
+            ("bien", hollow.to_vec(), [20.0; 3], 2),
+            ("entera al revés", inside_out.to_vec(), [20.0; 3], 2),
+            (
+                "un cuerpo suelto al revés",
+                [&hollow[..], &[apart]].concat(),
+                [40.0, 20.0, 20.0],
+                3,
+            ),
+        ] {
+            let mut mesh = Default::default();
+            for (min, max, inward) in boxes {
+                crate::mesh::tests::push_box(&mut mesh, min, max, inward);
+            }
+            let (vertices, triangles) = mesh;
+            let mut stl = [
+                &[0; 80][..],
+                &u32::try_from(triangles.len()).unwrap().to_le_bytes(),
+            ]
+            .concat();
+            for corners in triangles {
+                stl.extend([0; 12]);
+                for value in corners.iter().flat_map(|&at| vertices[at]) {
+                    stl.extend((value as f32).to_le_bytes());
+                }
+                stl.extend([0; 2]);
+            }
+            let path = root.path().join("pieza.stl");
+            fs::write(&path, stl).unwrap();
+            let unit = PartUnit::Millimeters;
+            let found = inspect_part(&toolchain, &PartRequest { path, unit }).await;
+            let found = found.unwrap().report;
+            let measured = found.bounds_mm.unwrap().map(f64::round);
+            assert_eq!((measured, found.body_count), (size, bodies), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "ejecuta el cad real"]
     async fn a_real_stl_is_measured_and_changed() {
         let _language = use_in_this_thread(Language::Es);
         let toolchain = ToolchainPaths::discover_cad().unwrap();

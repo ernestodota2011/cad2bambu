@@ -34,9 +34,27 @@ pub(crate) fn count_bodies(vertices: &[[f64; 3]], triangles: &[[usize; 3]], unit
     components.iter().filter(|part| !is_cavity(part)).count()
 }
 
-fn components(vertices: &[[f64; 3]], triangles: &[[usize; 3]], unit_mm: f64) -> Vec<Component> {
+/// Si falta alguna cara o está al revés. En milímetros.
+pub(crate) fn is_open(vertices: &[[f64; 3]], triangles: &[[usize; 3]]) -> bool {
+    let welded = weld(vertices, 1.0);
+    // Cada borde se recorre tantas veces en un sentido como en el otro, también donde se tocan dos cuerpos.
+    let mut sides: HashMap<(usize, usize), i64> = HashMap::new();
+    for corners in triangles {
+        let [a, b, c] = corners.map(|at| welded[at]);
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            *sides.entry((from.min(to), from.max(to))).or_default() +=
+                if from < to { 1 } else { -1 };
+        }
+    }
+    sides
+        .iter()
+        .any(|((a, b), balance)| a != b && *balance != 0)
+}
+
+/// El primer vértice que está en el mismo sitio que cada uno.
+fn weld(vertices: &[[f64; 3]], unit_mm: f64) -> Vec<usize> {
     let mut first_at = HashMap::new();
-    let welded: Vec<usize> = vertices
+    vertices
         .iter()
         .enumerate()
         .map(|(index, vertex)| {
@@ -44,8 +62,11 @@ fn components(vertices: &[[f64; 3]], triangles: &[[usize; 3]], unit_mm: f64) -> 
             let cell = vertex.map(|c| ((c * unit_mm / WELD_MM).round() + 0.0).to_bits());
             *first_at.entry(cell).or_insert(index)
         })
-        .collect();
+        .collect()
+}
 
+fn components(vertices: &[[f64; 3]], triangles: &[[usize; 3]], unit_mm: f64) -> Vec<Component> {
+    let welded = weld(vertices, unit_mm);
     let faces = || {
         triangles
             .iter()
@@ -135,6 +156,28 @@ pub(crate) mod tests {
             push_box(&mut mesh, min, max, inward);
         }
         count_bodies(&mesh.0, &mesh.1, 1.0)
+    }
+
+    #[test]
+    fn a_mesh_is_open_if_a_face_is_missing_or_turned_around() {
+        let mut mesh = Default::default();
+        push_box(&mut mesh, [0.0; 3], [20.0; 3], false);
+        push_box(&mut mesh, [5.0; 3], [15.0; 3], true);
+        // Otra caja que comparte una cara con la primera.
+        push_box(&mut mesh, [20.0, 0.0, 0.0], [40.0, 20.0, 20.0], false);
+        let (vertices, whole) = mesh;
+        assert!(!is_open(&vertices, &whole));
+        // Como un STL, que repite los vértices en cada cara.
+        let loose: Vec<[f64; 3]> = whole.iter().flatten().map(|&at| vertices[at]).collect();
+        let apart: Vec<[usize; 3]> = (0..whole.len())
+            .map(|i| [3 * i, 3 * i + 1, 3 * i + 2])
+            .collect();
+        assert!(!is_open(&loose, &apart));
+
+        assert!(is_open(&vertices, &whole[1..]));
+        let mut turned = whole;
+        turned[0].reverse();
+        assert!(is_open(&vertices, &turned));
     }
 
     #[test]
